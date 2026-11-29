@@ -1,9 +1,9 @@
 use super::event_handler::raw_capture_target_survives;
 use super::host::coalesce_subtree_replacements;
 use super::{
-    control_letter_from_text, hit_path_json, is_control_key, modifier_text_implies_control,
-    pace_animation_redraw, rebase_redraw_after_frame, resolve_control_letter,
-    special_key_from_physical,
+    control_letter_from_text, hit_path_json, is_control_key, is_shift_key,
+    modifier_text_implies_control, pace_animation_redraw, rebase_redraw_after_frame,
+    resolve_control_letter, special_key_from_physical,
 };
 use crate::{
     a11y::Role,
@@ -292,6 +292,33 @@ fn physical_keys_recover_terminal_editing_keys() {
 }
 
 #[test]
+fn physical_shift_backs_up_a_lagging_modifiers_changed() {
+    assert!(is_shift_key(
+        &Key::Named(NamedKey::Shift),
+        PhysicalKey::Code(KeyCode::ShiftRight)
+    ));
+    assert!(is_shift_key(
+        &Key::Named(NamedKey::Shift),
+        PhysicalKey::Unidentified(NativeKeyCode::Unidentified)
+    ));
+    assert!(!is_shift_key(
+        &Key::Character("C".into()),
+        PhysicalKey::Code(KeyCode::KeyC)
+    ));
+
+    // Ctrl and Shift are down, but `ModifiersChanged` has not come yet:
+    // Ctrl+Shift+C must still read as the copy chord, not as Ctrl+C.
+    let mut host = windowed_host(App::mount(Button::new("x")), None);
+    host.control_pressed = true;
+    host.shift_pressed = true;
+    let held = host.held_modifiers();
+    assert!(held.control && held.shift && !held.alt && !held.super_key);
+    assert!(host.shift_held());
+    host.shift_pressed = false;
+    assert!(!host.held_modifiers().shift);
+}
+
+#[test]
 fn logical_control_recovers_remapped_or_unidentified_control_keys() {
     assert!(is_control_key(
         &Key::Named(NamedKey::Control),
@@ -438,6 +465,7 @@ fn windowed_host(
         animation_deadline: None,
         modifiers: ModifiersState::default(),
         control_pressed: false,
+        shift_pressed: false,
         raw_pointer_capture: Vec::new(),
         drag_text: None,
         last_text_click: None,

@@ -111,6 +111,16 @@ impl WindowedApp {
         }
     }
 
+    /// The modifiers held now. The physical Ctrl and Shift state backs up
+    /// `ModifiersChanged`, which can arrive after the key it belongs to.
+    pub(super) fn held_modifiers(&self) -> RawModifiers {
+        raw_modifiers(self.modifiers, self.control_pressed, self.shift_pressed)
+    }
+
+    pub(super) fn shift_held(&self) -> bool {
+        self.modifiers.shift_key() || self.shift_pressed
+    }
+
     pub(super) fn apply_focused_input_result(&mut self, result: FocusedInputResult) -> bool {
         match result {
             FocusedInputResult::Ignored => false,
@@ -128,7 +138,7 @@ impl WindowedApp {
             physical_key: event.physical_key,
             key_without_modifiers: event.key_without_modifiers(),
             location: event.location,
-            modifiers: raw_modifiers(self.modifiers, self.control_pressed),
+            modifiers: self.held_modifiers(),
             state: raw_input_state(event.state),
             repeat: event.repeat,
             text: event.text.as_ref().map(ToString::to_string),
@@ -142,7 +152,7 @@ impl WindowedApp {
         if event.state != ElementState::Pressed || event.repeat {
             return false;
         }
-        let modifiers = raw_modifiers(self.modifiers, self.control_pressed);
+        let modifiers = self.held_modifiers();
         if !modifiers.control || !modifiers.shift || modifiers.alt || modifiers.super_key {
             return false;
         }
@@ -233,7 +243,7 @@ impl WindowedApp {
     /// rows, Enter or Space picks the focused row and any other key closes
     /// the menu.
     pub(super) fn context_menu_key(&mut self, event: &KeyEvent) -> bool {
-        let shift = self.modifiers.shift_key();
+        let shift = self.shift_held();
         let walk = match &event.logical_key {
             Key::Named(NamedKey::ArrowDown) => Some(UiKey::Down { shift }),
             Key::Named(NamedKey::ArrowUp) => Some(UiKey::Up { shift }),
@@ -287,7 +297,7 @@ impl WindowedApp {
             self.last_text_click = None;
             return TextPointerAction::AddCaret;
         }
-        if self.modifiers.shift_key() {
+        if self.shift_held() {
             self.last_text_click = None;
             return TextPointerAction::Place { extend: true };
         }
@@ -1800,7 +1810,7 @@ impl WindowedApp {
     /// text editing on the focused editable, and page scrolling. Returns
     /// `true` if anything changed (⇒ redraw).
     pub(super) fn handle_key(&mut self, event: &KeyEvent) -> bool {
-        let shift = self.modifiers.shift_key();
+        let shift = self.shift_held();
         let modifier_text = event.text_with_all_modifiers();
         let ctrl = self.modifiers.control_key()
             || self.control_pressed
@@ -2047,6 +2057,7 @@ pub fn run(
         animation_deadline: None,
         modifiers: ModifiersState::default(),
         control_pressed: false,
+        shift_pressed: false,
         raw_pointer_capture: Vec::new(),
         drag_text: None,
         last_text_click: None,
@@ -2133,6 +2144,7 @@ pub(crate) fn run_headless(
         animation_deadline: None,
         modifiers: ModifiersState::default(),
         control_pressed: false,
+        shift_pressed: false,
         raw_pointer_capture: Vec::new(),
         drag_text: None,
         last_text_click: None,

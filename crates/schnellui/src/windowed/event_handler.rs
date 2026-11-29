@@ -429,6 +429,7 @@ impl WindowedApp {
         }
         self.modifiers = ModifiersState::default();
         self.control_pressed = false;
+        self.shift_pressed = false;
         self.raw_pointer_capture.clear();
         self.left_pointer_down = false;
         let _ = self.app.end_scrollbar_pointer();
@@ -489,7 +490,7 @@ impl WindowedApp {
                         "released"
                     },
                     repeat: event.repeat,
-                    shift: self.modifiers.shift_key(),
+                    shift: self.shift_held(),
                     ctrl,
                     alt: self.modifiers.alt_key(),
                     super_key: self.modifiers.super_key(),
@@ -499,6 +500,9 @@ impl WindowedApp {
         }
         if is_control_key(&event.logical_key, event.physical_key) {
             self.control_pressed = event.state == ElementState::Pressed;
+        }
+        if is_shift_key(&event.logical_key, event.physical_key) {
+            self.shift_pressed = event.state == ElementState::Pressed;
         }
         // A key press makes the keyboard the way focus moves from here, so
         // a control a shortcut focuses wears the ring, even when the key
@@ -590,8 +594,7 @@ impl WindowedApp {
                 }
             }
             let context_key = matches!(&event.logical_key, Key::Named(NamedKey::ContextMenu))
-                || (self.modifiers.shift_key()
-                    && matches!(&event.logical_key, Key::Named(NamedKey::F10)));
+                || (self.shift_held() && matches!(&event.logical_key, Key::Named(NamedKey::F10)));
             if context_key {
                 let opener = self.app.focused_widget();
                 let mut changed = self.app.dismiss_context_menu();
@@ -677,7 +680,7 @@ impl WindowedApp {
             }
         }
         let captured = !self.raw_pointer_capture.is_empty();
-        let modifiers = raw_modifiers(self.modifiers, self.control_pressed);
+        let modifiers = self.held_modifiers();
         let result = if captured {
             self.app
                 .dispatch_focused_pointer(p, modifiers, RawPointerAction::Move, true)
@@ -761,7 +764,7 @@ impl WindowedApp {
                 w.request_redraw();
             }
         }
-        let modifiers = raw_modifiers(self.modifiers, self.control_pressed);
+        let modifiers = self.held_modifiers();
         let left = self.app.leave_hover_surface_unless(
             None,
             Point {
@@ -828,7 +831,7 @@ impl WindowedApp {
                 let focus_changed = self.app.pointer_focus(Some(target));
                 let result = self.app.dispatch_focused_pointer(
                     p,
-                    raw_modifiers(self.modifiers, self.control_pressed),
+                    self.held_modifiers(),
                     RawPointerAction::Button {
                         button: raw_button,
                         state: RawInputState::Pressed,
@@ -862,7 +865,7 @@ impl WindowedApp {
         } else {
             let result = self.app.dispatch_focused_pointer(
                 p,
-                raw_modifiers(self.modifiers, self.control_pressed),
+                self.held_modifiers(),
                 RawPointerAction::Button {
                     button: raw_button,
                     state: RawInputState::Released,
@@ -1183,7 +1186,7 @@ impl WindowedApp {
         };
         let result = self.app.dispatch_focused_pointer(
             p,
-            raw_modifiers(self.modifiers, self.control_pressed),
+            self.held_modifiers(),
             RawPointerAction::Wheel(raw_delta),
             false,
         );

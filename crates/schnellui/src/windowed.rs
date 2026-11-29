@@ -244,9 +244,13 @@ impl HostClipboard {
 pub(crate) const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const MULTI_CLICK_SLOP: f32 = 5.0;
 
-fn raw_modifiers(modifiers: ModifiersState, physical_control: bool) -> RawModifiers {
+fn raw_modifiers(
+    modifiers: ModifiersState,
+    physical_control: bool,
+    physical_shift: bool,
+) -> RawModifiers {
     RawModifiers {
-        shift: modifiers.shift_key(),
+        shift: modifiers.shift_key() || physical_shift,
         control: modifiers.control_key() || physical_control,
         alt: modifiers.alt_key(),
         super_key: modifiers.super_key(),
@@ -430,6 +434,14 @@ fn resolve_control_letter(
         }
         control_letter_from_text(logical_text).or(Some(character))
     })
+}
+
+fn is_shift_key(logical: &Key, physical: PhysicalKey) -> bool {
+    matches!(logical, Key::Named(NamedKey::Shift))
+        || matches!(
+            physical,
+            PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight)
+        )
 }
 
 fn is_control_key(logical: &Key, physical: PhysicalKey) -> bool {
@@ -616,6 +628,9 @@ struct WindowedApp {
     /// event on some Wayland compositors. Terminal control chords must never
     /// degrade into printable characters.
     control_pressed: bool,
+    /// Physical Shift state, for the same reason: without it Ctrl+Shift+C
+    /// and Ctrl+Shift+V reach a terminal as Ctrl+C and Ctrl+V.
+    shift_pressed: bool,
     /// Buttons whose press was consumed by a raw focused surface. Their
     /// move/release stream remains captured even outside its bounds.
     raw_pointer_capture: Vec<RawPointerButton>,

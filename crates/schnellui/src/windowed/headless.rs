@@ -164,6 +164,7 @@ impl HeadlessHost {
                 animation_deadline: None,
                 modifiers: ModifiersState::default(),
                 control_pressed: false,
+                shift_pressed: false,
                 raw_pointer_capture: Vec::new(),
                 drag_text: None,
                 last_text_click: None,
