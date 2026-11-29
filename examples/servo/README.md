@@ -5,23 +5,27 @@ an offscreen RGBA frame; SchnellUI displays that frame as an image, supplies the
 native toolbar, and forwards focused pointer, keyboard, wheel, focus, and IME
 events back to Servo.
 
+The Servo crates are a separate workspace rooted at `crates/schnellui-servo`
+(Servo 0.8 pins ICU 2.1, older than parley 0.13 needs), so the commands below
+name its manifest. Run them from the repository root.
+
 Run the deterministic built-in page interactively:
 
 ```bash
-cargo run -p servo_demo --release -- --windowed
+cargo run --manifest-path crates/schnellui-servo/Cargo.toml -p servo_demo --release -- --windowed
 ```
 
 Capture it headlessly, or open another URL:
 
 ```bash
-cargo run -p servo_demo --release -- --out servo.png
-cargo run -p servo_demo --release -- --url https://servo.org --windowed
+cargo run --manifest-path crates/schnellui-servo/Cargo.toml -p servo_demo --release -- --out servo.png
+cargo run --manifest-path crates/schnellui-servo/Cargo.toml -p servo_demo --release -- --url https://servo.org --windowed
 ```
 
 Keep the app live offscreen for agent control through `schnellui-debug`:
 
 ```bash
-cargo run -p servo_demo --release --features schnellui/debug-instrumentation -- --headless-windowed
+cargo run --manifest-path crates/schnellui-servo/Cargo.toml -p servo_demo --release --features schnellui/debug-instrumentation -- --headless-windowed
 ```
 
 This runs the live browser update hook without creating a desktop window. See
@@ -36,7 +40,7 @@ page's URL.
 Session persistence is opt-in:
 
 ```bash
-cargo run -p servo_demo --release -- --windowed --state target/servo-session.json
+cargo run --manifest-path crates/schnellui-servo/Cargo.toml -p servo_demo --release -- --windowed --state target/servo-session.json
 ```
 
 The persisted state includes the active tab, navigation history, zoom, scroll

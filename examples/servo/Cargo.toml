@@ -6,6 +6,8 @@ version.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
+# The Servo crates are their own workspace; see crates/schnellui-servo/Cargo.toml.
+workspace = "../../crates/schnellui-servo"
 
 [[bin]]
 name = "servo_demo"

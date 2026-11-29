@@ -1163,18 +1163,28 @@ impl TextShaper {
             builder.build_into(layout, text);
         }
 
-        layout.break_all_lines(opts.max_width);
-
-        // `Start` leaves offsets at 0 (parley's post-break default), so skip the
-        // extra pass — this also keeps `shape()` byte-identical to the pre-wrap
-        // behavior. Other alignments shift each line's `metrics.offset`.
         let alignment = match opts.align {
-            TextAlign::Start => return,
+            TextAlign::Start => Alignment::Start,
             TextAlign::Center => Alignment::Center,
             TextAlign::End => Alignment::End,
             TextAlign::Justify => Alignment::Justify,
         };
-        layout.align(alignment, AlignmentOptions::default());
+        // parley 0.13 aligns while it breaks lines, so the alignment goes in first.
+        // A reused layout keeps the last one unless `build_into` ran, so set it
+        // every time.
+        #[cfg(feature = "parley-0-13")]
+        layout.set_alignment(alignment, AlignmentOptions::default());
+
+        layout.break_all_lines(opts.max_width);
+
+        // parley 0.11 aligns in a pass after breaking. `Start` leaves offsets at 0
+        // (its post-break default), so that pass is skipped, which also keeps
+        // `shape()` byte-identical to the pre-wrap behavior. Other alignments
+        // shift each line's `metrics.offset`.
+        #[cfg(not(feature = "parley-0-13"))]
+        if alignment != Alignment::Start {
+            layout.align(alignment, AlignmentOptions::default());
+        }
     }
 
     /// The shared shaping core (SOUL §8.1). All wrap/align config flows through
@@ -1385,6 +1395,9 @@ impl TextShaper {
                 let style = glyph_run.style();
                 let color = style.brush.color;
                 let tag = style.brush.tag;
+                #[cfg(feature = "parley-0-13")]
+                let rm = run.font_metrics();
+                #[cfg(not(feature = "parley-0-13"))]
                 let rm = run.metrics();
                 // Decoration offsets are typographic (positive = up from the
                 // baseline); screen y is down, so subtract.

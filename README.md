@@ -88,7 +88,7 @@ See [examples/README.md](examples/README.md) for the full progression of 23 exam
 | [`crates/schnellui-fuzz`](crates/schnellui-fuzz) | Property-based interaction, resize, and layout fuzzing suite. |
 | [`bench`](bench) | `schnellui-bench`: deterministic allocation budgets and document-size scaling benchmarks. |
 
-> **Tip:** Exclude `servo_demo` when running workspace-wide cargo commands (`--exclude servo_demo`) unless you are working on Servo integration, as building Servo compiles the full browser engine.
+> **Tip:** `crates/schnellui-servo` and `examples/servo` are their own workspace (Servo 0.8 pins an older ICU than parley 0.13 needs), so workspace-wide commands at the root skip Servo. Pass `--manifest-path crates/schnellui-servo/Cargo.toml` to build it.
 
 ## Documentation
 

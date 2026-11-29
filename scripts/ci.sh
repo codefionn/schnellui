@@ -19,6 +19,8 @@ cargo fmt --all -- --check
 cargo test --locked \
     -p schnellui-view-parser -p schnellui-macro -p schnellui \
     -p schnellui-icons-md -p schnellui-bench -- --test-threads=1
+# The parley 0.11 text path, which the Servo workspace builds on.
+cargo test --locked -p schnellui --no-default-features --features parley-0-11 --lib text -- --test-threads=1
 cargo test --locked -p schnellui --features render-html,ssr --lib render_html -- --test-threads=1
 cargo test --locked -p schnellui --features render-android --lib render_android -- --test-threads=1
 cargo test --locked -p schnellui --features render-android-svg --lib render_android -- --test-threads=1

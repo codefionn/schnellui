@@ -3378,17 +3378,31 @@ mod tests {
         );
     }
 
+    /// parley 0.11 breaks `"x "` at width 1 into "x " and an empty visual line,
+    /// and the caret at the end has to land on that empty line. parley 0.13 lets
+    /// the trailing space hang on the first line, as browsers do, so the caret
+    /// stays there, after the space.
     #[test]
     fn wrapped_caret_handles_empty_trailing_visual_line() {
         let mut shaper = TextShaper::new();
         let value = "x ";
         let shaped =
             shape_area_line_wrapped(&mut shaper, value, 16.0, WrapMode::Anywhere, Some(1.0));
-        assert_eq!(shaped.lines.last().unwrap().glyph_count, 0);
-        assert_eq!(
-            caret_x_in_wrapped(&shaped, value.len(), value.len(), 1.0),
-            (shaped.lines.len() - 1, 0.0)
-        );
+        let caret = caret_x_in_wrapped(&shaped, value.len(), value.len(), 1.0);
+        #[cfg(not(feature = "parley-0-13"))]
+        {
+            assert_eq!(shaped.lines.last().unwrap().glyph_count, 0);
+            assert_eq!(caret, (shaped.lines.len() - 1, 0.0));
+        }
+        #[cfg(feature = "parley-0-13")]
+        {
+            assert_eq!(shaped.lines.len(), 1);
+            assert_eq!(caret.0, 0);
+            assert!(
+                caret.1 > 0.0,
+                "caret {caret:?} should sit after the hanging space"
+            );
+        }
     }
 
     // ---- retained line table, shape cache and spliced paint ----

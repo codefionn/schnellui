@@ -253,7 +253,8 @@ pub enum WrapMode {
 }
 
 /// Per-line horizontal alignment within the wrap width (SOUL §8.1). Maps onto
-/// parley 0.11's [`parley::Alignment`], applied via `Layout::align`.
+/// [`parley::Alignment`], set before line breaking on parley 0.13 and applied
+/// after it on parley 0.11.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TextAlign {
     /// Left edge for LTR text (parley `Alignment::Start`).

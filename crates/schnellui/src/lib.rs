@@ -19,6 +19,16 @@
 // under its own name keeps those absolute paths resolvable from inside.
 extern crate self as schnellui;
 
+// Text engine. `parley-0-13` (default) wins when both features are on; the
+// `parley-0-11` feature exists for apps that also link Servo 0.8, whose ICU 2.1
+// pin rules out parley 0.12 and later.
+#[cfg(not(any(feature = "parley-0-13", feature = "parley-0-11")))]
+compile_error!(
+    "schnellui needs a text engine: enable the `parley-0-13` (default) or `parley-0-11` feature"
+);
+#[cfg(all(feature = "parley-0-11", not(feature = "parley-0-13")))]
+extern crate parley_0_11 as parley;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};

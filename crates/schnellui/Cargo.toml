@@ -22,7 +22,12 @@ unicode-segmentation.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 taffy.workspace = true
-parley.workspace = true
+# Text engine: one of the `parley-0-13` (default) and `parley-0-11` features.
+parley = { workspace = true, optional = true }
+parley_0_11 = { workspace = true, optional = true }
+# Routes ICU's debug-build data warnings to `log` instead of stderr (see the
+# workspace manifest).
+icu_provider.workspace = true
 swash.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
@@ -80,6 +85,12 @@ allocation-counter.workspace = true
 proptest.workspace = true
 
 [features]
+default = ["parley-0-13"]
+# Text engine. parley 0.13 is the default. parley 0.11 is for apps that also
+# link Servo 0.8: Servo pins ICU 2.1, and parley 0.12 and later need ICU 2.3.
+# With both on, 0.13 is used.
+parley-0-13 = ["dep:parley"]
+parley-0-11 = ["dep:parley_0_11"]
 # Compiles and enables the localhost instrumentation server in optimized builds.
 # Debug builds enable it automatically unless SCHNELLUI_DEBUG_SERVER=off.
 debug-instrumentation = []

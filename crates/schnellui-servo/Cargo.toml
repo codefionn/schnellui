@@ -24,3 +24,38 @@ servo = { version = "0.8", optional = true }
 [dev-dependencies]
 rustls = "0.23.27"
 tempfile = "3.10.1"
+
+# Servo 0.8 pins ICU 2.1. The main workspace's default parley 0.13 needs ICU 2.3,
+# and one lockfile holds only one ICU 2.x, so the Servo crates resolve here with
+# schnellui on parley 0.11.
+[workspace]
+resolver = "2"
+members = [".", "../../examples/servo"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
+repository = "https://github.com/codefionn/schnellui"
+
+[workspace.dependencies]
+schnellui = { path = "../schnellui", version = "0.1.0", default-features = false, features = ["parley-0-11"] }
+schnellui-servo = { path = ".", version = "0.1.0" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.127"
+clap = { version = "4.4", features = ["derive"] }
+
+# Debug info made up most of every binary and test executable. Workspace crates
+# keep line tables, so panics and backtraces still name files and lines.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "debuginfo"

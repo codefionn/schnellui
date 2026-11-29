@@ -57,12 +57,15 @@ jobs:
           done
       - name: Install repository Rust toolchain
         run: rustup show active-toolchain
-      # Servo is excluded like in scripts/ci.sh: building it takes longer than the
-      # rest of the workspace together. Warnings fail the job.
+      # Servo is its own workspace (crates/schnellui-servo) and is not built
+      # here: building it takes longer than the rest of the workspace together.
+      # The second run covers the parley 0.11 text path that workspace uses.
+      # Warnings fail the job.
       - name: Clippy
         run: |
-          cargo clippy --locked --workspace --all-targets \
-              --exclude schnellui-servo --exclude servo_demo -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p schnellui --no-default-features \
+              --features parley-0-11 --all-targets -- -D warnings
 
   package:
     runs-on: ubuntu-24.04

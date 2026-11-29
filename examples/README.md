@@ -145,8 +145,8 @@ The Servo example renders a webview offscreen and can either capture the compose
 SchnellUI window or keep both renderers live in a native window:
 
 ```bash
-cargo run -p servo_demo --release -- --out servo.png
-cargo run -p servo_demo --release -- --url https://servo.org --windowed
+cargo run --manifest-path crates/schnellui-servo/Cargo.toml -p servo_demo --release -- --out servo.png
+cargo run --manifest-path crates/schnellui-servo/Cargo.toml -p servo_demo --release -- --url https://servo.org --windowed
 ```
 
 For the dockable workspace:

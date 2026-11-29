@@ -4,7 +4,6 @@ members = [
     "crates/schnellui-view-parser",
     "crates/schnellui-macro",
     "crates/schnellui-icons-md",
-    "crates/schnellui-servo",
     "crates/schnellui",
     "crates/schnellui-debug",
     "crates/schnellui-fuzz",
@@ -31,9 +30,11 @@ members = [
     "examples/html_native_router",
     "examples/html_native_router_ssr",
     "examples/secure_todo_ssr",
-    "examples/servo",
     "examples/android_native",
 ]
+# Servo 0.8 pins ICU 2.1, which cannot share a lockfile with parley 0.13's ICU 2.3,
+# so the Servo crates are their own workspace rooted at crates/schnellui-servo.
+exclude = ["crates/schnellui-servo", "examples/servo"]
 
 [workspace.package]
 edition = "2021"
@@ -47,7 +48,6 @@ repository = "https://github.com/codefionn/schnellui"
 schnellui-view-parser = { path = "crates/schnellui-view-parser", version = "0.1.0" }
 schnellui-macro = { path = "crates/schnellui-macro", version = "0.1.0" }
 schnellui-icons-md = { path = "crates/schnellui-icons-md", version = "0.1.0" }
-schnellui-servo = { path = "crates/schnellui-servo", version = "0.1.0" }
 schnellui = { path = "crates/schnellui", version = "0.1.0" }
 
 # --- shared low-level deps (§4.4) ---
@@ -64,13 +64,20 @@ compact_str = ">=0.9, <0.11"
 # --- macro / parser (§3.3) ---
 proc-macro2 = "1.0.95"
 syn = { version = "3.0", features = ["full", "extra-traits"] }
-quote = "1.0.38"
+quote = "1.0.44"
 rstml = "0.13"
 
 # --- layout / text / gpu / a11y ---
-taffy = "0.15.1"
-# Parley 0.12 and later require ICU 2.3, which conflicts with Servo 0.8's ICU 2.1 pin.
-parley = "0.11"
+taffy = ">=0.15.1, <0.17"
+# schnellui's text engine; its `parley-0-11` feature switches to the older parley for
+# apps that also link Servo 0.8, which pins ICU 2.1 (parley 0.12 and later need 2.3).
+parley = ">=0.13, <0.14"
+parley_0_11 = { package = "parley", version = "0.11" }
+# Only for its `logging` feature. Without it, debug builds of ICU eprintln! a
+# warning each time parley segments Chinese or Japanese text, because parley ships
+# no CJ dictionary. With it the warning goes to `log`, which drops it unformatted
+# when no logger is installed.
+icu_provider = { version = "2.3", default-features = false, features = ["logging"] }
 swash = "0.2"
 wgpu = "30.0.1"
 pollster = ">=0.3, <2"
@@ -97,7 +104,7 @@ futures-util = "0.3.30"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSCell", "NSEvent", "NSFont", "NSMenu", "NSMenuItem", "NSResponder", "NSWorkspace", "objc2-core-foundation"] }
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSLocale", "NSProcessInfo", "NSString"] }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",

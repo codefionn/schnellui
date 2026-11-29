@@ -191,7 +191,16 @@ fn counter_view(start: i64) -> impl View {
 /// width, both digits rasterized, pooled Parley context warm) allocates **0**. A
 /// first-seen glyph still costs a one-time atlas insert, kept out of this steady-warm
 /// number by permuting already-rasterized digits. Budgets only go down.
+#[cfg(not(feature = "parley-0-13"))]
 const TEXT_EDIT_BUDGET: usize = 0;
+/// parley 0.13 costs 2 allocations (10 bytes) per re-shape that schnellui cannot
+/// pool. `Layout::break_lines` builds a fresh `BreakerState` whose `contributed`
+/// list gets the root style pushed (`LineBoxMetrics::add_style` from
+/// `BreakLines::reset_line`), and `break_next` clones that state to revert to.
+/// Both happen inside parley's line breaker, which takes no reusable state. This
+/// goes back to 0 once parley keeps the breaker state in `LayoutContext`.
+#[cfg(feature = "parley-0-13")]
+const TEXT_EDIT_BUDGET: usize = 2;
 
 /// The **`text_edit`** budget row (SOUL §4.1): the real through-`App` counter, whose
 /// signal change re-formats an integer to a `String`, re-shapes the label through the

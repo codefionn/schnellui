@@ -89,10 +89,11 @@ pub(crate) const SCALE_NS: [usize; 3] = [10, 100, 1000];
 /// scheduler jitter. Tightening it is a reviewed diff (SOUL §4.1 spirit).
 pub(crate) const FLAT_RATIO: f64 = 3.0;
 
-// `text_edit` is literal zero (was 3 allocs / 23 bytes): the dynamic text producer
-// writes into the slot's reused buffer, the last value is compared by borrow and the
-// buffers swap, and the a11y / text layout strings are rewritten in place. The same
-// holds at every document size (Directive #3).
+// schnellui's part of `text_edit` is zero (was 3 allocs / 23 bytes): the dynamic text
+// producer writes into the slot's reused buffer, the last value is compared by borrow
+// and the buffers swap, and the a11y / text layout strings are rewritten in place. The
+// same holds at every document size (Directive #3). What remains is parley's, see
+// TEXT_EDIT_ALLOCS.
 
 /// Paragraph count of the wrapped-document point rows (`large_wrapped_mount`,
 /// `wrapped_rerender_1`, `wrapped_frame_clean`) — the n=200 sample matching the
@@ -140,6 +141,15 @@ pub(crate) const WRAP_REFLOW_BYTES: u64 = 24_576;
 /// of `App::resize`, not text.
 pub(crate) const LONG_TEXT_RESIZE_ALLOCS: u64 = 16;
 pub(crate) const LONG_TEXT_RESIZE_BYTES: u64 = 8_192;
+
+/// Ceiling for `text_edit` and `large_text_edit`, mirroring
+/// tests/alloc_budget.rs::TEXT_EDIT_BUDGET. schnellui's own part of a warm re-shape
+/// allocates nothing. parley 0.13's line breaker adds 2 allocations / 10 bytes
+/// that schnellui cannot pool: `Layout::break_lines` builds a fresh `BreakerState`
+/// and pushes the root style into its `contributed` list, and `break_next` clones
+/// that state. Back to zero once parley keeps that state in `LayoutContext`.
+pub(crate) const TEXT_EDIT_ALLOCS: u64 = 2;
+pub(crate) const TEXT_EDIT_BYTES: u64 = 10;
 
 /// Lines in the `textarea_*` rows' document.
 pub(crate) const TEXTAREA_LINES: usize = 2000;
@@ -261,10 +271,13 @@ pub(crate) fn paths() -> Vec<BenchPath> {
         },
         BenchPath {
             // Budget cited from crates/schnellui/tests/alloc_budget.rs::TEXT_EDIT_BUDGET
-            // (currently 0 allocs / 0 bytes).
+            // (2 allocs on parley 0.13, 0 on parley 0.11).
             name: "text_edit",
-            budget: Budget::Zero,
-            note: "dynamic text digit swap 18<->81 (same width, warm glyphs) + frame. The producer writes into a reused buffer, so the warm path is literal zero (alloc_budget.rs TEXT_EDIT_BUDGET = 0).",
+            budget: Budget::Bounded {
+                allocs: TEXT_EDIT_ALLOCS,
+                bytes: TEXT_EDIT_BYTES,
+            },
+            note: "dynamic text digit swap 18<->81 (same width, warm glyphs) + frame. The producer writes into a reused buffer, so schnellui's part is zero. The 2 allocations / 10 B are parley 0.13's line breaker state (see TEXT_EDIT_ALLOCS).",
             iters_cap: None,
             make: make_text_edit,
         },
@@ -348,8 +361,11 @@ pub(crate) fn paths() -> Vec<BenchPath> {
         },
         BenchPath {
             name: "large_text_edit",
-            budget: Budget::Zero,
-            note: "digit swap 18<->81 in the ONE Text::dynamic mid the n=200 doc (same width, warm glyphs). Same zero budget as the small text_edit — the text path must not cost more in a big document (Directive #3).",
+            budget: Budget::Bounded {
+                allocs: TEXT_EDIT_ALLOCS,
+                bytes: TEXT_EDIT_BYTES,
+            },
+            note: "digit swap 18<->81 in the ONE Text::dynamic mid the n=200 doc (same width, warm glyphs). Same budget as the small text_edit: the text path must not cost more in a big document (Directive #3).",
             iters_cap: None,
             make: make_large_text_edit,
         },
