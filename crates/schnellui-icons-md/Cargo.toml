@@ -7,6 +7,15 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+default = ["parley-0-13"]
+# schnellui's text engine, passed through so an app that links Servo 0.8 can keep
+# the whole graph on parley 0.11 (see schnellui's features).
+parley-0-13 = ["schnellui/parley-0-13"]
+parley-0-11 = ["schnellui/parley-0-11"]
+
 [dependencies]
 md-icons.workspace = true
-schnellui.workspace = true
+# Not inherited: the workspace entry keeps default features, and an inherited
+# entry cannot turn them off.
+schnellui = { path = "../schnellui", version = "0.1.0", default-features = false }
