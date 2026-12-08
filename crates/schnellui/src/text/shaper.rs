@@ -1475,7 +1475,9 @@ impl TextShaper {
     }
 
     /// [`truncate_to_width_into`](Self::truncate_to_width_into) in `face`, so a
-    /// bold heading that is cut keeps its weight.
+    /// bold heading that is cut keeps its weight. Returns whether it cut the
+    /// text, so a caller can offer the whole of it elsewhere, such as in a
+    /// tooltip.
     pub fn truncate_to_width_face_into(
         &mut self,
         text: &str,
@@ -1483,14 +1485,14 @@ impl TextShaper {
         max_width: f32,
         face: FontFace,
         out: &mut ShapedText,
-    ) {
+    ) -> bool {
         const ELLIPSIS: &str = "…";
         // Force a single line; alignment is irrelevant to truncation.
         let opts = ShapeOptions::new(size_px).wrap(WrapMode::NoWrap).face(face);
 
         self.shape_core(text, &opts, None, out);
         if text.is_empty() || out.width <= max_width {
-            return;
+            return false;
         }
 
         // Cluster start offsets in logical order with the width of the text
@@ -1542,6 +1544,7 @@ impl TextShaper {
         }
         self.scratch_text = buf;
         self.scratch_cuts = cuts;
+        true
     }
 
     /// Measures `text` at `size_px` under an optional width constraint, returning

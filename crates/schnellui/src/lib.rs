@@ -859,6 +859,8 @@ mod tests_close_focus;
 #[cfg(test)]
 mod tests_core;
 #[cfg(test)]
+mod tests_cut_labels;
+#[cfg(test)]
 mod tests_decorations;
 #[cfg(test)]
 mod tests_disabled_focus;

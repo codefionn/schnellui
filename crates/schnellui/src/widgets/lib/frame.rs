@@ -61,6 +61,9 @@ pub fn emit_wrapped_paint(
         ids.extend(rt.text_layouts.keys());
         ids
     });
+    // The whole text of a cut label, reused across the leaves and frames.
+    let mut label_scratch =
+        runtime.with(|rt| std::mem::take(&mut rt.borrow_mut().tooltip_label_scratch));
     for &id in &ids {
         if scene.node(id).is_none() {
             continue;
@@ -79,6 +82,7 @@ pub fn emit_wrapped_paint(
                 });
                 if had_paint {
                     scene.paint_mut(id).primitives.clear();
+                    forget_hover_tooltip(runtime, id);
                     scene.mark_dirty(id, DirtyFlags::PAINT);
                 }
                 continue;
@@ -88,13 +92,15 @@ pub fn emit_wrapped_paint(
         // Resolve the scoped theme before mutably borrowing the widget runtime
         // below; `theme_for` reads the same registry.
         let text_color = theme_for(runtime, id).text;
-        runtime.with(|rt| {
+        // `Some(scale)` when the paint was emitted again; `label` then holds
+        // the whole text when the ellipsis cut it.
+        let mut label = std::mem::take(&mut label_scratch);
+        label.clear();
+        let emitted = runtime.with(|rt| {
             let mut rt = rt.borrow_mut();
-            let Some(tl) = rt.text_layouts.get_mut(id) else {
-                return;
-            };
+            let tl = rt.text_layouts.get_mut(id)?;
             if !tl.dirty && tl.last_emit == Some(rect) {
-                return; // box and text unchanged ⇒ nothing to re-emit
+                return None; // box and text unchanged ⇒ nothing to re-emit
             }
             let phys = phys_size_px(tl.size_px, tl.scale) as u32;
             let scale = tl.scale;
@@ -118,11 +124,34 @@ pub fn emit_wrapped_paint(
             );
             tl.last_emit = Some(rect);
             tl.dirty = false;
+            if tl.ellipsis && tl.truncated {
+                label.push_str(&tl.text);
+            }
             scene.mark_dirty(id, DirtyFlags::PAINT);
+            Some(scale)
         });
+        // The paint was cleared, and the tooltip's primitives with it. A cut
+        // label offers its whole text on hover again.
+        if let Some(scale) = emitted {
+            forget_hover_tooltip(runtime, id);
+            if !label.is_empty() {
+                let size = Size {
+                    width: rect.width,
+                    height: rect.height,
+                };
+                register_hover_tooltip(runtime, scene, shaper, atlas, id, &label, size, scale);
+                elevate_tooltip_host(scene, id);
+                position_hover_tooltip(runtime, scene, id);
+            }
+        }
+        label_scratch = label;
     }
     ids.clear();
-    runtime.with(|rt| rt.borrow_mut().layout_scratch = ids);
+    runtime.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        rt.layout_scratch = ids;
+        rt.tooltip_label_scratch = label_scratch;
+    });
     // Rich text views defer their paint the same way (measure during layout,
     // emit after), and a text area whose box was resized by an edit re-anchors
     // its paint into the new rect — one post-layout pass covers both (SOUL §8.1).

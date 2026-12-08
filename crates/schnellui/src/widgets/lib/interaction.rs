@@ -369,6 +369,15 @@ pub fn strip_focus_decoration(runtime: &Runtime, scene: &mut Scene, id: WidgetId
         }
     });
     decoration.is_some_and(|decoration| {
+        // The tooltip the ring brought up goes with it; a pointer resting on
+        // the control brings it back when it moves.
+        runtime.with(|rt| {
+            if let Some(tooltip) = rt.borrow_mut().hover_tooltips.get_mut(id) {
+                if tooltip.on_focus {
+                    show_tooltip(scene, id, tooltip, false);
+                }
+            }
+        });
         strip_applied_interaction(runtime, scene, decoration, Layer::Ring)
     })
 }
@@ -438,6 +447,14 @@ pub(crate) fn apply_focus_ring(runtime: &Runtime, scene: &mut Scene, id: WidgetI
     }
     if let Some(decoration) = apply_interaction_style(runtime, scene, id, style, FOCUS_RING_W) {
         runtime.with(|rt| rt.borrow_mut().ring = Some(decoration));
+        // A label cut short shows whole for the keys as for the pointer.
+        runtime.with(|rt| {
+            if let Some(tooltip) = rt.borrow_mut().hover_tooltips.get_mut(id) {
+                if tooltip.on_focus {
+                    show_tooltip(scene, id, tooltip, true);
+                }
+            }
+        });
     }
 }
 
@@ -2189,6 +2206,7 @@ fn update_pointer_state(
         let mut registry = registry.borrow_mut();
         let registry = &mut *registry;
         let captured_source = registry.drag_pointer.map(|capture| capture.source);
+        let ring = registry.ring.as_ref().map(|ring| ring.target);
         let mut changed = false;
         for &id in &registry.proximity_ids {
             let Some(reveal) = registry.proximity_reveals.get_mut(id) else {
@@ -2226,17 +2244,21 @@ fn update_pointer_state(
                 (Some(query), Some(window)) => query.matches(window),
                 _ => true,
             };
+            // A cut label under the keyboard focus ring stays shown wherever
+            // the pointer goes.
+            let focused = tooltip.on_focus && ring == Some(id);
             changed |= show_tooltip(
                 scene,
                 id,
                 tooltip,
                 allowed
-                    && !held
                     && !dragging
-                    && (may_show_tooltips || tooltip.visible)
                     && !own_menu_open
-                    && rect.contains(point)
-                    && uncovered(scene, id, hit),
+                    && (focused
+                        || (!held
+                            && (may_show_tooltips || tooltip.visible)
+                            && rect.contains(point)
+                            && uncovered(scene, id, hit))),
             );
         }
         changed
@@ -2471,7 +2493,12 @@ pub fn hide_hover_tooltip(runtime: &Runtime, scene: &mut Scene, id: WidgetId) ->
 
 /// The words of `id`'s hover tooltip, if it has one.
 pub fn hover_tooltip_label(runtime: &Runtime, id: WidgetId) -> Option<String> {
-    runtime.with(|registry| registry.borrow().tooltip_labels.get(id).cloned())
+    runtime.with(|registry| {
+        let registry = registry.borrow();
+        // A forgotten tooltip leaves its label's buffer behind.
+        registry.hover_tooltips.get(id)?;
+        registry.tooltip_labels.get(id).cloned()
+    })
 }
 
 /// Hides every shown hover tooltip. Returns whether paint changed.
@@ -2479,9 +2506,14 @@ pub fn hide_hover_tooltips(runtime: &Runtime, scene: &mut Scene) -> bool {
     runtime.with(|registry| {
         let mut registry = registry.borrow_mut();
         let registry = &mut *registry;
+        let ring = registry.ring.as_ref().map(|ring| ring.target);
         let mut changed = false;
         for &id in &registry.tooltip_ids {
             if let Some(tooltip) = registry.hover_tooltips.get_mut(id) {
+                // The keys brought this one up, not the pointer.
+                if tooltip.on_focus && ring == Some(id) {
+                    continue;
+                }
                 changed |= show_tooltip(scene, id, tooltip, false);
             }
         }

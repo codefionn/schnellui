@@ -495,6 +495,9 @@ const TOOLTIP_GAP: f32 = 8.0;
 const TOOLTIP_PAD_X: f32 = 8.0;
 const TOOLTIP_PAD_Y: f32 = 5.0;
 const TOOLTIP_VIEWPORT_MARGIN: f32 = 4.0;
+/// The widest a tooltip's text runs before it wraps, in logical pixels: the
+/// whole of a long label cut short stays readable inside the window.
+const TOOLTIP_MAX_TEXT_WIDTH: f32 = 400.0;
 
 /// Where a hover tooltip sits against its control. A side that has no room in
 /// the window flips to the opposite side, and `Before` and `After` fall back
@@ -553,6 +556,10 @@ struct HoverTooltipState {
     /// only with the tooltip, each with its shown colour: a chart tints the
     /// hovered mark this way. See [`set_tooltip_highlights`].
     highlights: [Option<(usize, Color)>; 2],
+    /// Shows while the host wears the keyboard focus ring too, not only under
+    /// the pointer: the whole of a label cut with an ellipsis. See
+    /// [`set_tooltip_on_focus`].
+    on_focus: bool,
 }
 
 /// Makes primitives `indices` of `id`'s own paint show only while its hover
@@ -764,7 +771,14 @@ fn emit_hover_tooltip(
 ) -> HoverTooltipState {
     let inv = 1.0 / norm_scale(scale);
     let phys = phys_size_px(TOOLTIP_TEXT_SIZE, scale);
-    let shaped = shaper.shape(label, phys, None);
+    let mut shaped = runtime.with(|rt| std::mem::take(&mut rt.borrow_mut().tooltip_shaped));
+    shaper.shape_into(
+        label,
+        &ShapeOptions::new(phys)
+            .max_width(Some(TOOLTIP_MAX_TEXT_WIDTH * norm_scale(scale)))
+            .wrap(WrapMode::Word),
+        &mut shaped,
+    );
     let text_size = Size {
         width: shaped.width * inv,
         height: shaped.height * inv,
@@ -790,7 +804,7 @@ fn emit_hover_tooltip(
         corner_radius: theme.shape.radius(4.0, tooltip_size.height),
     });
     let glyph_start = pd.primitives.len();
-    rasterize_and_push(
+    rasterize_lines_and_push(
         pd,
         shaper,
         atlas,
@@ -803,11 +817,13 @@ fn emit_hover_tooltip(
             y: origin.y + TOOLTIP_PAD_Y,
         },
     );
+    let glyph_end = pd.primitives.len();
+    runtime.with(|rt| rt.borrow_mut().tooltip_shaped = shaped);
     HoverTooltipState {
         base_primitive_end,
         background,
         glyph_start,
-        glyph_end: pd.primitives.len(),
+        glyph_end,
         size: tooltip_size,
         background_color: theme.text,
         text_color: tooltip_ink(&theme),
@@ -815,6 +831,7 @@ fn emit_hover_tooltip(
         side: TooltipSide::Above,
         extra_gap: 0.0,
         highlights: [None; 2],
+        on_focus: false,
     }
 }
 
@@ -861,11 +878,46 @@ pub(crate) fn register_hover_tooltip(
     let tooltip = emit_hover_tooltip(runtime, scene, shaper, atlas, id, label, target_size, scale);
     runtime.with(|registry| {
         let mut registry = registry.borrow_mut();
-        registry.tooltip_labels.insert(id, label.to_owned());
+        // A host that registers again, such as a cut label laid out anew,
+        // reuses its label's buffer.
+        match registry.tooltip_labels.get_mut(id) {
+            Some(current) => {
+                current.clear();
+                current.push_str(label);
+            }
+            None => {
+                registry.tooltip_labels.insert(id, label.to_owned());
+            }
+        }
         if registry.hover_tooltips.insert(id, tooltip).is_none() {
             registry.tooltip_ids.push(id);
         }
     });
+}
+
+/// Makes the hover tooltip of `id` show while `id` wears the keyboard focus
+/// ring too. Call after [`register_hover_tooltip`]; a host without a tooltip
+/// is left alone.
+pub(crate) fn set_tooltip_on_focus(runtime: &Runtime, id: WidgetId) {
+    runtime.with(|registry| {
+        if let Some(tooltip) = registry.borrow_mut().hover_tooltips.get_mut(id) {
+            tooltip.on_focus = true;
+        }
+    });
+}
+
+/// Forgets the hover tooltip of `id`, for a host that cleared its paint and
+/// with it the tooltip's primitives. Returns whether it had one.
+pub(crate) fn forget_hover_tooltip(runtime: &Runtime, id: WidgetId) -> bool {
+    runtime.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        if registry.hover_tooltips.remove(id).is_none() {
+            return false;
+        }
+        // The label's buffer stays for the next tooltip of `id`.
+        registry.tooltip_ids.retain(|tooltip| *tooltip != id);
+        true
+    })
 }
 
 /// Limits the hover tooltip of `id` to the times the window size satisfies `query`.
@@ -1295,6 +1347,8 @@ struct TextLayout {
     last_emit: Option<Rect>,
     /// text changed since the last emission ⇒ force a re-shape + re-emit.
     dirty: bool,
+    /// The ellipsis cut `shaped`: its paint carries a tooltip with the whole text.
+    truncated: bool,
 }
 
 impl TextLayout {
@@ -1321,7 +1375,7 @@ impl TextLayout {
                 } else {
                     FontFace::Sans
                 };
-                match max_w {
+                self.truncated = match max_w {
                     Some(mw) => shaper.truncate_to_width_face_into(
                         &self.text,
                         phys,
@@ -1329,12 +1383,15 @@ impl TextLayout {
                         face,
                         &mut self.shaped,
                     ),
-                    None => shaper.shape_into(
-                        &self.text,
-                        &ShapeOptions::new(phys).face(face),
-                        &mut self.shaped,
-                    ),
-                }
+                    None => {
+                        shaper.shape_into(
+                            &self.text,
+                            &ShapeOptions::new(phys).face(face),
+                            &mut self.shaped,
+                        );
+                        false
+                    }
+                };
             } else {
                 let mut opts = ShapeOptions::new(phys)
                     .max_width(max_w)
@@ -1622,7 +1679,15 @@ struct WidgetRuntime {
     /// Dense index of `hover_tooltips` (walked on every pointer move).
     tooltip_ids: Vec<WidgetId>,
     /// The words of each hover tooltip, for tests and tools that read them back.
+    /// A tooltip forgotten by [`forget_hover_tooltip`] keeps its buffer here
+    /// for the next one, so only entries with a `hover_tooltips` entry count.
     tooltip_labels: SecondaryMap<WidgetId, String>,
+    /// Reused while a tooltip's words are shaped, so a cut label laid out
+    /// again shapes its tooltip into warm buffers.
+    tooltip_shaped: ShapedText,
+    /// Reused for the whole text of a cut label between its layout and its
+    /// tooltip (`emit_wrapped_paint`).
+    tooltip_label_scratch: String,
     /// Hosts of `hover_tooltips` that show only while a drag hovers a drop
     /// target under them (see [`DropTip`]).
     drop_tips: SecondaryMap<WidgetId, ()>,

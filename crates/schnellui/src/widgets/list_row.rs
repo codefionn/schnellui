@@ -442,15 +442,16 @@ impl ListRow {
 }
 
 /// Shapes `text` at `phys` pixels, cutting it with an ellipsis until it is at
-/// most `max_width` logical pixels wide.
+/// most `max_width` logical pixels wide. Sets `cut` when it cut the text.
 fn shape_fit(
     shaper: &mut schnellui::text::TextShaper,
     text: &str,
     phys: f32,
     max_width: f32,
     scale: f32,
+    cut: &mut bool,
 ) -> ShapedText {
-    shape_fit_face(shaper, text, phys, max_width, scale, FontFace::Sans)
+    shape_fit_face(shaper, text, phys, max_width, scale, FontFace::Sans, cut)
 }
 
 /// [`shape_fit`] in `face`.
@@ -461,6 +462,7 @@ fn shape_fit_face(
     max_width: f32,
     scale: f32,
     face: FontFace,
+    cut: &mut bool,
 ) -> ShapedText {
     let inv = 1.0 / norm_scale(scale);
     let opts = ShapeOptions {
@@ -471,6 +473,7 @@ fn shape_fit_face(
     if shaped.width * inv <= max_width {
         return shaped;
     }
+    *cut = true;
     let mut chars: Vec<char> = text.chars().collect();
     while chars.len() > 1 {
         chars.pop();
@@ -563,6 +566,10 @@ impl View for ListRow {
                 0.0
             }
             + this.mark.as_ref().map_or(0.0, |mark| mark.size + DOT_GAP);
+        // Which texts the row had to cut: their whole words go into its
+        // tooltip.
+        let (mut trailing_cut, mut meta_cut, mut title_cut, mut subtitle_cut) =
+            (false, false, false, false);
         let trailing = this.trailing.as_ref().map(|text| {
             shape_fit_face(
                 ctx.text,
@@ -575,16 +582,23 @@ impl View for ListRow {
                 } else {
                     FontFace::Sans
                 },
+                &mut trailing_cut,
             )
         });
         let pill_pad = if this.pill.is_some() { PILL_PAD_H } else { 0.0 };
         let trailing_width = trailing
             .as_ref()
             .map_or(0.0, |t| t.width * inv + 2.0 * pill_pad);
-        let meta_text = this
-            .meta
-            .as_ref()
-            .map(|text| shape_fit(ctx.text, text, meta_phys, this.width * 0.5, ctx.scale));
+        let meta_text = this.meta.as_ref().map(|text| {
+            shape_fit(
+                ctx.text,
+                text,
+                meta_phys,
+                this.width * 0.5,
+                ctx.scale,
+                &mut meta_cut,
+            )
+        });
         let meta_width = meta_text.as_ref().map_or(0.0, |t| t.width * inv);
         // The dot before the meta text takes room from the title as the text does.
         let meta_dot_room = if meta_text.is_some() && this.meta_dot.is_some() {
@@ -633,6 +647,7 @@ impl View for ListRow {
             title_room.max(8.0),
             ctx.scale,
             title_face,
+            &mut title_cut,
         );
         // The second line has the row's width: no time or meta stands at its end.
         let title_rest = rest.map(|rest| {
@@ -643,6 +658,7 @@ impl View for ListRow {
                 (this.width - lead - this.pad_h - this.end_room).max(8.0),
                 ctx.scale,
                 title_face,
+                &mut title_cut,
             )
         });
         // What the second title line adds: every line under the first moves down by it.
@@ -668,9 +684,16 @@ impl View for ListRow {
             Some(text) => (Some(text.to_string()), None),
             None => (None, None),
         };
-        let subtitle = subtitle_first
-            .as_ref()
-            .map(|text| shape_fit(ctx.text, text, meta_phys, subtitle_room, ctx.scale));
+        let subtitle = subtitle_first.as_ref().map(|text| {
+            shape_fit(
+                ctx.text,
+                text,
+                meta_phys,
+                subtitle_room,
+                ctx.scale,
+                &mut subtitle_cut,
+            )
+        });
         let subtitle_rest = subtitle_rest.map(|text| {
             shape_fit(
                 ctx.text,
@@ -678,6 +701,7 @@ impl View for ListRow {
                 meta_phys,
                 (this.width - lead - this.pad_h - this.end_room).max(8.0),
                 ctx.scale,
+                &mut subtitle_cut,
             )
         });
         let subtitle_height = subtitle.as_ref().map_or(0.0, |s| s.height * inv);
@@ -951,17 +975,46 @@ impl View for ListRow {
             }
         }
         ctx.layout.set_measure(id, Box::new(move |_available| size));
-        if let Some(tooltip) = &this.tooltip {
+        // A text cut with an ellipsis shows whole in the tooltip, before the
+        // row's own words, under the pointer and under keyboard focus.
+        let cut = [
+            (title_cut, Some(&this.title)),
+            (subtitle_cut, this.subtitle.as_ref()),
+            (meta_cut, this.meta.as_ref()),
+            (trailing_cut, this.trailing.as_ref()),
+            (true, this.tooltip.as_ref()),
+        ];
+        let any_cut = title_cut || subtitle_cut || meta_cut || trailing_cut;
+        let label = if any_cut {
+            let mut label = String::new();
+            for text in cut
+                .iter()
+                .filter(|(cut, _)| *cut)
+                .filter_map(|(_, text)| *text)
+            {
+                if !label.is_empty() {
+                    label.push_str(" · ");
+                }
+                label.push_str(text);
+            }
+            Some(Cow::Owned(label))
+        } else {
+            this.tooltip.clone()
+        };
+        if let Some(label) = &label {
             crate::widgets::register_hover_tooltip(
                 &ctx.runtime,
                 ctx.scene,
                 ctx.text,
                 ctx.atlas,
                 id,
-                tooltip,
+                label,
                 size,
                 ctx.scale,
             );
+            if any_cut {
+                crate::widgets::set_tooltip_on_focus(&ctx.runtime, id);
+            }
         }
         if let Some(handler) = this.on_click {
             with_handlers(&ctx.runtime, id, |h| h.click = Some(handler));
@@ -1220,13 +1273,17 @@ mod tests {
     #[test]
     fn long_titles_stay_inside_the_row() {
         let (scene, id) = build(ListRow::new("x".repeat(200)).width(120.0));
+        // The hidden tooltip's glyphs carry the whole title; the row's own
+        // are the visible ones.
         let right = scene
             .paint(id)
             .unwrap()
             .primitives
             .iter()
             .filter_map(|p| match p {
-                Primitive::GlyphQuad { rect, .. } => Some(rect.x + rect.width),
+                Primitive::GlyphQuad { rect, color, .. } if color.a != 0 => {
+                    Some(rect.x + rect.width)
+                }
                 _ => None,
             })
             .fold(0.0f32, f32::max);

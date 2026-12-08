@@ -297,6 +297,7 @@ pub(crate) fn register_text_layout(
                 shaped_width: None,
                 last_emit: None,
                 dirty: true,
+                truncated: false,
             },
         );
     });
