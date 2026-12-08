@@ -226,7 +226,10 @@ fn dispatch_focus_with_indicator(
     let old = schnellui::a11y::focused(scene);
     let guarded_target = if let Some(panel) = crate::widgets::dialog::active_modal_panel(scene) {
         match target {
-            Some(target) if crate::widgets::dialog::is_in_subtree(scene, target, panel) => {
+            Some(target)
+                if crate::widgets::dialog::is_in_subtree(scene, target, panel)
+                    || crate::widgets::in_spotlight(scene, target) =>
+            {
                 Some(target)
             }
             // Pointer presses on the modal scrim and programmatic attempts to

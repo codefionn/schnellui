@@ -83,15 +83,56 @@ public class OpReaderTest {
     @Test
     public void createWithEveryKind() throws Exception {
         Buf b = Buf.withHeader();
-        for (int kind = 1; kind <= 27; kind++) {
+        for (int kind = 1; kind <= 28; kind++) {
             b.u8(0x01).u32(kind + 100).u8(kind);
         }
         List<String> ops = decode(b.bytes());
-        assertEquals(27, ops.size());
+        assertEquals(28, ops.size());
         assertEquals("create 101 1", ops.get(0));
         assertEquals("create 110 10", ops.get(9));
         assertEquals("create 124 24", ops.get(23));
         assertEquals("create 127 27", ops.get(26));
+        assertEquals("create 128 28", ops.get(27));
+    }
+
+    @Test
+    public void spotlightOpsDecodeLikeAnyOther() throws Exception {
+        // The ops of the golden stream in render_android/snapshots/spotlight_create.ops.
+        byte[] b = Buf.withHeader()
+                .u8(0x01).u32(3).u8(Codes.KIND_SPOTLIGHT)
+                .u8(0x02).u32(3).u8(Codes.PROP_TEXT).str("Step 1")
+                .u8(0x04).u32(3).u8(Codes.PROP_SPOT_TARGET).u32(2)
+                .u8(0x02).u32(3).u8(Codes.PROP_SPOT_MESSAGE).str("Tap here")
+                .u8(0x04).u32(3).u8(Codes.PROP_SPOT_PLACEMENT).u32(4)
+                .u8(0x03).u32(3).u8(Codes.PROP_SPOT_PADDING).f32(10f)
+                .u8(0x04).u32(3).u8(Codes.PROP_SPOT_DISMISSIBLE).u32(1)
+                .u8(0x05).u32(3).u8(Codes.PROP_SPOT_TARGET)
+                .bytes();
+        assertEquals(Arrays.asList(
+                "create 3 28",
+                "str 3 30 Step 1",
+                "i32 3 61 2",
+                "str 3 62 Tap here",
+                "i32 3 63 4",
+                "f32 3 67 10.0",
+                "i32 3 70 1",
+                "clear 3 61"), decode(b));
+    }
+
+    @Test
+    public void spotlightTokenOpsKeepAPackedColourExact() throws Exception {
+        // 0xFF102030 does not survive a float, so it travels as an i32.
+        byte[] b = Buf.withHeader()
+                .u8(0x04).u32(3).u8(Codes.PROP_SPOT_SURFACE).u32(0xFF102030)
+                .u8(0x04).u32(3).u8(Codes.PROP_SPOT_DIALOG).u32(1)
+                .u8(0x03).u32(3).u8(Codes.PROP_SPOT_ARROW).f32(9f)
+                .u8(0x04).u32(4).u8(Codes.PROP_ABOVE_SPOTLIGHT).u32(1)
+                .bytes();
+        assertEquals(Arrays.asList(
+                "i32 3 74 " + 0xFF102030,
+                "i32 3 83 1",
+                "f32 3 79 9.0",
+                "i32 4 84 1"), decode(b));
     }
 
     @Test

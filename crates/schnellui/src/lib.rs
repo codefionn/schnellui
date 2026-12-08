@@ -889,6 +889,10 @@ mod tests_reveal;
 #[cfg(test)]
 mod tests_rich_links;
 #[cfg(test)]
+mod tests_spotlight;
+#[cfg(test)]
+mod tests_explainer;
+#[cfg(test)]
 mod tests_template_adapter;
 #[cfg(test)]
 mod tests_window_return;

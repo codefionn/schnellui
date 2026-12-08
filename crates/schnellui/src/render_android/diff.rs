@@ -63,17 +63,26 @@ fn create_op(node: &AndroidNode) -> Op {
 /// Appends ops that build `root` and everything below it from nothing, ending
 /// in SET_ROOT. Every node must already have an id.
 pub(crate) fn emit_full(root: &AndroidNode, ops: &mut Vec<Op>) {
-    emit_node(root, ops);
+    let mut late = Vec::new();
+    emit_node(root, ops, &mut late);
+    // A spotlight's target may come later in the tree, so these wait until every
+    // node exists.
+    ops.extend(late);
     ops.push(Op::SetRoot { id: root.id });
 }
 
-fn emit_node(node: &AndroidNode, ops: &mut Vec<Op>) {
+fn emit_node(node: &AndroidNode, ops: &mut Vec<Op>, late: &mut Vec<Op>) {
     ops.push(create_op(node));
-    for (prop, value) in &node.props {
-        ops.push(value.set_op(node.id, *prop));
+    for (code, value) in &node.props {
+        let op = value.set_op(node.id, *code);
+        if *code == prop::SPOT_TARGET {
+            late.push(op);
+        } else {
+            ops.push(op);
+        }
     }
     for (index, child) in node.children.iter().enumerate() {
-        emit_node(child, ops);
+        emit_node(child, ops, late);
         ops.push(Op::Insert {
             parent: node.id,
             child: child.id,
@@ -104,18 +113,18 @@ fn diff_node(old: &AndroidNode, new: &mut AndroidNode, ids: &mut IdAlloc, ops: &
     diff_children(old, new, ids, ops);
 }
 
-/// SHOW_TARGET is resolved after the diff, so the diff leaves it alone.
+/// SHOW_TARGET and SPOT_TARGET are resolved after the diff, so the diff leaves them alone.
 fn diff_props(old: &AndroidNode, new: &AndroidNode, ops: &mut Vec<Op>) {
     let id = new.id;
     let mut old_iter = old
         .props
         .iter()
-        .filter(|(p, _)| **p != prop::SHOW_TARGET)
+        .filter(|(p, _)| !is_resolved(**p))
         .peekable();
     let mut new_iter = new
         .props
         .iter()
-        .filter(|(p, _)| **p != prop::SHOW_TARGET)
+        .filter(|(p, _)| !is_resolved(**p))
         .peekable();
     loop {
         match (old_iter.peek(), new_iter.peek()) {
@@ -148,6 +157,11 @@ fn diff_props(old: &AndroidNode, new: &AndroidNode, ops: &mut Vec<Op>) {
             }
         }
     }
+}
+
+/// Props whose value is a node id that exists only after the diff.
+fn is_resolved(code: u8) -> bool {
+    code == prop::SHOW_TARGET || code == prop::SPOT_TARGET
 }
 
 /// For each new child, the index of the old child it continues, if any.

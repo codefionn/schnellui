@@ -19,9 +19,9 @@ use schnellui::template::DriveAction;
 use schnellui::template::{
     badge, column, dialog, divider, dock_area, drag_handle, dropdown, dropdown_option,
     grouped_tab_list, icon, image, link, list, list_item, loading_spinner, progress_bar, radio,
-    rich_text, row, scroll, stack, svg, switch, tab, tab_bar, tab_group, tab_node, table,
-    table_row, text_area, theme_provider, Button, Checkbox, Flex, Pad, Role, Slider, Spacer, Text,
-    TextInput, TrustedHtml,
+    rich_text, row, scroll, spotlight, stack, svg, switch, tab, tab_bar, tab_group, tab_node,
+    table, table_row, text_area, theme_provider, Button, Checkbox, ComponentRef, Flex, Pad, Role,
+    Slider, Spacer, Template, Text, TextInput, TrustedHtml,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -65,6 +65,9 @@ struct GalleryState {
     level: Signal<f32>,
     name: Signal<String>,
     notes: Signal<String>,
+    /// The component the tour step points at. Stable across renders, so the
+    /// live DOM keeps matching it.
+    tour_target: ComponentRef,
 }
 
 impl GalleryState {
@@ -76,6 +79,7 @@ impl GalleryState {
             level: create_signal(42.0),
             name: create_signal("Ada".to_string()),
             notes: create_signal("Native text area".to_string()),
+            tour_target: ComponentRef::new(),
         }
     }
 }
@@ -127,6 +131,7 @@ fn example_view(state: GalleryState) -> impl schnellui::template::Template {
     let list_state = state.clicks;
     let dropdown_state = state.name;
     let area_state = state.notes;
+    let tour_target = state.tour_target;
     let table_state = state.clicks;
 
     Pad::all(20.0).child(scroll().fill().child(
@@ -398,7 +403,15 @@ fn example_view(state: GalleryState) -> impl schnellui::template::Template {
             .child(
                 dialog()
                     .label("Native dialog")
-                    .child(Text::new("Dialog content remains part of normal gallery flow.")),
+                    .child(Text::new("Dialog content remains part of normal gallery flow."))
+                    .with_ref(tour_target),
+            )
+            // A coach mark without a dim, so the gallery stays readable.
+            .child(
+                spotlight(tour_target)
+                    .title("Tour step")
+                    .message("Spotlights point at any component by its reference.")
+                    .dim(false),
             )
             .child(CallbackHistory(state.clicks))
             .child(Text::dynamic(move || {

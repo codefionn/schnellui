@@ -96,6 +96,9 @@ pub struct AndroidNode {
     /// The target of this node's size query. SHOW_TARGET itself is filled in
     /// after the diff, see `queries`.
     pub(crate) query: Option<QueryTarget>,
+    /// The reference a Spotlight points at. SPOT_TARGET is filled in after the
+    /// diff, see `queries`.
+    pub(crate) spotlight_target: Option<ComponentRef>,
 }
 
 impl AndroidNode {
@@ -112,6 +115,7 @@ impl AndroidNode {
             theme: 0,
             component_ref: None,
             query: None,
+            spotlight_target: None,
         }
     }
 

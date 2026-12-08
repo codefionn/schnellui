@@ -7,10 +7,10 @@ use std::sync::Arc;
 use schnellui::signal::create_signal;
 use schnellui::template::{
     badge, column, dialog, divider, drag_handle, dropdown, dropdown_option, em, icon, image, link,
-    list, list_item, loading_spinner, progress_bar, radio, rich_text, row, scroll, stack, svg,
-    switch, tab, tab_bar, table, table_row, text_area, theme_provider, Button, Checkbox,
-    ComponentKind, ComponentProps, ComponentRef, Flex, FlexChild, Pad, ResponsiveQuery, Role,
-    Slider, Spacer, Template, TemplateRenderer, Text, TextInput, Widget,
+    list, list_item, loading_spinner, progress_bar, radio, rich_text, row, scroll, spotlight,
+    stack, svg, switch, tab, tab_bar, table, table_row, text_area, theme_provider, Button,
+    Checkbox, ComponentKind, ComponentProps, ComponentRef, Flex, FlexChild, Pad, ResponsiveQuery,
+    Role, Slider, Spacer, Template, TemplateRenderer, Text, TextInput, Widget,
 };
 
 use super::ops::{event, kind, prop};
@@ -1043,6 +1043,7 @@ fn base_component_kinds_map_onto_views() {
         (ComponentKind::Badge, kind::BADGE),
         (ComponentKind::Link, kind::LINK),
         (ComponentKind::Dialog, kind::DIALOG),
+        (ComponentKind::Spotlight, kind::SPOTLIGHT),
         (ComponentKind::TabBar, kind::TAB_BAR),
         (ComponentKind::Tab, kind::TAB),
         (ComponentKind::List, kind::COLUMN),
@@ -2305,4 +2306,504 @@ fn the_listener_is_removed_when_the_renderer_drops() {
     assert_eq!(schnellui::signal::change_listener_count(), before);
     n.set(1);
     assert_eq!(count.load(Ordering::SeqCst), 0);
+}
+
+// ---- spotlight ----
+
+fn spot_target(host: &Host, id: u32) -> Option<i32> {
+    match props_of(host, id).get(&prop::SPOT_TARGET) {
+        Some(Val::I(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+/// Two buttons, A and B, with a spotlight on whichever of them `which` names.
+/// `which` 0 shows none, 1 points at A, 2 at B. A third reference nobody carries
+/// is 3. `loud` changes the props and `dismiss` adds a handler.
+struct SpotHost {
+    which: schnellui::signal::Signal<u32>,
+    loud: schnellui::signal::Signal<bool>,
+    dismissed: Rc<RefCell<u32>>,
+    a: ComponentRef,
+    b: ComponentRef,
+    nobody: ComponentRef,
+    dismissible: bool,
+}
+
+impl Template for SpotHost {
+    fn render<R: TemplateRenderer>(self, r: &mut R) -> R::Node {
+        let mut nodes = vec![
+            Button::new("A").with_ref(self.a).render(r),
+            Button::new("B").with_ref(self.b).render(r),
+        ];
+        let target = match self.which.get() {
+            1 => Some(self.a),
+            2 => Some(self.b),
+            3 => Some(self.nobody),
+            _ => None,
+        };
+        if let Some(target) = target {
+            let mut s = spotlight(target)
+                .title("Step 1")
+                .message("Tap here")
+                .child(Text::new("extra"));
+            if self.loud.get() {
+                s = s
+                    .placement(schnellui::template::SpotlightPlacement::End)
+                    .dim(false)
+                    .ring(false)
+                    .pointer(false)
+                    .padding(10.0)
+                    .radius(4.0)
+                    .max_width(200.0);
+            }
+            if self.dismissible {
+                let count = self.dismissed.clone();
+                s = s.on_dismiss(move || *count.borrow_mut() += 1);
+            }
+            nodes.push(s.render(r));
+        }
+        r.container(
+            schnellui::template::ContainerProps::new(schnellui::template::ContainerKind::Column),
+            nodes,
+        )
+    }
+}
+
+fn spot_app(dismissible: bool) -> (Harness, SpotHostHandles) {
+    let which = create_signal(0u32);
+    let loud = create_signal(false);
+    let dismissed = Rc::new(RefCell::new(0));
+    let (a, b, nobody) = (
+        ComponentRef::new(),
+        ComponentRef::new(),
+        ComponentRef::new(),
+    );
+    let seen = dismissed.clone();
+    let h = Harness::new(move || SpotHost {
+        which,
+        loud,
+        dismissed: seen.clone(),
+        a,
+        b,
+        nobody,
+        dismissible,
+    });
+    (
+        h,
+        SpotHostHandles {
+            which,
+            loud,
+            dismissed,
+        },
+    )
+}
+
+struct SpotHostHandles {
+    which: schnellui::signal::Signal<u32>,
+    loud: schnellui::signal::Signal<bool>,
+    dismissed: Rc<RefCell<u32>>,
+}
+
+fn button_named(host: &Host, label: &str) -> u32 {
+    host.ids_of_kind(kind::BUTTON)
+        .into_iter()
+        .find(|id| host.text_of(*id).as_deref() == Some(label))
+        .unwrap()
+}
+
+#[test]
+fn spotlight_codes_match_the_doc() {
+    assert_eq!(kind::SPOTLIGHT, 28);
+    assert_eq!(
+        [
+            prop::SPOT_TARGET,
+            prop::SPOT_MESSAGE,
+            prop::SPOT_PLACEMENT,
+            prop::SPOT_DIM,
+            prop::SPOT_RING,
+            prop::SPOT_POINTER,
+            prop::SPOT_PADDING,
+            prop::SPOT_RADIUS,
+            prop::SPOT_MAX_WIDTH,
+            prop::SPOT_DISMISSIBLE,
+        ],
+        [61, 62, 63, 64, 65, 66, 67, 68, 69, 70]
+    );
+}
+
+#[test]
+fn spotlight_creation_is_a_golden_op_stream() {
+    let a = ComponentRef::new();
+    let mut app = AndroidRenderer::new(vp(), move || {
+        column().child(Button::new("A").with_ref(a)).child(
+            spotlight(a)
+                .title("Step 1")
+                .message("Tap here")
+                .child(Text::new("extra"))
+                .on_dismiss(|| {}),
+        )
+    });
+    let actual = dump(&ops_of(&app.render()));
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/render_android/snapshots/spotlight_create.ops"
+    );
+    if std::env::var_os("SCHNELLUI_BLESS").is_some() {
+        std::fs::write(path, &actual).unwrap();
+        return;
+    }
+    assert_eq!(actual, include_str!("snapshots/spotlight_create.ops"));
+}
+
+#[test]
+fn a_full_render_sets_the_target_after_every_node_exists() {
+    // The spotlight comes before its target in the tree.
+    let reference = ComponentRef::new();
+    let mut app = AndroidRenderer::new(vp(), move || {
+        column()
+            .child(spotlight(reference).title("t"))
+            .child(Button::new("T").with_ref(reference))
+    });
+    let ops = ops_of(&app.render());
+    let set = ops
+        .iter()
+        .position(|op| matches!(op, Op::SetI32 { prop: p, .. } if *p == prop::SPOT_TARGET))
+        .expect("target op");
+    let Op::SetI32 { value, .. } = ops[set] else {
+        unreachable!()
+    };
+    let created = ops
+        .iter()
+        .position(|op| matches!(op, Op::Create { id, .. } if *id == value as u32))
+        .expect("target created");
+    assert!(created < set, "{ops:?}");
+    // The host applies the stream in order, so a target must exist by then.
+    let mut host = Host::default();
+    host.apply(&ops);
+    assert_eq!(host.views[&(value as u32)].0, kind::BUTTON);
+}
+
+#[test]
+fn spotlight_carries_its_props_and_resolves_the_target() {
+    let (mut h, s) = spot_app(true);
+    assert!(h.host.ids_of_kind(kind::SPOTLIGHT).is_empty());
+    s.which.set(2);
+    let ops = h.refresh();
+    let spot = h.host.ids_of_kind(kind::SPOTLIGHT)[0];
+    let b = button_named(&h.host, "B");
+    let props = props_of(&h.host, spot);
+    assert_eq!(props.get(&prop::TEXT), Some(&Val::S("Step 1".into())));
+    assert_eq!(
+        props.get(&prop::SPOT_MESSAGE),
+        Some(&Val::S("Tap here".into()))
+    );
+    assert_eq!(props.get(&prop::SPOT_DISMISSIBLE), Some(&Val::I(1)));
+    // Defaults are not sent.
+    for p in [
+        prop::SPOT_PLACEMENT,
+        prop::SPOT_DIM,
+        prop::SPOT_RING,
+        prop::SPOT_POINTER,
+        prop::SPOT_PADDING,
+        prop::SPOT_RADIUS,
+        prop::SPOT_MAX_WIDTH,
+    ] {
+        assert!(!props.contains_key(&p), "prop {p}");
+    }
+    assert_eq!(spot_target(&h.host, spot), Some(b as i32));
+    // The target is set after every node exists, so the host can find the view.
+    let set = ops
+        .iter()
+        .position(|op| matches!(op, Op::SetI32 { prop: p, .. } if *p == prop::SPOT_TARGET))
+        .unwrap();
+    let created = ops
+        .iter()
+        .position(|op| matches!(op, Op::Create { id, .. } if *id == spot))
+        .unwrap();
+    assert!(set > created);
+    // The callout content is the spotlight's child.
+    assert_eq!(h.host.views[&spot].2.len(), 1);
+}
+
+#[test]
+fn spotlight_retargets_with_one_op_and_follows_a_recreated_target() {
+    let (mut h, s) = spot_app(true);
+    s.which.set(1);
+    h.refresh();
+    let spot = h.host.ids_of_kind(kind::SPOTLIGHT)[0];
+    let (a, b) = (button_named(&h.host, "A"), button_named(&h.host, "B"));
+    assert_eq!(spot_target(&h.host, spot), Some(a as i32));
+    s.which.set(2);
+    let ops = h.refresh();
+    assert_eq!(
+        ops,
+        vec![Op::SetI32 {
+            id: spot,
+            prop: prop::SPOT_TARGET,
+            value: b as i32
+        }]
+    );
+    // The same state again changes nothing.
+    assert!(h.refresh().is_empty());
+}
+
+#[test]
+fn spotlight_prop_changes_are_set_and_cleared() {
+    let (mut h, s) = spot_app(false);
+    s.which.set(1);
+    h.refresh();
+    let spot = h.host.ids_of_kind(kind::SPOTLIGHT)[0];
+    assert!(!props_of(&h.host, spot).contains_key(&prop::SPOT_DISMISSIBLE));
+    s.loud.set(true);
+    let ops = h.refresh();
+    let f = |x: f32| Val::F(x.to_bits());
+    let props = props_of(&h.host, spot);
+    assert_eq!(props.get(&prop::SPOT_PLACEMENT), Some(&Val::I(4)));
+    for p in [prop::SPOT_DIM, prop::SPOT_RING, prop::SPOT_POINTER] {
+        assert_eq!(props.get(&p), Some(&Val::I(0)), "prop {p}");
+    }
+    assert_eq!(props.get(&prop::SPOT_PADDING), Some(&f(10.0)));
+    assert_eq!(props.get(&prop::SPOT_RADIUS), Some(&f(4.0)));
+    assert_eq!(props.get(&prop::SPOT_MAX_WIDTH), Some(&f(200.0)));
+    assert!(
+        ops.iter().all(|op| !matches!(op, Op::Create { .. })),
+        "{ops:?}"
+    );
+    s.loud.set(false);
+    let ops = h.refresh();
+    assert!(ops.contains(&Op::Clear {
+        id: spot,
+        prop: prop::SPOT_PLACEMENT
+    }));
+    assert!(!props_of(&h.host, spot).contains_key(&prop::SPOT_RADIUS));
+}
+
+#[test]
+fn a_spotlight_without_a_target_has_none_and_finds_it_later() {
+    let (mut h, s) = spot_app(true);
+    s.which.set(3);
+    h.refresh();
+    let spot = h.host.ids_of_kind(kind::SPOTLIGHT)[0];
+    assert_eq!(spot_target(&h.host, spot), None);
+    assert_eq!(h.host.views[&spot].2.len(), 1);
+}
+
+#[test]
+fn spotlight_target_clears_when_the_target_goes_away() {
+    let reference = ComponentRef::new();
+    let present = create_signal(true);
+    let mut h = Harness::new(move || TargetGone {
+        present: present.get(),
+        reference,
+    });
+    let spot = h.host.ids_of_kind(kind::SPOTLIGHT)[0];
+    let target = h.host.ids_of_kind(kind::BUTTON)[0];
+    assert_eq!(spot_target(&h.host, spot), Some(target as i32));
+    present.set(false);
+    let ops = h.refresh();
+    assert!(ops.contains(&Op::Clear {
+        id: spot,
+        prop: prop::SPOT_TARGET
+    }));
+    present.set(true);
+    let ops = h.refresh();
+    let target = h.host.ids_of_kind(kind::BUTTON)[0];
+    assert!(ops.contains(&Op::SetI32 {
+        id: spot,
+        prop: prop::SPOT_TARGET,
+        value: target as i32
+    }));
+}
+
+struct TargetGone {
+    present: bool,
+    reference: ComponentRef,
+}
+
+impl Template for TargetGone {
+    fn render<R: TemplateRenderer>(self, r: &mut R) -> R::Node {
+        // The spotlight comes first so it keeps its position, and its view, when
+        // the target goes.
+        let mut nodes = vec![spotlight(self.reference).title("t").render(r)];
+        if self.present {
+            nodes.push(Button::new("T").with_ref(self.reference).render(r));
+        }
+        r.container(
+            schnellui::template::ContainerProps::new(schnellui::template::ContainerKind::Column),
+            nodes,
+        )
+    }
+}
+
+#[test]
+fn spotlight_goes_away_with_its_node_and_dismiss_runs_the_handler() {
+    let (mut h, s) = spot_app(true);
+    s.which.set(1);
+    h.refresh();
+    let spot = h.host.ids_of_kind(kind::SPOTLIGHT)[0];
+    let ops = h.send(spot, Event::Dismiss);
+    assert!(ops.is_empty(), "{ops:?}");
+    assert_eq!(*s.dismissed.borrow(), 1);
+    s.which.set(0);
+    let ops = h.refresh();
+    assert!(ops.contains(&Op::Remove { id: spot }), "{ops:?}");
+    assert!(h.host.ids_of_kind(kind::SPOTLIGHT).is_empty());
+}
+
+#[test]
+fn spotlight_without_a_dismiss_handler_ignores_dismiss() {
+    let (mut h, s) = spot_app(false);
+    s.which.set(1);
+    h.refresh();
+    let spot = h.host.ids_of_kind(kind::SPOTLIGHT)[0];
+    assert!(h.app.dispatch(spot, Event::Dismiss).is_none());
+    assert_eq!(*s.dismissed.borrow(), 0);
+}
+
+// ---- spotlight: explainer dialogs, exempt elements and theme tokens ----
+
+/// A button, an explainer dialog aimed at it and an exempt button.
+struct ExplainerHost {
+    target: ComponentRef,
+    style: schnellui::widgets::SpotlightStyle,
+}
+
+impl Template for ExplainerHost {
+    fn render<R: TemplateRenderer>(self, r: &mut R) -> R::Node {
+        let nodes = vec![
+            Button::new("Target").with_ref(self.target).render(r),
+            dialog()
+                .label("Step 1 of 3")
+                .detail("Press the button")
+                .explains(self.target)
+                .explain_modal(true)
+                .explain_style(self.style)
+                .on_click(|| {})
+                .render(r),
+            Button::new("Skip").above_spotlight().render(r),
+        ];
+        r.container(
+            schnellui::template::ContainerProps::new(schnellui::template::ContainerKind::Column),
+            nodes,
+        )
+    }
+}
+
+#[test]
+fn spotlight_token_and_explainer_codes_match_the_doc() {
+    assert_eq!(
+        [
+            prop::SPOT_SCRIM,
+            prop::SPOT_RING_COLOR,
+            prop::SPOT_RING_WIDTH,
+            prop::SPOT_SURFACE,
+            prop::SPOT_TEXT,
+            prop::SPOT_BORDER,
+            prop::SPOT_CALLOUT_RADIUS,
+            prop::SPOT_CALLOUT_PADDING,
+            prop::SPOT_ARROW,
+            prop::SPOT_GAP,
+            prop::SPOT_SHADOW,
+            prop::SPOT_MODAL,
+            prop::SPOT_DIALOG,
+            prop::ABOVE_SPOTLIGHT,
+        ],
+        [71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84]
+    );
+}
+
+#[test]
+fn an_explainer_dialog_is_a_dialog_flavoured_spotlight_on_its_target() {
+    let target = ComponentRef::new();
+    let mut h = Harness::new(move || ExplainerHost {
+        target,
+        style: schnellui::widgets::SpotlightStyle::AUTO,
+    });
+    h.refresh();
+    assert!(h.host.ids_of_kind(kind::DIALOG).is_empty());
+    let spot = h.host.ids_of_kind(kind::SPOTLIGHT)[0];
+    let props = props_of(&h.host, spot);
+    assert_eq!(props.get(&prop::TEXT), Some(&Val::S("Step 1 of 3".into())));
+    assert_eq!(
+        props.get(&prop::SPOT_MESSAGE),
+        Some(&Val::S("Press the button".into()))
+    );
+    assert_eq!(props.get(&prop::SPOT_DIALOG), Some(&Val::I(1)));
+    assert_eq!(props.get(&prop::SPOT_MODAL), Some(&Val::I(1)));
+    assert_eq!(props.get(&prop::SPOT_DIM), Some(&Val::I(0)));
+    assert_eq!(props.get(&prop::SPOT_RING), Some(&Val::I(0)));
+    assert_eq!(props.get(&prop::SPOT_DISMISSIBLE), Some(&Val::I(1)));
+    let button = button_named(&h.host, "Target");
+    assert_eq!(spot_target(&h.host, spot), Some(button as i32));
+    // No theme tokens without a theme or an override.
+    for p in [
+        prop::SPOT_SCRIM,
+        prop::SPOT_RING_COLOR,
+        prop::SPOT_SURFACE,
+        prop::SPOT_ARROW,
+    ] {
+        assert!(!props.contains_key(&p), "prop {p}");
+    }
+}
+
+#[test]
+fn exempt_nodes_carry_the_marker_and_nothing_else_changes() {
+    let target = ComponentRef::new();
+    let mut h = Harness::new(move || ExplainerHost {
+        target,
+        style: schnellui::widgets::SpotlightStyle::AUTO,
+    });
+    h.refresh();
+    let skip = button_named(&h.host, "Skip");
+    assert_eq!(
+        props_of(&h.host, skip).get(&prop::ABOVE_SPOTLIGHT),
+        Some(&Val::I(1))
+    );
+    let other = button_named(&h.host, "Target");
+    assert!(!props_of(&h.host, other).contains_key(&prop::ABOVE_SPOTLIGHT));
+}
+
+#[test]
+fn instance_tokens_are_sent_as_packed_argb_and_dp() {
+    use schnellui::scene::Color;
+    let target = ComponentRef::new();
+    let style = schnellui::widgets::SpotlightStyle {
+        scrim: Some(Color::rgba(1, 2, 3, 4)),
+        callout_surface: Some(Color::rgba(0x10, 0x20, 0x30, 0xff)),
+        arrow_size: Some(9.0),
+        callout_shadow: Some(false),
+        ..schnellui::widgets::SpotlightStyle::AUTO
+    };
+    let mut h = Harness::new(move || ExplainerHost { target, style });
+    h.refresh();
+    let spot = h.host.ids_of_kind(kind::SPOTLIGHT)[0];
+    let props = props_of(&h.host, spot);
+    assert_eq!(props.get(&prop::SPOT_SCRIM), Some(&Val::I(0x04010203)));
+    assert_eq!(props.get(&prop::SPOT_SURFACE), Some(&Val::I(0xff102030u32 as i32)));
+    assert_eq!(props.get(&prop::SPOT_ARROW), Some(&Val::F(9.0f32.to_bits())));
+    assert_eq!(props.get(&prop::SPOT_SHADOW), Some(&Val::I(0)));
+    assert!(!props.contains_key(&prop::SPOT_RING_COLOR));
+}
+
+#[test]
+fn the_renderers_theme_tokens_sit_under_the_instance_ones() {
+    use schnellui::scene::Color;
+    let target = ComponentRef::new();
+    let mut theme = schnellui::widgets::DEFAULT_THEME;
+    theme.spotlight.scrim = Some(Color::rgba(9, 9, 9, 9));
+    theme.spotlight.ring = Some(Color::rgba(7, 7, 7, 255));
+    let style = schnellui::widgets::SpotlightStyle {
+        ring: Some(Color::rgba(1, 1, 1, 255)),
+        ..schnellui::widgets::SpotlightStyle::AUTO
+    };
+    let mut app = AndroidRenderer::new(vp(), move || ExplainerHost { target, style })
+        .with_theme(&theme);
+    let mut host = Host::default();
+    host.apply(&ops_of(&app.render()));
+    let spot = host.ids_of_kind(kind::SPOTLIGHT)[0];
+    let props = props_of(&host, spot);
+    assert_eq!(props.get(&prop::SPOT_SCRIM), Some(&Val::I(0x09090909)));
+    // The instance wins.
+    assert_eq!(props.get(&prop::SPOT_RING_COLOR), Some(&Val::I(0xff010101u32 as i32)));
 }

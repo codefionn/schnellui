@@ -7,7 +7,7 @@
 
 use schnellui::scene::Color;
 use schnellui::widgets::{
-    ComponentInteractions, InteractionStates, InteractionStyle, Shape, Theme,
+    ComponentInteractions, InteractionStates, InteractionStyle, Shape, SpotlightStyle, Theme,
 };
 
 /// The default light design: a cool slate neutral ramp from ink to page.
@@ -42,6 +42,7 @@ const fn field_states(ink: Color, border: Color, accent: Color) -> ComponentInte
 
 /// A dark design with deep neutral surfaces and a lifted blue accent.
 pub const DARK: Theme = Theme {
+    spotlight: SpotlightStyle::AUTO,
     text: Color::rgb(0xe6, 0xe8, 0xec),
     text_muted: Color::rgb(0xa0, 0xa6, 0xb0),
     surface: Color::rgb(0x2a, 0x2d, 0x33),
@@ -68,6 +69,7 @@ pub const DARK: Theme = Theme {
 
 /// A warm light design with a green accent.
 pub const FOREST: Theme = Theme {
+    spotlight: SpotlightStyle::AUTO,
     text: Color::rgb(0x1d, 0x2a, 0x22),
     text_muted: Color::rgb(0x56, 0x66, 0x5c),
     surface: Color::rgb(0xfb, 0xfd, 0xf9),
@@ -99,6 +101,7 @@ pub const FOREST: Theme = Theme {
 
 /// A neo-brutalist design with square controls, ink frames, and hard shadows.
 pub const BRUTAL: Theme = Theme {
+    spotlight: SpotlightStyle::AUTO,
     text: Color::rgb(0x14, 0x12, 0x0e),
     text_muted: Color::rgb(0x57, 0x52, 0x48),
     surface: Color::WHITE,
@@ -143,6 +146,7 @@ pub const BRUTAL: Theme = Theme {
 
 /// A candy design with pill-shaped controls and an airy pastel palette.
 pub const CANDY: Theme = Theme {
+    spotlight: SpotlightStyle::AUTO,
     text: Color::rgb(0x53, 0x2b, 0x4d),
     text_muted: Color::rgb(0x7a, 0x5c, 0x73),
     surface: Color::WHITE,

@@ -45,6 +45,8 @@ mod context;
 pub use context::Context;
 mod dialog;
 pub use dialog::*;
+mod spotlight;
+pub use spotlight::*;
 mod form;
 pub use form::*;
 mod grouped_tabs;
@@ -73,6 +75,8 @@ mod uncontrolled;
 pub use uncontrolled::{control_changed_by_user, inherit_control_value};
 pub(crate) use uncontrolled::{note_authored, text_bits};
 mod theme;
+#[cfg(any(feature = "render-html", feature = "render-android"))]
+pub(crate) use theme::dims_with_black;
 pub use theme::*;
 mod virtual_list;
 pub use virtual_list::*;
@@ -280,6 +284,21 @@ pub trait View: 'static {
         Self: Sized,
     {
         Referenced::new(reference).child(self)
+    }
+
+    /// Keeps this component and everything in it out of every spotlight's dim:
+    /// it is not dimmed and takes the pointer first while a dim covers the
+    /// page. Use it for a step-by-step dialog or a control a tutorial must
+    /// leave working. The wrapper inserts no scene node and the component
+    /// keeps its layout slot, scroll clipping, tab order and accessibility.
+    ///
+    /// Popups and dialogs the component opens are overlays of their own and
+    /// are still dimmed. For a dialog, prefer [`Dialog::above_spotlight`].
+    fn above_spotlight(self) -> AboveSpotlight
+    where
+        Self: Sized,
+    {
+        AboveSpotlight::new().child(self)
     }
 }
 
@@ -1757,6 +1776,10 @@ struct WidgetRuntime {
     dialog_panels: SecondaryMap<WidgetId, dialog::DialogPanelState>,
     /// Active title-bar move or resize-handle pointer capture.
     dialog_pointer: Option<dialog::DialogPointerCapture>,
+    /// Behavior and last-known geometry of each mounted spotlight layer.
+    spotlights: SecondaryMap<WidgetId, spotlight::SpotlightState>,
+    /// Dense index of `spotlights`, walked once per frame.
+    spotlight_ids: Vec<WidgetId>,
     /// A possible/active content drag. The source survives pointer movement even
     /// when the cursor leaves its laid-out rect; `hovered` is decorated as the
     /// current drop preview.
@@ -1893,6 +1916,8 @@ pub fn reset(runtime: &Runtime) {
         rt.dialog_layer_ids.clear();
         rt.dialog_panels.clear();
         rt.dialog_pointer = None;
+        rt.spotlights.clear();
+        rt.spotlight_ids.clear();
         rt.drag_pointer = None;
         rt.splitter_hover = None;
         // In-flight rasterizations belong to the torn-down tree: bump the generation
@@ -2004,8 +2029,10 @@ pub fn purge_nodes(runtime: &Runtime, scene: &mut Scene, nodes: &[WidgetId]) {
             rt.areas.remove(id);
             rt.dialog_layers.remove(id);
             rt.dialog_panels.remove(id);
+            rt.spotlights.remove(id);
         }
         rt.scroll_ids.retain(|id| !removed(*id));
+        rt.spotlight_ids.retain(|id| !removed(*id));
         rt.dialog_layer_ids.retain(|id| !removed(*id));
         rt.spinner_ids.retain(|id| !removed(*id));
         rt.proximity_ids.retain(|id| !removed(*id));

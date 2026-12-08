@@ -650,6 +650,11 @@ pub fn reposition_node(runtime: &Runtime, scene: &mut Scene, id: WidgetId) {
     if dialog::reposition(runtime, scene, id) {
         return;
     }
+    // A spotlight layer paints in window space and is rewritten by
+    // `update_spotlights`; sliding it to its layout origin would break it.
+    if spotlight::reposition(scene, id) {
+        return;
+    }
     // Wrapping/aligned text owns its own absolute positioning (SOUL §8.1):
     // `emit_wrapped_paint` emits its glyphs at final aligned coordinates, so a
     // min-origin slide here would collapse the per-line alignment offset. Skip it.
@@ -952,6 +957,8 @@ pub fn dispatch_click(runtime: &Runtime, scene: &mut Scene, id: WidgetId) -> boo
         // The dialog layer is returned by modal backdrop hit-testing. A
         // persistent layer still captures the pointer; it simply has no action.
         WidgetKind::DialogLayer => dialog::dispatch_backdrop(runtime, scene, id),
+        // A press and release on a spotlight's dim backdrop dismisses its step.
+        WidgetKind::SpotlightLayer => spotlight::dispatch_backdrop(runtime, id),
         // A drag source's handle (a column) clicks when a press on it ends
         // without a drag, if it was given a click handler.
         WidgetKind::Column => {

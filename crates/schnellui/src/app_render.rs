@@ -282,7 +282,9 @@ impl App {
         // Assistive actions obey the same modal boundary as pointer and keyboard
         // input; obscured controls cannot be activated behind a dialog.
         if let Some(panel) = schnellui::widgets::active_modal_panel(&self.scene) {
-            if !schnellui::widgets::is_in_subtree(&self.scene, id, panel) {
+            if !schnellui::widgets::is_in_subtree(&self.scene, id, panel)
+                && !schnellui::widgets::in_spotlight(&self.scene, id)
+            {
                 return false;
             }
         }

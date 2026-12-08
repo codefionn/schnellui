@@ -258,6 +258,10 @@ impl TemplateRenderer for SceneTemplate {
         Box::new(crate::widgets::Responsive::new(query).child(child))
     }
 
+    fn above_spotlight(&mut self, child: Self::Node) -> Self::Node {
+        Box::new(crate::widgets::AboveSpotlight::new().child(child))
+    }
+
     fn component_ref(
         &mut self,
         reference: schnellui::scene::ComponentRef,
@@ -444,7 +448,49 @@ impl TemplateRenderer for SceneTemplate {
                 if let Some(height) = props.height {
                     dialog = dialog.height(height);
                 }
+                if let Some(config) = props.spotlight {
+                    dialog = dialog
+                        .explains(config.target)
+                        .explain_placement(map_placement(config.placement))
+                        .explain_pointer(config.pointer)
+                        .explain_dim(config.dim)
+                        .explain_ring(config.ring)
+                        .explain_style(config.style);
+                    if !config.modal {
+                        dialog = dialog.modeless();
+                    }
+                }
                 Box::new(dialog)
+            }
+            ComponentKind::Spotlight => {
+                let config = props.spotlight.unwrap_or_else(|| {
+                    crate::template::SpotlightProps::new(schnellui::scene::ComponentRef::new())
+                });
+                let mut spotlight = crate::widgets::Spotlight::new(config.target)
+                    .placement(map_placement(config.placement))
+                    .style(config.style)
+                    .modal(config.modal)
+                    .dim(config.dim)
+                    .ring(config.ring)
+                    .pointer(config.pointer)
+                    .padding(config.padding)
+                    .max_width(config.max_width);
+                if let Some(radius) = config.radius {
+                    spotlight = spotlight.radius(radius);
+                }
+                if !props.label.is_empty() {
+                    spotlight = spotlight.title(props.label);
+                }
+                if !props.detail.is_empty() {
+                    spotlight = spotlight.message(props.detail);
+                }
+                for child in children {
+                    spotlight = spotlight.child(child);
+                }
+                if let Some(handler) = props.on_click.take() {
+                    spotlight = spotlight.on_dismiss(handler);
+                }
+                Box::new(spotlight)
             }
             ComponentKind::TabBar => {
                 let mut bar = crate::widgets::TabBar::new();
@@ -649,6 +695,18 @@ impl TemplateRenderer for SceneTemplate {
 
 /// Lets an adapter-produced type-erased child be mounted as an ordinary retained
 /// view. The extra box is consumed immediately and does not survive in the scene.
+fn map_placement(placement: crate::template::SpotlightPlacement) -> crate::widgets::SpotlightPlacement {
+    use crate::template::SpotlightPlacement as T;
+    use crate::widgets::SpotlightPlacement as W;
+    match placement {
+        T::Auto => W::Auto,
+        T::Above => W::Above,
+        T::Below => W::Below,
+        T::Start => W::Start,
+        T::End => W::End,
+    }
+}
+
 impl View for AnyView {
     fn build(
         self: Box<Self>,

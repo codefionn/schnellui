@@ -147,6 +147,9 @@ pub struct Scene {
     /// Application-created component handles resolved to this mount's WidgetIds.
     component_refs: HashMap<ComponentRef, WidgetId>,
     component_refs_by_node: SecondaryMap<WidgetId, ComponentRef>,
+    /// Sparse accessibility relation: node -> the node that describes it
+    /// (AccessKit `described_by`). A spotlight's target points at its callout.
+    described_by: SecondaryMap<WidgetId, WidgetId>,
     /// the shared RGBA image atlas (SOUL §3.2) — retained scene *resources*, owned
     /// here so [`Primitive::ImageQuad`]s resolve against `&Scene` alone. Starts
     /// empty; an imageless app pays zero bytes.
@@ -287,6 +290,7 @@ impl Scene {
             hidden: SecondaryMap::new(),
             component_refs: HashMap::new(),
             component_refs_by_node: SecondaryMap::new(),
+            described_by: SecondaryMap::new(),
             images: ImageAtlas::new_empty(),
             a11y_dirty: Vec::new(),
             layout_dirty: Vec::new(),
@@ -402,6 +406,7 @@ impl Scene {
         if let Some(reference) = self.component_refs_by_node.remove(id) {
             self.component_refs.remove(&reference);
         }
+        self.described_by.remove(id);
     }
 
     /// Removes `root` and all of its descendants as one structural operation.
@@ -597,6 +602,33 @@ impl Scene {
             .get(&reference)
             .copied()
             .filter(|id| self.node(*id).is_some())
+    }
+
+    /// Declares that `describer` describes `id` (AccessKit `described_by`), or
+    /// clears the relation with `None`. Marks `id` a11y-dirty only when the
+    /// relation changes, so the incremental tree update re-sends that one node.
+    pub fn set_described_by(&mut self, id: WidgetId, describer: Option<WidgetId>) {
+        if !self.tree.contains_key(id) || self.described_by(id) == describer {
+            return;
+        }
+        match describer {
+            Some(describer) => {
+                self.described_by.insert(id, describer);
+            }
+            None => {
+                self.described_by.remove(id);
+            }
+        }
+        self.mark_dirty(id, DirtyFlags::A11Y);
+    }
+
+    /// The live node that describes `id`, if a relation was declared with
+    /// [`Scene::set_described_by`] and its describer is still mounted.
+    pub fn described_by(&self, id: WidgetId) -> Option<WidgetId> {
+        self.described_by
+            .get(id)
+            .copied()
+            .filter(|describer| self.tree.contains_key(*describer))
     }
 
     /// Returns the application-created stable reference attached to `id`, if any.

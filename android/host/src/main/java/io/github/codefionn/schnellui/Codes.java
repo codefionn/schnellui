@@ -49,6 +49,7 @@ public final class Codes {
     public static final int KIND_TABLE = 25;
     public static final int KIND_TABLE_ROW = 26;
     public static final int KIND_THEME_PROVIDER = 27;
+    public static final int KIND_SPOTLIGHT = 28;
 
     // Themes of CREATE_THEMED.
     public static final int THEME_LIGHT = 1;
@@ -99,6 +100,30 @@ public final class Codes {
     public static final int PROP_SHOW_MAX_W = 58;
     public static final int PROP_SHOW_MIN_H = 59;
     public static final int PROP_SHOW_MAX_H = 60;
+    public static final int PROP_SPOT_TARGET = 61;
+    public static final int PROP_SPOT_MESSAGE = 62;
+    public static final int PROP_SPOT_PLACEMENT = 63;
+    public static final int PROP_SPOT_DIM = 64;
+    public static final int PROP_SPOT_RING = 65;
+    public static final int PROP_SPOT_POINTER = 66;
+    public static final int PROP_SPOT_PADDING = 67;
+    public static final int PROP_SPOT_RADIUS = 68;
+    public static final int PROP_SPOT_MAX_WIDTH = 69;
+    public static final int PROP_SPOT_DISMISSIBLE = 70;
+    public static final int PROP_SPOT_SCRIM = 71;
+    public static final int PROP_SPOT_RING_COLOR = 72;
+    public static final int PROP_SPOT_RING_WIDTH = 73;
+    public static final int PROP_SPOT_SURFACE = 74;
+    public static final int PROP_SPOT_TEXT = 75;
+    public static final int PROP_SPOT_BORDER = 76;
+    public static final int PROP_SPOT_CALLOUT_RADIUS = 77;
+    public static final int PROP_SPOT_CALLOUT_PADDING = 78;
+    public static final int PROP_SPOT_ARROW = 79;
+    public static final int PROP_SPOT_GAP = 80;
+    public static final int PROP_SPOT_SHADOW = 81;
+    public static final int PROP_SPOT_MODAL = 82;
+    public static final int PROP_SPOT_DIALOG = 83;
+    public static final int PROP_ABOVE_SPOTLIGHT = 84;
 
     // Events.
     public static final int EVENT_CLICK = 1;

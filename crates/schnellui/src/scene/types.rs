@@ -291,6 +291,12 @@ pub enum WidgetKind {
     // scrim; the surface pads/columns its content and carries the dialog role.
     DialogLayer,
     Dialog,
+    // A spotlight is split like a dialog: the layer paints the dim, ring and
+    // arrow in window space and takes the input outside the hole; the callout
+    // is the semantic surface the app's content sits in. See
+    // `schnellui::widgets::Spotlight`.
+    SpotlightLayer,
+    SpotlightCallout,
 }
 
 impl WidgetKind {
@@ -311,6 +317,8 @@ impl WidgetKind {
                 | WidgetKind::TableRow
                 | WidgetKind::DialogLayer
                 | WidgetKind::Dialog
+                | WidgetKind::SpotlightLayer
+                | WidgetKind::SpotlightCallout
         )
     }
 }

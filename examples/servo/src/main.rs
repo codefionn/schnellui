@@ -84,6 +84,7 @@ const SERVO_THEME: Theme = Theme {
         frame: 1.0,
         shadow: 0.0,
     },
+    spotlight: schnellui::widgets::SpotlightStyle::AUTO,
 };
 
 type LiveBrowser = Rc<RefCell<Browser<ServoEngine>>>;

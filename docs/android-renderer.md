@@ -60,6 +60,7 @@ Ids are non-zero and never reused within one mount. A CREATE comes before any ot
 | 25 | Table | `TableLayout`. Columns share their width across rows. |
 | 26 | TableRow | `android.widget.TableRow`, at least 48 dp tall, with the `selectableItemBackground` ripple when enabled. It starts with one host-owned `TextView` cell per entry of ITEMS, each with 12 dp horizontal padding. Children follow the cells. SELECTED sets the activated state. |
 | 27 | ThemeProvider | vertical `LinearLayout` with 10 dp padding and a background in its theme's `colorBackground` with 8 dp rounded corners |
+| 28 | Spotlight | a zero-size placeholder `View` in its parent, like Dialog. Its overlay lives on top of the activity's content. See below. |
 | 24 | ListItem | horizontal `LinearLayout`, at least 48 dp tall, with the `selectableItemBackground` ripple when enabled. Its first view is a `TextView` showing TEXT, which the host owns. Children follow it. SELECTED sets the activated state. |
 
 ## Properties
@@ -88,7 +89,7 @@ A Slider, TextInput, TextArea or Progress with no WIDTH, MIN_WIDTH, FILL, GROW o
 | 22 | GAP | f32 | Row, Column | 0. Space between adjacent children. |
 | 23 | WRAP | bool | Row, Column | false. Hosts may ignore it for now. |
 | 24 | SCROLLBAR | bool | Scroll | false |
-| 30 | TEXT | string | Text, Button, TextInput, Switch, Radio, TextArea, Badge, Link, Tab, ListItem, Dialog (window title) | empty |
+| 30 | TEXT | string | Text, Button, TextInput, Switch, Radio, TextArea, Badge, Link, Tab, ListItem, Dialog (window title), Spotlight (callout title) | empty |
 | 31 | TEXT_SIZE | f32 | Text | view default |
 | 32 | TEXT_WRAP | i32 | Text | 0 no wrap, 1 word, 2 anywhere |
 | 33 | TEXT_ALIGN | i32 | Text | 0 start, 1 center, 2 end, 3 justify |
@@ -112,8 +113,32 @@ A Slider, TextInput, TextArea or Progress with no WIDTH, MIN_WIDTH, FILL, GROW o
 | 58 | SHOW_MAX_W | f32 | all | none |
 | 59 | SHOW_MIN_H | f32 | all | none |
 | 60 | SHOW_MAX_H | f32 | all | none |
+| 61 | SPOT_TARGET | i32 | Spotlight | none. The id of the node the spotlight points at. No value means the target is missing. |
+| 62 | SPOT_MESSAGE | string | Spotlight | empty. The callout's body text. |
+| 63 | SPOT_PLACEMENT | i32 | Spotlight | 0 auto, 1 above, 2 below, 3 start, 4 end |
+| 64 | SPOT_DIM | bool | Spotlight | true |
+| 65 | SPOT_RING | bool | Spotlight | true |
+| 66 | SPOT_POINTER | bool | Spotlight | true |
+| 67 | SPOT_PADDING | f32 | Spotlight | 6. dp between the target and the edge of the hole. |
+| 68 | SPOT_RADIUS | f32 | Spotlight | none, which means 8 dp plus half the padding. dp. |
+| 69 | SPOT_MAX_WIDTH | f32 | Spotlight | 320. dp. The widest the callout grows before its text wraps. |
+| 70 | SPOT_DISMISSIBLE | bool | Spotlight | false. True when the app handles DISMISS. |
+| 71 | SPOT_SCRIM | i32 | Spotlight | Packed 0xAARRGGBB colour of the dim. Host theme when absent. |
+| 72 | SPOT_RING_COLOR | i32 | Spotlight | Colour of the ring. Host accent when absent. |
+| 73 | SPOT_RING_WIDTH | f32 | Spotlight | Ring width in dp. 2 when absent. |
+| 74 | SPOT_SURFACE | i32 | Spotlight | Callout fill. Host surface when absent. |
+| 75 | SPOT_TEXT | i32 | Spotlight | Callout text. Contrast to the fill when absent. |
+| 76 | SPOT_BORDER | i32 | Spotlight | Callout border and arrow outline. Text colour at 25% when absent. |
+| 77 | SPOT_CALLOUT_RADIUS | f32 | Spotlight | Corner radius in dp. 10 when absent. |
+| 78 | SPOT_CALLOUT_PADDING | f32 | Spotlight | Padding in dp. 14 when absent. |
+| 79 | SPOT_ARROW | f32 | Spotlight | How far the arrow's tip sticks out, in dp. 7 when absent. |
+| 80 | SPOT_GAP | f32 | Spotlight | Space between hole and a callout without an arrow, in dp. 8 when absent. |
+| 81 | SPOT_SHADOW | bool | Spotlight | Callout shadow. True when absent. |
+| 82 | SPOT_MODAL | bool | Spotlight | false. True: the hole takes the pointer too, so nothing below is reachable except exempt views. |
+| 83 | SPOT_DIALOG | bool | Spotlight | false. True: the callout is a dialog, with an 18 sp heading, a rule and a close button that sends DISMISS when SPOT_DISMISSIBLE. |
+| 84 | ABOVE_SPOTLIGHT | bool | any | false. True: the view and its children are cut out of every spotlight's dim and take touches there, also under a modal spotlight. It keeps its place in the view tree. |
 
-Codes 47 to 49 and 51 are unused.
+Codes 47 to 49 and 51 are unused. Codes 61 to 70 belong to Spotlight.
 
 ## Events
 
@@ -124,7 +149,7 @@ Codes 47 to 49 and 51 are unused.
 | 3 | CHANGE | Slider | `f` is the value between MIN and MAX |
 | 4 | INPUT | TextInput, TextArea | `s` is the whole text |
 | 5 | SELECT | Dropdown | `i` is the index of the chosen option |
-| 6 | DISMISS | Dialog | none. The user pressed back or tapped outside. |
+| 6 | DISMISS | Dialog, Spotlight | none. The user pressed back or tapped outside a Dialog. For a Spotlight the user pressed back or Escape, or tapped the dim. |
 
 A `RadioButton` checks itself when tapped. Rust records CHECKED as true for a Radio before it runs the CLICK handler, so a handler that does not select it gets the view unchecked again. For SELECT Rust records SELECTED_INDEX the same way.
 
@@ -149,6 +174,27 @@ A view made by CREATE_THEMED keeps its theme for its lifetime. Rust stamps the t
 A Dialog node is a window. The host shows it while the node is attached to the tree under the root, and dismisses it when the node is removed or detached. INSERT with a Dialog as parent puts the child into the dialog's content, a vertical `LinearLayout` with 24 dp padding inside a `ScrollView`. TEXT is the window title. The dialog uses the activity's theme.
 
 The host never closes a dialog on its own. Back and outside taps send DISMISS and leave the window open. The app closes it by rendering without the node. When the activity goes away the host dismisses every dialog window without sending DISMISS, and the next full render shows them again.
+
+## Spotlight
+
+A Spotlight points at one view, for tutorials and coach marks. Like a Dialog, its own view is a zero-size placeholder. The host shows an overlay while the node is attached under the root, VISIBLE and its query matches, and removes it when the node is removed or detached.
+
+The overlay is a `FrameLayout` added on top of the content frame of the window (the parent of the container that holds the root). It draws, in this order:
+
+1. the dim, a 59% black scrim over the whole overlay with a rounded hole around the target. The hole is the target's visible rectangle in window coordinates, grown by SPOT_PADDING. Its radius is SPOT_RADIUS, or 8 dp plus half the padding, and never more than half the hole's shorter side.
+2. the ring, a 2 dp stroke in the theme accent color around the hole, when SPOT_RING is true.
+3. the callout, a card with elevation. Its views are the title (TEXT, 16 sp bold), the message (SPOT_MESSAGE, 14 sp), then the node's children, 6 dp apart. The card is at most SPOT_MAX_WIDTH wide and keeps 12 dp from the window edge, and from the system insets that the container pads.
+4. the arrow, when SPOT_POINTER is true and there is a target: a triangle on the card's edge that faces the target, aimed at the center of the hole and kept off the card's rounded corners.
+
+The callout side follows the rules of the retained renderer. Auto tries below, above, end, then start, and takes the side with the most room when none fits. An explicit side flips to its opposite when it does not fit. End and start are the right and left sides. Without a target, or with one that is not on screen, the callout is centered, the dim covers everything, and there are no ring and no arrow.
+
+The host reads the target's rectangle before every frame and after every layout, so scrolling, rotation and animation move the hole and the callout. The first time a target is laid out, the host scrolls it into view with `requestRectangleOnScreen`.
+
+Touches: the callout gets its own. A touch that starts in the hole goes to the target. Any other touch is swallowed while SPOT_DIM is true, and a tap on it sends DISMISS if SPOT_DISMISSIBLE is true. With SPOT_DIM false every touch outside the callout passes through. Back and Escape send DISMISS for the topmost visible spotlight that is dismissible. Without a handler they do nothing special.
+
+SPOT_TARGET is the id of the node that carries the spotlight's component reference. Rust sets it after the diff, as it does SHOW_TARGET, so the node exists when the op arrives. Any node of the tree can be the target. Rust sends a new value when the reference moves to another node, and CLEAR when no node has it. The host finds the view from the id.
+
+Accessibility: the callout card has the title as its accessibility pane title (API 28 and later), or the host announces title and message when it shows (before 28), and a dialog class name. The title is a heading. The dim is not important for accessibility, and the content under it is not hidden. The target is traversed just before the callout, so a screen reader reads the target and then its explanation.
 
 ## JNI
 
@@ -201,6 +247,8 @@ An app exports these symbols with `schnellui::android_app!(|| view)` from a `cdy
 - Badge: TEXT from `label`.
 - Link: TEXT from `label`, HREF from `value`, CLICK runs `on_click`.
 - Dialog: TEXT from `label`, children as content. DISMISS runs `on_click`, because `ComponentProps` has no dismiss handler.
+- Explainer Dialog (a Dialog with `explains`): the same SPOTLIGHT node, with SPOT_DIALOG, SPOT_MODAL when modal, and SPOT_DIM and SPOT_RING false unless asked for. The theme's spotlight tokens (`AndroidRenderer::with_theme`) fill SPOT_SCRIM to SPOT_SHADOW, hole padding and radius, under what the instance sets. `above_spotlight()` sets ABOVE_SPOTLIGHT on the child's node.
+- Spotlight: TEXT from `label`, SPOT_MESSAGE from `detail`, the other SPOT props from `spotlight`, children as the callout's content. A prop with its default value is not sent. DISMISS runs `on_click`, and SPOT_DISMISSIBLE is true when there is one. The target reference decides SPOT_TARGET.
 - TabBar: children as content, A11Y_LABEL from `label`. Tab: TEXT from `label`, SELECTED, CLICK runs `on_click`.
 - List: a Column with ROLE list and A11Y_LABEL from `label`. ListItem: TEXT from `label`, SELECTED, children as content, CLICK runs `on_click`.
 
@@ -215,7 +263,7 @@ A Dropdown or ProgressBar with a non-empty label is wrapped in a Column that hol
 
 ## Diff
 
-Children are matched by key first, then by position and kind among unkeyed siblings. A matched node keeps its id and gets SET or CLEAR ops for changed props only. A keyed node that changed position gets one INSERT and keeps its view. An unmatched old node gets REMOVE. An unmatched new node gets CREATE, its props and an INSERT. A node whose kind changed is removed and created again.
+Children are matched by key first, then by position and kind among unkeyed siblings. A matched node keeps its id and gets SET or CLEAR ops for changed props only. SHOW_TARGET and SPOT_TARGET come last, after every node of the diff exists. A keyed node that changed position gets one INSERT and keeps its view. An unmatched old node gets REMOVE. An unmatched new node gets CREATE, its props and an INSERT. A node whose kind changed is removed and created again.
 
 ## Not supported
 

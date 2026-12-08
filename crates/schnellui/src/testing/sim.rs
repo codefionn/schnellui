@@ -569,6 +569,7 @@ pub fn structure(tree: &A11yTreeDump) -> A11yTreeDump {
     fn strip(node: &A11yNodeDump) -> A11yNodeDump {
         A11yNodeDump {
             id: 0,
+            described_by: node.described_by.map(|_| 0),
             state: node
                 .state
                 .iter()

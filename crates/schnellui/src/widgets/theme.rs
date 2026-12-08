@@ -206,6 +206,146 @@ pub enum InteractionState {
     Active,
 }
 
+/// The look of spotlights (on-screen highlights that point at one element) and
+/// of explainer dialogs. Every token is optional: `None` derives it from the
+/// theme's colours and shape, so a theme that never sets one keeps the classic
+/// look (a dim in the text ink, an accent ring, a popup-like callout).
+///
+/// A `Spotlight` or an explainer `Dialog` can override single tokens for one
+/// instance; those win over the theme's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpotlightStyle {
+    /// The dim over everything but the hole. Derived: the text colour at
+    /// about 60% opacity, or black at the same strength when the text is
+    /// lighter than the page (a dark theme).
+    pub scrim: Option<Color>,
+    /// The ring around the hole. Derived: the accent.
+    pub ring: Option<Color>,
+    /// Stroke width of the ring. Derived: 2.
+    pub ring_width: Option<f32>,
+    /// How far the hole reaches past the target's box. Derived: 6.
+    pub hole_padding: Option<f32>,
+    /// Corner radius of the hole and ring. Derived: the control radius of
+    /// [`Shape`] plus half the padding.
+    pub hole_radius: Option<f32>,
+    /// The callout's fill. Derived: [`Theme::surface`].
+    pub callout_surface: Option<Color>,
+    /// The callout's text. Derived: [`Theme::text`].
+    pub callout_text: Option<Color>,
+    /// The callout's border, and the arrow's. Derived: [`Theme::outline`].
+    pub callout_border: Option<Color>,
+    /// Whether the callout floats on a shadow. Derived: yes.
+    pub callout_shadow: Option<bool>,
+    /// The callout's corner radius. Derived: the popup radius of [`Shape`].
+    pub callout_radius: Option<f32>,
+    /// Padding inside the callout. Derived: 14.
+    pub callout_padding: Option<f32>,
+    /// How far the arrow's tip sticks out of the callout. Derived: 7.
+    pub arrow_size: Option<f32>,
+    /// Space between the hole and a callout without an arrow. Derived: 8.
+    pub gap: Option<f32>,
+}
+
+impl SpotlightStyle {
+    /// Every token derived from the theme.
+    pub const AUTO: SpotlightStyle = SpotlightStyle {
+        scrim: None,
+        ring: None,
+        ring_width: None,
+        hole_padding: None,
+        hole_radius: None,
+        callout_surface: None,
+        callout_text: None,
+        callout_border: None,
+        callout_shadow: None,
+        callout_radius: None,
+        callout_padding: None,
+        arrow_size: None,
+        gap: None,
+    };
+
+    /// `self` with every token it leaves open taken from `base`.
+    pub fn over(self, base: SpotlightStyle) -> SpotlightStyle {
+        SpotlightStyle {
+            scrim: self.scrim.or(base.scrim),
+            ring: self.ring.or(base.ring),
+            ring_width: self.ring_width.or(base.ring_width),
+            hole_padding: self.hole_padding.or(base.hole_padding),
+            hole_radius: self.hole_radius.or(base.hole_radius),
+            callout_surface: self.callout_surface.or(base.callout_surface),
+            callout_text: self.callout_text.or(base.callout_text),
+            callout_border: self.callout_border.or(base.callout_border),
+            callout_shadow: self.callout_shadow.or(base.callout_shadow),
+            callout_radius: self.callout_radius.or(base.callout_radius),
+            callout_padding: self.callout_padding.or(base.callout_padding),
+            arrow_size: self.arrow_size.or(base.arrow_size),
+            gap: self.gap.or(base.gap),
+        }
+    }
+
+    /// Every token as a concrete value under `theme`, with `self` taking
+    /// precedence over `theme.spotlight`.
+    pub fn resolve(self, theme: Theme) -> ResolvedSpotlightStyle {
+        let s = self.over(theme.spotlight);
+        ResolvedSpotlightStyle {
+            scrim: s.scrim.unwrap_or_else(|| derived_scrim(theme)),
+            ring: s.ring.unwrap_or(theme.accent),
+            ring_width: s.ring_width.unwrap_or(2.0).max(0.0),
+            hole_padding: s.hole_padding.unwrap_or(6.0).max(0.0),
+            hole_radius: s.hole_radius.map(|r| r.max(0.0)),
+            callout_surface: s.callout_surface.unwrap_or(theme.surface),
+            callout_text: s.callout_text.unwrap_or(theme.text),
+            callout_border: s.callout_border.unwrap_or(theme.outline),
+            callout_shadow: s.callout_shadow.unwrap_or(true),
+            callout_radius: s
+                .callout_radius
+                .unwrap_or_else(|| theme.shape.radius(6.0, 24.0).min(10.0))
+                .max(0.0),
+            callout_padding: s.callout_padding.unwrap_or(14.0).max(0.0),
+            arrow_size: s.arrow_size.unwrap_or(7.0).max(0.0),
+            gap: s.gap.unwrap_or(8.0).max(0.0),
+            frame: theme.shape.frame.max(1.0),
+        }
+    }
+}
+
+/// Whether `theme` has light text on a darker page. A spotlight dims such a
+/// theme with black: the text colour would veil the page in grey.
+pub(crate) fn dims_with_black(theme: &Theme) -> bool {
+    luminance(theme.text) > luminance(theme.page)
+}
+
+/// The scrim a spotlight uses when neither the theme nor the instance sets one.
+pub(crate) fn derived_scrim(theme: Theme) -> Color {
+    if dims_with_black(&theme) {
+        Color::rgba(0, 0, 0, 150)
+    } else {
+        Color::rgba(theme.text.r, theme.text.g, theme.text.b, 150)
+    }
+}
+
+/// A [`SpotlightStyle`] with every token settled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedSpotlightStyle {
+    pub scrim: Color,
+    pub ring: Color,
+    pub ring_width: f32,
+    pub hole_padding: f32,
+    /// `None` follows the theme's control radius at the hole's height.
+    pub hole_radius: Option<f32>,
+    pub callout_surface: Color,
+    pub callout_text: Color,
+    pub callout_border: Color,
+    pub callout_shadow: bool,
+    pub callout_radius: f32,
+    pub callout_padding: f32,
+    pub arrow_size: f32,
+    pub gap: f32,
+    /// Stroke of the callout's border and of the arrow's outline: the theme's
+    /// frame, at least a hairline.
+    pub frame: f32,
+}
+
 /// The design-system tokens (SOUL §8.1). Each token names a *role* in the UI,
 /// not a widget: the accent is one colour whether it fills a button, underlines
 /// a tab, or tints a focused input's border — that sameness is what makes a
@@ -252,6 +392,9 @@ pub struct Theme {
     /// the physical geometry tokens — roundness, density, frame, shadow
     /// (SOUL §8.1): a design system reshapes controls, not just recolours them.
     pub shape: Shape,
+    /// how spotlights and explainer dialogs look (see [`SpotlightStyle`]).
+    /// [`SpotlightStyle::AUTO`] derives all of it from the colours above.
+    pub spotlight: SpotlightStyle,
 }
 
 impl Theme {
@@ -534,6 +677,12 @@ impl Theme {
             media: color(self.media, other.media, t),
             page: color(self.page, other.page, t),
             shape: self.shape.lerp(other.shape, t),
+            // Overrides do not blend: the nearer end's wins.
+            spotlight: if t < 0.5 {
+                self.spotlight
+            } else {
+                other.spotlight
+            },
         }
     }
 }
@@ -638,6 +787,7 @@ pub const DEFAULT_THEME: Theme = Theme {
     media: Color::rgb(0xa9, 0xb2, 0xbf),
     page: Color::rgb(0xe9, 0xec, 0xf1),
     shape: Shape::CLASSIC,
+    spotlight: SpotlightStyle::AUTO,
 };
 
 impl Default for Theme {
@@ -824,7 +974,7 @@ pub(crate) fn forget_node_theme(runtime: &crate::widgets::Runtime, id: WidgetId)
 
 /// Gives every node of the subtree under `id` the provider's theme, except nodes
 /// an inner provider already claimed.
-fn remember_subtree_theme(
+pub(crate) fn remember_subtree_theme(
     runtime: &crate::widgets::Runtime,
     scene: &Scene,
     id: WidgetId,

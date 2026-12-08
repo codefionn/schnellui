@@ -5,6 +5,11 @@ use super::*;
 /// page; updates then call the function with the new markup.
 pub(crate) const RECONCILE_SCRIPT: &str = include_str!("reconcile.js");
 
+/// Positions spotlights from layout (see `spotlight.js`). Installed once per page
+/// before the first patch; `document()` also inlines it into any page that
+/// holds a spotlight.
+pub(crate) const SPOTLIGHT_SCRIPT: &str = include_str!("spotlight.js");
+
 /// The function `RECONCILE_SCRIPT` installs.
 pub(crate) const PATCH_FUNCTION: &str = "__schnelluiPatch";
 

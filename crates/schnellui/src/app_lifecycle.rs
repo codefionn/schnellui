@@ -134,6 +134,12 @@ impl App {
         self.scene.resolve_ref(reference)
     }
 
+    /// What every mounted [`Spotlight`](schnellui::widgets::Spotlight) shows now,
+    /// in window coordinates. A cold-path read for tests and agents.
+    pub fn spotlights(&self) -> Vec<schnellui::widgets::SpotlightInfo> {
+        schnellui::widgets::spotlights(&self.widgets)
+    }
+
     /// Rebuilds one referenced branch without reconstructing the surrounding app.
     ///
     /// Widget/layout records owned by the old branch are retired before `view` is
@@ -861,6 +867,10 @@ impl App {
         // actual variable row heights afterwards. At most two follow-up passes
         // absorb an initial viewport and changed estimates; clean frames still do
         // no list work and take the ordinary single-pass path.
+        // A spotlight layer is as big as the window, whatever the root content is.
+        if schnellui::widgets::fit_spotlight_layers(&self.widgets, &mut self.layout, self.size) {
+            self.laid_out = false;
+        }
         for _ in 0..3 {
             let virtual_changed = schnellui::widgets::reconcile_virtual_lists(
                 &self.widgets,
@@ -977,6 +987,10 @@ impl App {
             &mut self.text,
             &mut self.atlas,
         );
+
+        // Spotlights follow their targets: after layout, scroll offsets and the
+        // widget repaints above, so the hole is where the target is drawn.
+        schnellui::widgets::update_spotlights(&self.widgets, &mut self.scene, &mut self.text);
 
         // Widget repaints above re-emit primitives in theme colours; put bound
         // colours back on the repainted nodes (no closure calls) before the

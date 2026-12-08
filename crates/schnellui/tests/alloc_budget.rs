@@ -669,6 +669,136 @@ fn a_scrollbar_viewport_with_a_gutter_allocates_nothing_when_clean_or_scrolled()
     assert_eq!(info.count_total, 0, "scroll tick");
 }
 
+/// A spotlight on a button inside a scroll viewport, with a callout. The hole, ring
+/// and arrow are four primitives rewritten in place and the callout slides by its
+/// composite translation, so a clean frame and a scroll tick that moves the whole
+/// highlight stay at zero, and so does drawing them on the CPU.
+#[test]
+fn a_mounted_spotlight_allocates_nothing_when_clean_or_following_a_scroll() {
+    use schnellui::scene::ComponentRef;
+    use schnellui::widgets::Spotlight;
+
+    let target = ComponentRef::new();
+    let mut col = Column::new().align(Align::Stretch);
+    for i in 0..40 {
+        let button = Button::new(format!("Row {i}"));
+        col = if i == 10 {
+            col.child(button.with_ref(target))
+        } else {
+            col.child(button)
+        };
+    }
+    let mut app = App::mount_with_size(
+        Column::new()
+            .child(Scroll::new().size(300.0, 240.0).child(col))
+            .child(
+                Spotlight::new(target)
+                    .title("Here")
+                    .message("This is the row you want.")
+                    .child(Button::new("Next")),
+            ),
+        400,
+        300,
+    );
+    let mut renderer = SoftRenderer::new(400, 300);
+    app.frame();
+    let sv = app.find_widget(Role::ScrollView, None).expect("viewport");
+    let hole = app.spotlights()[0].hole.expect("the target is lit");
+    for _ in 0..3 {
+        app.dispatch_scroll(sv, 5.0);
+        app.frame();
+        renderer.render(app.scene(), app.glyph_atlas());
+        app.dispatch_scroll(sv, -5.0);
+        app.frame();
+        renderer.render(app.scene(), app.glyph_atlas());
+    }
+    let info = allocation_counter::measure(|| {
+        app.frame();
+    });
+    assert_eq!(info.count_total, 0, "clean frame with a spotlight mounted");
+    let info = allocation_counter::measure(|| {
+        app.dispatch_scroll(sv, std::hint::black_box(5.0));
+        app.frame();
+    });
+    assert_eq!(info.count_total, 0, "scroll tick moves the whole highlight");
+    assert_ne!(
+        app.spotlights()[0].hole,
+        Some(hole),
+        "the highlight followed"
+    );
+    let info = allocation_counter::measure(|| {
+        app.dispatch_scroll(sv, std::hint::black_box(-5.0));
+        app.frame();
+        std::hint::black_box(renderer.render(app.scene(), app.glyph_atlas()));
+    });
+    assert_eq!(info.count_total, 0, "scroll tick drawn on the CPU");
+}
+
+/// An explainer dialog on a button in a scroll viewport, with a styled callout, and an exempt
+/// button above the dim. They reuse the spotlight's primitives, so a clean frame and a scroll
+/// tick that moves the highlight stay at zero, drawn on the CPU too.
+#[test]
+fn a_mounted_explainer_and_exempt_element_allocate_nothing() {
+    use schnellui::scene::ComponentRef;
+    use schnellui::widgets::{Dialog, SpotlightStyle};
+
+    let target = ComponentRef::new();
+    let mut col = Column::new().align(Align::Stretch);
+    for i in 0..40 {
+        let button = Button::new(format!("Row {i}"));
+        col = if i == 10 {
+            col.child(button.with_ref(target))
+        } else {
+            col.child(button)
+        };
+    }
+    let style = SpotlightStyle {
+        scrim: Some(schnellui::scene::Color::rgba(0, 0, 40, 200)),
+        callout_radius: Some(4.0),
+        ..SpotlightStyle::AUTO
+    };
+    let mut app = App::mount_with_size(
+        Column::new()
+            .child(Scroll::new().size(300.0, 240.0).child(col))
+            .child(Button::new("Skip").above_spotlight())
+            .child(
+                Dialog::new("Step 1")
+                    .explains(target)
+                    .explain_dim(true)
+                    .explain_style(style)
+                    .child(Text::new("This is the row you want.")),
+            ),
+        400,
+        300,
+    );
+    let mut renderer = SoftRenderer::new(400, 300);
+    app.frame();
+    let sv = app.find_widget(Role::ScrollView, None).expect("viewport");
+    for _ in 0..3 {
+        app.dispatch_scroll(sv, 5.0);
+        app.frame();
+        renderer.render(app.scene(), app.glyph_atlas());
+        app.dispatch_scroll(sv, -5.0);
+        app.frame();
+        renderer.render(app.scene(), app.glyph_atlas());
+    }
+    let info = allocation_counter::measure(|| {
+        app.frame();
+    });
+    assert_eq!(info.count_total, 0, "clean frame with an explainer mounted");
+    let info = allocation_counter::measure(|| {
+        app.dispatch_scroll(sv, std::hint::black_box(5.0));
+        app.frame();
+    });
+    assert_eq!(info.count_total, 0, "scroll tick moves the explainer");
+    let info = allocation_counter::measure(|| {
+        app.dispatch_scroll(sv, std::hint::black_box(-5.0));
+        app.frame();
+        std::hint::black_box(renderer.render(app.scene(), app.glyph_atlas()));
+    });
+    assert_eq!(info.count_total, 0, "scroll tick drawn on the CPU");
+}
+
 /// A host-driven terminal for the patched-path gates: `rows` lines of 80 columns.
 /// Each revision bump rewrites row 3 with one of two strings that use the same
 /// glyphs in a different order, so the measured update reuses the glyph cache.

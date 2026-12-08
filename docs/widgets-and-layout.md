@@ -187,7 +187,8 @@ Every widget below lives in `schnellui::widgets` unless noted otherwise.
 - **`List` / `ListItem` / `ListRow`** — Single-selection lists with roving keyboard focus, leading marks, tooltips, and row-wide context menus.
 - **`VirtualList` / `VirtualListController<K>`** — Variable-height virtualized list that mounts only visible rows plus overscan and preserves widget state by key.
 - **`Table` / `TableRow` / `TableColumn`** — Multi-column data tables with header rows, sortable columns (`SortDirection`), row selection, and full table a11y semantics.
-- **`Dialog`** — Floating overlay surface. Fixed centered modal by default; composable with `.modeless()`, `.non_fixed()`, `.movable()`, `.resizable()`, `.decorated()` / `.undecorated()`, `.position(DialogPosition::...)`, `.persistent()`, and `.on_dismiss(...)`. Handles backdrop click, Escape dismissal, modal focus trapping, focus return on close, and stacked z-ordering.
+- **`Dialog`** — Floating overlay surface. Fixed centered modal by default; composable with `.modeless()`, `.non_fixed()`, `.movable()`, `.resizable()`, `.decorated()` / `.undecorated()`, `.position(DialogPosition::...)`, `.persistent()`, and `.on_dismiss(...)`. Handles backdrop click, Escape dismissal, modal focus trapping, focus return on close, and stacked z-ordering. `.explains(target)` makes it an explainer with an arrow to a component.
+- **`Spotlight`** — Dims the window around one component, rings it, and shows a callout with an arrow. `.above_spotlight()` keeps an element or dialog lit above the dim. See [Spotlights, Explainers & Tours](spotlights-and-tours.md).
 - **`DockArea`** — Spatial docking container (`DockPosition::Center | Left | Right | Top | Bottom`) with live drop-zone previews and zone labels.
 - **`ContextMenu`** — On-demand overlay menus with Cut/Copy/Paste/SelectAll, custom actions, and interactive slider rows.
 

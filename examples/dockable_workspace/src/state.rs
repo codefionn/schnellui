@@ -23,6 +23,7 @@ pub(crate) const MUTED: Color = Color::rgb(0x57, 0x54, 0x4d);
 pub(crate) const FOCUS: Color = Color::rgb(0xb8, 0x46, 0x1c);
 
 pub(crate) const WORKSPACE_THEME: Theme = Theme {
+    spotlight: schnellui::widgets::SpotlightStyle::AUTO,
     text: INK,
     text_muted: MUTED,
     surface: PANEL,

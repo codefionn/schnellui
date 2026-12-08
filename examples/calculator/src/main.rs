@@ -51,6 +51,7 @@ const LIGHTEN_ON_HOVER: schnellui::widgets::ComponentInteractions =
     };
 
 const CALCULATOR_THEME: Theme = Theme {
+    spotlight: schnellui::widgets::SpotlightStyle::AUTO,
     text: Color::rgb(0x20, 0x1d, 0x18),
     text_muted: Color::rgb(0x70, 0x69, 0x5d),
     surface: Color::rgb(0xff, 0xfc, 0xf2),

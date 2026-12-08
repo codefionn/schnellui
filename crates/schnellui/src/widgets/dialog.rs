@@ -12,11 +12,14 @@ use schnellui::a11y::{Role, StateFlags};
 use schnellui::layout::{
     Align, Container, ContainerStyle, EdgeInsets, FlexChild, Justify, LayoutEngine,
 };
-use schnellui::scene::{Color, Point, Primitive, Rect, Scene, Size, WidgetId, WidgetKind};
+use schnellui::scene::{
+    Color, ComponentRef, Point, Primitive, Rect, Scene, Size, WidgetId, WidgetKind,
+};
 
+use crate::widgets::spotlight::{DialogLook, EXEMPT_OVERLAY_LEVEL};
 use crate::widgets::{
     theme, theme_for, AnyView, BuildCtx, Button, ButtonAppearance, ClickHandler, Divider, Flex,
-    Row, Text, View,
+    Row, Spotlight, SpotlightPlacement, SpotlightStyle, Text, View,
 };
 
 const MODELESS_OVERLAY_LEVEL: u8 = 10;
@@ -151,6 +154,19 @@ pub struct Dialog {
     min_width: f32,
     min_height: f32,
     on_dismiss: Option<ClickHandler>,
+    explains: Option<Explained>,
+    above_spotlight: bool,
+}
+
+/// The element a dialog explains and how it points at it.
+#[derive(Clone, Copy)]
+struct Explained {
+    target: ComponentRef,
+    placement: SpotlightPlacement,
+    pointer: bool,
+    dim: Option<bool>,
+    ring: bool,
+    style: SpotlightStyle,
 }
 
 impl Dialog {
@@ -181,7 +197,98 @@ impl Dialog {
             min_width: 220.0,
             min_height: 120.0,
             on_dismiss: None,
+            explains: None,
+            above_spotlight: false,
         }
+    }
+
+    /// Makes this an explainer: the dialog sits beside `target` (a node tagged
+    /// with `View::with_ref`) and points at it with an arrow, instead of
+    /// taking a fixed position. It is placed by the rules of a
+    /// [`Spotlight`](crate::widgets::Spotlight) callout and follows the target
+    /// through scrolling and resizing.
+    ///
+    /// Everything else of a dialog applies: the title, content and buttons,
+    /// the close button, Escape and backdrop dismissal, and the modality. A
+    /// modal explainer dims the page except for a hole around the target and
+    /// takes the pointer everywhere outside the dialog; a modeless one dims
+    /// nothing and passes input on. `movable`, `resizable`, `position` and
+    /// `viewport_inset` do not apply. The target gets a `described_by` relation
+    /// to the dialog's content. Accessibility stays that of a non-modal dialog
+    /// even when the pointer is captured, so the target remains in the tree.
+    ///
+    /// ```ignore
+    /// let save = ComponentRef::new();
+    /// // in the page: Button::new("Save").with_ref(save)
+    /// Dialog::new("Save your work")
+    ///     .explains(save)
+    ///     .modeless()
+    ///     .on_dismiss(move || open.set(false))
+    ///     .child(Text::new("Press Save to keep your changes."))
+    /// ```
+    ///
+    /// Its presence in the tree is its visibility, as for any dialog.
+    pub fn explains(mut self, target: ComponentRef) -> Dialog {
+        self.explains = Some(Explained {
+            target,
+            placement: SpotlightPlacement::Auto,
+            pointer: true,
+            dim: None,
+            ring: false,
+            style: SpotlightStyle::AUTO,
+        });
+        self
+    }
+
+    /// Where an explainer goes relative to its target. Only with
+    /// [`explains`](Self::explains).
+    pub fn explain_placement(mut self, placement: SpotlightPlacement) -> Dialog {
+        if let Some(explained) = self.explains.as_mut() {
+            explained.placement = placement;
+        }
+        self
+    }
+
+    /// Whether an explainer draws an arrow to its target. On by default.
+    pub fn explain_pointer(mut self, pointer: bool) -> Dialog {
+        if let Some(explained) = self.explains.as_mut() {
+            explained.pointer = pointer;
+        }
+        self
+    }
+
+    /// Whether an explainer dims the page around its target. Follows the
+    /// modality by default: a modal explainer dims, a modeless one does not.
+    pub fn explain_dim(mut self, dim: bool) -> Dialog {
+        if let Some(explained) = self.explains.as_mut() {
+            explained.dim = Some(dim);
+        }
+        self
+    }
+
+    /// Whether an explainer rings its target. Off by default.
+    pub fn explain_ring(mut self, ring: bool) -> Dialog {
+        if let Some(explained) = self.explains.as_mut() {
+            explained.ring = ring;
+        }
+        self
+    }
+
+    /// Overrides single tokens of the theme's [`SpotlightStyle`] (scrim, ring,
+    /// arrow, hole) for this explainer.
+    pub fn explain_style(mut self, style: SpotlightStyle) -> Dialog {
+        if let Some(explained) = self.explains.as_mut() {
+            explained.style = style;
+        }
+        self
+    }
+
+    /// Lifts the dialog over every spotlight's dim, like
+    /// [`View::above_spotlight`] does an element. Use it for a central
+    /// step-by-step dialog that must stay usable while a spotlight dims the page.
+    pub fn above_spotlight(mut self) -> Dialog {
+        self.above_spotlight = true;
+        self
     }
 
     /// Appends content to the panel.
@@ -416,6 +523,11 @@ impl View for Dialog {
     fn build(self: Box<Self>, ctx: &mut BuildCtx, parent: Option<WidgetId>) -> WidgetId {
         let this = *self;
 
+        // An explainer is a spotlight whose callout is this dialog.
+        if let Some(explained) = this.explains {
+            return this.build_explainer(explained, ctx, parent);
+        }
+
         // A fixed dialog is portalled to the top retained ancestor. This makes a
         // declaration deep inside a column behave like CSS `position: fixed`
         // without introducing a second scene tree.
@@ -434,7 +546,9 @@ impl View for Dialog {
         ctx.scene.a11y_mut(layer).role = Role::Group.as_u16();
         ctx.scene.set_overlay_level(
             layer,
-            if this.modality == DialogModality::Modal {
+            if this.above_spotlight {
+                EXEMPT_OVERLAY_LEVEL
+            } else if this.modality == DialogModality::Modal {
                 MODAL_OVERLAY_LEVEL
             } else {
                 MODELESS_OVERLAY_LEVEL
@@ -587,6 +701,62 @@ impl View for Dialog {
         emit_layer_paint(&ctx.runtime, ctx.scene, layer);
         emit_panel_paint(&ctx.runtime, ctx.scene, panel);
         layer
+    }
+}
+
+impl Dialog {
+    /// Builds this dialog as a spotlight callout beside its target.
+    fn build_explainer(
+        self,
+        explained: Explained,
+        ctx: &mut BuildCtx,
+        parent: Option<WidgetId>,
+    ) -> WidgetId {
+        let modal = self.modality == DialogModality::Modal;
+        let dim = explained
+            .dim
+            .unwrap_or(modal && (self.theme_backdrop || self.backdrop.is_some()));
+        let mut style = explained.style;
+        if let Some(color) = self.backdrop {
+            style.scrim = Some(color);
+        }
+        if let Some(color) = self.surface {
+            style.callout_surface = Some(color);
+        }
+        if self.padding != EdgeInsets::all(24.0) {
+            style.callout_padding = Some(self.padding.left);
+        }
+        let mut spotlight = Spotlight::new(explained.target)
+            .style(style)
+            .placement(explained.placement)
+            .dim(dim)
+            .ring(explained.ring)
+            .pointer(explained.pointer)
+            .modal(modal)
+            .max_width(
+                self.width
+                    .unwrap_or(f32::MAX)
+                    .min(self.max_width.unwrap_or(f32::MAX))
+                    .min(640.0),
+            )
+            .dismiss_on_escape(self.dismiss_on_escape)
+            .dismiss_on_backdrop(self.dismiss_on_backdrop)
+            .dialog_look(DialogLook {
+                alert: self.alert,
+                decorated: self.decoration == DialogDecoration::Decorated && !self.title.is_empty(),
+                gap: self.gap,
+            })
+            .title(self.title);
+        if self.above_spotlight {
+            spotlight = spotlight.above_spotlight();
+        }
+        if let Some(handler) = self.on_dismiss {
+            spotlight = spotlight.on_dismiss(handler);
+        }
+        for child in self.children {
+            spotlight = spotlight.child(child);
+        }
+        Box::new(spotlight).build(ctx, parent)
     }
 }
 

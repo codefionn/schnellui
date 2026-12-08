@@ -30,7 +30,10 @@ impl App {
         let raised = target
             .filter(|id| {
                 schnellui::widgets::active_modal_panel(&self.scene)
-                    .map(|panel| schnellui::widgets::is_in_subtree(&self.scene, *id, panel))
+                    .map(|panel| {
+                        schnellui::widgets::is_in_subtree(&self.scene, *id, panel)
+                            || schnellui::widgets::in_spotlight(&self.scene, *id)
+                    })
                     .unwrap_or(true)
             })
             .map(|id| schnellui::widgets::foreground_dialog_for_widget(&mut self.scene, id))
@@ -127,7 +130,10 @@ impl App {
         let raised = target
             .filter(|id| {
                 schnellui::widgets::active_modal_panel(&self.scene)
-                    .map(|panel| schnellui::widgets::is_in_subtree(&self.scene, *id, panel))
+                    .map(|panel| {
+                        schnellui::widgets::is_in_subtree(&self.scene, *id, panel)
+                            || schnellui::widgets::in_spotlight(&self.scene, *id)
+                    })
                     .unwrap_or(true)
             })
             .map(|id| schnellui::widgets::foreground_dialog_for_widget(&mut self.scene, id))
@@ -248,7 +254,10 @@ impl App {
                 Some(group) => roving_entry(scene, order, group) == Some(id),
             };
             let in_modal = |id: WidgetId| {
-                modal.is_none_or(|p| schnellui::widgets::is_in_subtree(scene, id, p))
+                modal.is_none_or(|p| {
+                    schnellui::widgets::is_in_subtree(scene, id, p)
+                        || schnellui::widgets::in_spotlight(scene, id)
+                })
             };
             let in_scope = |id: &&WidgetId| in_modal(**id) && is_stop(**id);
             let first = || order.iter().find(in_scope).copied();
@@ -1082,6 +1091,12 @@ impl App {
     pub(crate) fn dispatch_escape(&mut self) -> Option<bool> {
         if self.cancel_drag() {
             return Some(true);
+        }
+        // A spotlight is above everything else that answers Escape.
+        if let Some(result) =
+            schnellui::widgets::dispatch_spotlight_escape(&self.widgets, &self.scene)
+        {
+            return Some(result);
         }
         if self.context_menu_is_open() {
             return Some(self.dismiss_context_menu());

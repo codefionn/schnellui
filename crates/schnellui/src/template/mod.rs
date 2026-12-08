@@ -14,6 +14,7 @@ pub use schnellui::layout::{
     ResponsiveTarget,
 };
 pub use schnellui::scene::ComponentRef;
+pub use schnellui::widgets::SpotlightStyle;
 
 /// The small set of layout primitives shared by renderers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +75,7 @@ pub enum ComponentKind {
     Link,
     Badge,
     Dialog,
+    Spotlight,
     GroupedTabList,
     TabGroup,
     TabNode,
@@ -92,7 +94,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Row,
         Self::Column,
         Self::Stack,
@@ -117,6 +119,7 @@ impl ComponentKind {
         Self::Link,
         Self::Badge,
         Self::Dialog,
+        Self::Spotlight,
         Self::GroupedTabList,
         Self::TabGroup,
         Self::TabNode,
@@ -160,6 +163,7 @@ impl ComponentKind {
             Self::Link => "Link",
             Self::Badge => "Badge",
             Self::Dialog => "Dialog",
+            Self::Spotlight => "Spotlight",
             Self::GroupedTabList => "GroupedTabList",
             Self::TabGroup => "TabGroup",
             Self::TabNode => "TabNode",
@@ -283,6 +287,9 @@ pub struct ComponentProps {
     pub on_toggle: Option<ToggleHandler>,
     pub on_change: Option<ChangeHandler>,
     pub on_input: Option<InputHandler>,
+    /// Target and presentation of a [`ComponentKind::Spotlight`]. Its title is
+    /// `label`, its message `detail`, its dismiss handler `on_click`.
+    pub spotlight: Option<SpotlightProps>,
 }
 
 impl ComponentProps {
@@ -307,6 +314,66 @@ impl ComponentProps {
             on_toggle: None,
             on_change: None,
             on_input: None,
+            spotlight: None,
+        }
+    }
+}
+
+/// Where a spotlight's callout goes relative to its target.
+///
+/// `Start` and `End` are the left and right sides on every renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpotlightPlacement {
+    /// The first side that fits, trying below, above, end, then start.
+    #[default]
+    Auto,
+    Above,
+    Below,
+    Start,
+    End,
+}
+
+/// The presentation of a [`ComponentKind::Spotlight`]: the component it points
+/// at and how it is lit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpotlightProps {
+    pub target: ComponentRef,
+    pub placement: SpotlightPlacement,
+    /// Dim everything except a hole around the target.
+    pub dim: bool,
+    /// Draw an accent ring around the hole.
+    pub ring: bool,
+    /// Draw an arrow from the callout to the target.
+    pub pointer: bool,
+    /// Space between the target and the edge of the hole.
+    pub padding: f32,
+    /// Corner radius of the hole; `None` follows the theme.
+    pub radius: Option<f32>,
+    /// Widest the callout grows before its text wraps.
+    pub max_width: f32,
+    /// Tokens that override the theme's [`SpotlightStyle`] for this spotlight.
+    pub style: SpotlightStyle,
+    /// Take the pointer in the hole too, so the target is not usable.
+    pub modal: bool,
+    /// The callout is a dialog (an explainer, see [`Widget::explains`]): a big
+    /// heading, a divider and a close button when there is a dismiss handler.
+    pub dialog: bool,
+}
+
+impl SpotlightProps {
+    pub fn new(target: ComponentRef) -> Self {
+        Self {
+            target,
+            placement: SpotlightPlacement::Auto,
+            dim: true,
+            ring: true,
+            pointer: true,
+            padding: 6.0,
+            radius: None,
+            max_width: 320.0,
+            style: SpotlightStyle::AUTO,
+            modal: false,
+            dialog: false,
         }
     }
 }
@@ -430,6 +497,11 @@ pub trait TemplateRenderer {
         let _ = key;
         child
     }
+    /// Keeps `child` out of every spotlight's dim (see [`Template::above_spotlight`]).
+    /// Backends without spotlights keep the default, which returns `child`.
+    fn above_spotlight(&mut self, child: Self::Node) -> Self::Node {
+        child
+    }
     fn text(&mut self, props: TextProps) -> Self::Node;
     fn button(&mut self, props: ButtonProps) -> Self::Node;
     fn checkbox(&mut self, props: CheckboxProps) -> Self::Node;
@@ -469,6 +541,14 @@ pub trait Template: Sized {
             key: key.into(),
             child: self,
         }
+    }
+
+    /// Keeps this component and everything in it out of every spotlight's dim:
+    /// it is not dimmed and takes the pointer first while a dim covers the page.
+    /// For a step-by-step dialog or a control a tutorial must leave working. The
+    /// wrapper adds no node and the component keeps its layout slot.
+    fn above_spotlight(self) -> AboveSpotlight<Self> {
+        AboveSpotlight { child: self }
     }
 }
 
@@ -717,6 +797,67 @@ impl<C> Widget<C> {
         self.props.on_input = Some(Box::new(handler));
         self
     }
+
+    /// Makes a [`dialog`] an explainer: it sits beside `target` (a template
+    /// tagged with [`Template::with_ref`]) and points at it with an arrow. It is
+    /// placed by the rules of a [`Spotlight`] callout, follows its target, and
+    /// keeps the dialog's title, children, dismiss handler (`on_click`) and
+    /// close button. Modeless and undimmed unless asked otherwise with
+    /// [`explain_modal`](Self::explain_modal) and [`explain_dim`](Self::explain_dim).
+    pub fn explains(mut self, target: ComponentRef) -> Self {
+        let mut config = SpotlightProps::new(target);
+        config.dim = false;
+        config.ring = false;
+        config.dialog = true;
+        self.props.spotlight = Some(config);
+        self
+    }
+    fn explainer(&mut self) -> Option<&mut SpotlightProps> {
+        self.props.spotlight.as_mut()
+    }
+    /// Where an explainer goes relative to its target.
+    pub fn explain_placement(mut self, placement: SpotlightPlacement) -> Self {
+        if let Some(config) = self.explainer() {
+            config.placement = placement;
+        }
+        self
+    }
+    /// Whether an explainer draws an arrow to its target. On by default.
+    pub fn explain_pointer(mut self, pointer: bool) -> Self {
+        if let Some(config) = self.explainer() {
+            config.pointer = pointer;
+        }
+        self
+    }
+    /// Whether an explainer dims the page around its target. Off by default.
+    pub fn explain_dim(mut self, dim: bool) -> Self {
+        if let Some(config) = self.explainer() {
+            config.dim = dim;
+        }
+        self
+    }
+    /// Whether an explainer rings its target. Off by default.
+    pub fn explain_ring(mut self, ring: bool) -> Self {
+        if let Some(config) = self.explainer() {
+            config.ring = ring;
+        }
+        self
+    }
+    /// Whether an explainer takes the pointer everywhere outside itself, the hole
+    /// included. Off by default.
+    pub fn explain_modal(mut self, modal: bool) -> Self {
+        if let Some(config) = self.explainer() {
+            config.modal = modal;
+        }
+        self
+    }
+    /// Overrides single tokens of the theme's [`SpotlightStyle`] for an explainer.
+    pub fn explain_style(mut self, style: SpotlightStyle) -> Self {
+        if let Some(config) = self.explainer() {
+            config.style = style;
+        }
+        self
+    }
 }
 
 impl<C: TemplateChildren> Template for Widget<C> {
@@ -762,6 +903,133 @@ widget_constructor!(rich_text, RichText);
 widget_constructor!(text_area, TextArea);
 widget_constructor!(svg, Svg);
 widget_constructor!(theme_provider, ThemeProvider);
+
+/// An on-screen highlight that points at one component, for tutorials and
+/// coach marks.
+///
+/// The target is any template tagged with [`Template::with_ref`]. The spotlight
+/// dims the page except for a rounded hole around it, rings the hole, and shows
+/// a callout (a non-modal dialog named by the title, with the message and any
+/// children) beside it, with an arrow aimed at the target. Pointer input in the
+/// hole reaches the target; elsewhere the dim swallows it. A press on the dim and
+/// Escape call [`on_dismiss`](Self::on_dismiss). A target that cannot be found
+/// leaves the callout centred over a full dim.
+///
+/// Declare it anywhere in the tree: it portals above the page on every renderer.
+/// Its presence is its visibility, so a tutorial steps by rendering a different
+/// spotlight.
+pub struct Spotlight<C = ()> {
+    props: ComponentProps,
+    children: C,
+}
+
+/// Starts a [`Spotlight`] pointing at `target`.
+pub fn spotlight(target: ComponentRef) -> Spotlight {
+    Spotlight::new(target)
+}
+
+impl Spotlight<()> {
+    pub fn new(target: ComponentRef) -> Self {
+        let mut props = ComponentProps::new(ComponentKind::Spotlight);
+        props.spotlight = Some(SpotlightProps::new(target));
+        Self {
+            props,
+            children: (),
+        }
+    }
+}
+
+impl<C> Spotlight<C> {
+    fn config(&mut self) -> &mut SpotlightProps {
+        self.props
+            .spotlight
+            .as_mut()
+            .expect("a spotlight always carries its props")
+    }
+
+    /// Extra callout content below the message, such as Next and Skip buttons.
+    pub fn child<V: Template>(self, child: V) -> Spotlight<(C, V)> {
+        Spotlight {
+            props: self.props,
+            children: (self.children, child),
+        }
+    }
+    /// The callout's heading and accessible name.
+    pub fn title(mut self, title: impl Into<Cow<'static, str>>) -> Self {
+        self.props.label = title.into();
+        self
+    }
+    /// The callout's body text. The target is described by it.
+    pub fn message(mut self, message: impl Into<Cow<'static, str>>) -> Self {
+        self.props.detail = message.into();
+        self
+    }
+    pub fn placement(mut self, placement: SpotlightPlacement) -> Self {
+        self.config().placement = placement;
+        self
+    }
+    pub fn dim(mut self, dim: bool) -> Self {
+        self.config().dim = dim;
+        self
+    }
+    pub fn ring(mut self, ring: bool) -> Self {
+        self.config().ring = ring;
+        self
+    }
+    pub fn pointer(mut self, pointer: bool) -> Self {
+        self.config().pointer = pointer;
+        self
+    }
+    pub fn padding(mut self, padding: f32) -> Self {
+        let padding = padding.max(0.0);
+        self.config().padding = padding;
+        self.config().style.hole_padding = Some(padding);
+        self
+    }
+    pub fn radius(mut self, radius: f32) -> Self {
+        let radius = radius.max(0.0);
+        self.config().radius = Some(radius);
+        self.config().style.hole_radius = Some(radius);
+        self
+    }
+    pub fn max_width(mut self, max_width: f32) -> Self {
+        self.config().max_width = max_width.max(0.0);
+        self
+    }
+    /// Overrides single tokens of the theme's [`SpotlightStyle`] for this spotlight.
+    pub fn style(mut self, style: SpotlightStyle) -> Self {
+        self.config().style = style.over(self.config().style);
+        self
+    }
+    /// The dim's colour, over the theme's.
+    pub fn scrim(mut self, color: schnellui::scene::Color) -> Self {
+        self.config().style.scrim = Some(color);
+        self
+    }
+    /// The ring's colour, over the theme's.
+    pub fn ring_color(mut self, color: schnellui::scene::Color) -> Self {
+        self.config().style.ring = Some(color);
+        self
+    }
+    /// Takes the pointer in the hole too, so the target is not usable.
+    pub fn modal(mut self, modal: bool) -> Self {
+        self.config().modal = modal;
+        self
+    }
+    /// Runs when the user presses Escape or presses the dim backdrop.
+    pub fn on_dismiss(mut self, handler: impl FnMut() + 'static) -> Self {
+        self.props.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl<C: TemplateChildren> Template for Spotlight<C> {
+    fn render<R: TemplateRenderer>(self, renderer: &mut R) -> R::Node {
+        let mut children = Vec::with_capacity(self.children.len());
+        self.children.render_children(renderer, &mut children);
+        renderer.component(self.props, children)
+    }
+}
 
 /// Type-level absence of a single child.
 #[derive(Clone, Copy, Debug, Default)]
@@ -920,6 +1188,19 @@ impl<V: Template> Template for Referenced<V> {
     fn render<R: TemplateRenderer>(self, renderer: &mut R) -> R::Node {
         let child = self.child.render(renderer);
         renderer.component_ref(self.reference, child)
+    }
+}
+
+/// Renderer-generic, node-transparent wrapper that lifts its child over the
+/// spotlight dims.
+pub struct AboveSpotlight<V> {
+    child: V,
+}
+
+impl<V: Template> Template for AboveSpotlight<V> {
+    fn render<R: TemplateRenderer>(self, renderer: &mut R) -> R::Node {
+        let child = self.child.render(renderer);
+        renderer.above_spotlight(child)
     }
 }
 
@@ -1271,6 +1552,28 @@ mod tests {
             trusted.props.markup.as_ref().map(TrustedHtml::as_str),
             Some("<svg></svg>")
         );
+    }
+
+    #[test]
+    fn spotlight_renders_through_a_generic_backend_with_its_callout_content() {
+        let target = ComponentRef::new();
+        let view = column().child(Button::new("Save").with_ref(target)).child(
+            spotlight(target)
+                .title("Save")
+                .message("Keeps your work.")
+                .placement(SpotlightPlacement::End)
+                .child(Button::new("Next")),
+        );
+        assert_eq!(
+            view.render(&mut Tags),
+            "Column(Ref(Button(Save)),Spotlight(Button(Next)))"
+        );
+        let defaults = spotlight(target);
+        let props = defaults.props.spotlight.expect("props");
+        assert!(props.dim && props.ring && props.pointer);
+        assert_eq!((props.padding, props.max_width), (6.0, 320.0));
+        assert_eq!(props.placement, SpotlightPlacement::Auto);
+        assert!(ComponentKind::ALL.contains(&ComponentKind::Spotlight));
     }
 
     #[test]

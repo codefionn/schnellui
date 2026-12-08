@@ -300,6 +300,20 @@ pub(crate) fn register_popup_surface(
     id: WidgetId,
 ) {
     let theme = theme_for(runtime, id);
+    let radius = theme.shape.radius(6.0, 24.0).min(POPUP_MAX_RADIUS);
+    register_popup_surface_styled(runtime, scene, id, radius, true);
+}
+
+/// [`register_popup_surface`] with the corner radius and shadow chosen by the
+/// caller, such as a spotlight's callout under its style.
+pub(crate) fn register_popup_surface_styled(
+    runtime: &crate::widgets::Runtime,
+    scene: &mut schnellui::scene::Scene,
+    id: WidgetId,
+    radius: f32,
+    shadow: bool,
+) {
+    let theme = theme_for(runtime, id);
     runtime.with(|runtime| {
         runtime.borrow_mut().panels.insert(
             id,
@@ -310,8 +324,8 @@ pub(crate) fn register_popup_surface(
                 rail: None,
                 rail_width: 0.0,
                 frame: theme.shape.frame.max(1.0),
-                radius: theme.shape.radius(6.0, 24.0).min(POPUP_MAX_RADIUS),
-                shadow: true,
+                radius,
+                shadow,
             },
         );
     });

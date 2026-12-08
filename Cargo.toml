@@ -21,6 +21,7 @@ members = [
     "examples/playground",
     "examples/rich_text",
     "examples/dialogs",
+    "examples/tour",
     "examples/global_shortcuts",
     "examples/global_menu",
     "examples/dockable_workspace",

@@ -39,6 +39,7 @@ pub mod kind {
     pub const TABLE: u8 = 25;
     pub const TABLE_ROW: u8 = 26;
     pub const THEME_PROVIDER: u8 = 27;
+    pub const SPOTLIGHT: u8 = 28;
 }
 
 /// Property codes.
@@ -93,6 +94,49 @@ pub mod prop {
     pub const SHOW_MAX_W: u8 = 58;
     pub const SHOW_MIN_H: u8 = 59;
     pub const SHOW_MAX_H: u8 = 60;
+    /// Spotlight target: the id of the node that carries the component reference
+    /// the spotlight points at. Resolved after the diff, like SHOW_TARGET. No
+    /// value means the target is missing and the callout is centred.
+    pub const SPOT_TARGET: u8 = 61;
+    /// Spotlight callout message, under the title in TEXT.
+    pub const SPOT_MESSAGE: u8 = 62;
+    /// Spotlight callout side: 0 auto, 1 above, 2 below, 3 start, 4 end.
+    pub const SPOT_PLACEMENT: u8 = 63;
+    pub const SPOT_DIM: u8 = 64;
+    pub const SPOT_RING: u8 = 65;
+    pub const SPOT_POINTER: u8 = 66;
+    /// Space between the target and the edge of the hole, dp.
+    pub const SPOT_PADDING: u8 = 67;
+    /// Corner radius of the hole, dp.
+    pub const SPOT_RADIUS: u8 = 68;
+    /// Widest the callout grows, dp.
+    pub const SPOT_MAX_WIDTH: u8 = 69;
+    /// Whether the app handles DISMISS. Back and a tap on the dim only dismiss then.
+    pub const SPOT_DISMISSIBLE: u8 = 70;
+    /// Spotlight tokens (see `SpotlightStyle`). Colours are packed `0xAARRGGBB`
+    /// ints, sizes dp. A token that is not sent is drawn from the host's theme.
+    /// The dim.
+    pub const SPOT_SCRIM: u8 = 71;
+    pub const SPOT_RING_COLOR: u8 = 72;
+    pub const SPOT_RING_WIDTH: u8 = 73;
+    /// The callout's fill, text and border.
+    pub const SPOT_SURFACE: u8 = 74;
+    pub const SPOT_TEXT: u8 = 75;
+    pub const SPOT_BORDER: u8 = 76;
+    pub const SPOT_CALLOUT_RADIUS: u8 = 77;
+    pub const SPOT_CALLOUT_PADDING: u8 = 78;
+    /// How far the arrow's tip sticks out of the callout.
+    pub const SPOT_ARROW: u8 = 79;
+    /// Space between the hole and a callout without an arrow.
+    pub const SPOT_GAP: u8 = 80;
+    pub const SPOT_SHADOW: u8 = 81;
+    /// The spotlight takes the pointer in its hole too.
+    pub const SPOT_MODAL: u8 = 82;
+    /// The callout is a dialog: a big heading, a rule and a close button.
+    pub const SPOT_DIALOG: u8 = 83;
+    /// On any node: it and its children are cut out of every spotlight's dim and
+    /// take the pointer there. The node stays where it is in the view tree.
+    pub const ABOVE_SPOTLIGHT: u8 = 84;
 }
 
 /// Event codes, as sent from the host.

@@ -1,0 +1,15 @@
+Create { id: 1, kind: 2 }
+Create { id: 2, kind: 6 }
+SetStr { id: 2, prop: 30, value: "A" }
+Insert { parent: 1, child: 2, index: 0 }
+Create { id: 3, kind: 28 }
+SetStr { id: 3, prop: 30, value: "Step 1" }
+SetStr { id: 3, prop: 62, value: "Tap here" }
+SetI32 { id: 3, prop: 70, value: 1 }
+Create { id: 4, kind: 5 }
+SetStr { id: 4, prop: 30, value: "extra" }
+SetF32 { id: 4, prop: 31, value: 16.0 }
+Insert { parent: 3, child: 4, index: 0 }
+Insert { parent: 1, child: 3, index: 1 }
+SetI32 { id: 3, prop: 61, value: 2 }
+SetRoot { id: 1 }

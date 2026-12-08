@@ -18,10 +18,10 @@ use schnellui::signal::{create_signal, Signal};
 use schnellui::template::svg;
 use schnellui::template::{
     badge, column, dialog, divider, drag_handle, dropdown, icon, image, link, list, list_item,
-    loading_spinner, progress_bar, radio, rich_text, row, scroll, switch, tab, tab_bar, table,
-    table_row, text_area, theme_provider, Align, Button, Checkbox, ComponentRef, ContainerKind,
-    ContainerProps, Pad, ResponsiveQuery, Slider, Spacer, Template, TemplateRenderer, Text,
-    TextInput,
+    loading_spinner, progress_bar, radio, rich_text, row, scroll, spotlight, switch, tab, tab_bar,
+    table, table_row, text_area, theme_provider, Align, Button, Checkbox, ComponentRef,
+    ContainerKind, ContainerProps, Pad, ResponsiveQuery, Slider, Spacer, Template,
+    TemplateRenderer, Text, TextInput,
 };
 
 /// A 1 by 1 red PNG, scaled up by the image view.
@@ -36,6 +36,9 @@ const NARROW: f32 = 120.0;
 const WIDE: f32 = 260.0;
 /// The text of a query shows from this content width on.
 const SHOW_FROM: f32 = 200.0;
+
+/// Steps of the tour.
+const TOUR_STEPS: usize = 3;
 
 const COLORS: [&str; 3] = ["Red", "Green", "Blue"];
 const TABS: [&str; 3] = ["One", "Two", "Three"];
@@ -63,6 +66,10 @@ pub struct Gallery {
     seconds: Signal<u32>,
     /// The reference the component query below looks for.
     target: ComponentRef,
+    /// The step of the tour: 0 is off, 1 to 3 point at the steps of `tour_refs`.
+    tour: Signal<u32>,
+    /// The Increment button, the Enabled checkbox and the Level slider.
+    tour_refs: [ComponentRef; TOUR_STEPS],
 }
 
 impl Gallery {
@@ -86,6 +93,12 @@ impl Gallery {
             component_wide: create_signal(false),
             seconds: create_signal(0),
             target: ComponentRef::new(),
+            tour: create_signal(0),
+            tour_refs: [
+                ComponentRef::new(),
+                ComponentRef::new(),
+                ComponentRef::new(),
+            ],
         }
     }
 
@@ -123,15 +136,15 @@ impl Gallery {
             component_wide,
             seconds,
             target,
+            tour,
+            tour_refs,
         } = *self;
 
-        let counter = column()
-            .gap(8.0)
-            .child(Text::new("Counter").size(20.0))
-            .child(Text::dynamic(move || {
-                format!("Clicked {} times", clicks.get())
-            }))
-            .child(Button::new("Increment").on_click(move || clicks.update(|n| *n += 1)));
+        let counter = CounterSection {
+            clicks,
+            tour,
+            refs: tour_refs,
+        };
 
         let checkbox = column()
             .gap(8.0)
@@ -139,7 +152,8 @@ impl Gallery {
             .child(
                 Checkbox::new(enabled.get())
                     .name("Enabled")
-                    .on_toggle(move |on| enabled.set(on)),
+                    .on_toggle(move |on| enabled.set(on))
+                    .with_ref(tour_refs[1]),
             )
             .child(Text::dynamic(move || {
                 if enabled.get() { "Enabled" } else { "Disabled" }.to_string()
@@ -152,7 +166,8 @@ impl Gallery {
                 Slider::new(level.get(), 0.0, 100.0)
                     .step(1.0)
                     .name("Level")
-                    .on_change(move |v| level.set(v)),
+                    .on_change(move |v| level.set(v))
+                    .with_ref(tour_refs[2]),
             )
             .child(Text::dynamic(move || format!("Level {:.0}", level.get())));
 
@@ -451,6 +466,67 @@ impl Default for Gallery {
     }
 }
 
+/// The counter, a button that starts the tour, and the tour itself. A spotlight points at
+/// a component by its reference, so it can sit anywhere in the tree. While it is shown
+/// its view is a placeholder and takes no room in the column.
+struct CounterSection {
+    clicks: Signal<i32>,
+    tour: Signal<u32>,
+    refs: [ComponentRef; TOUR_STEPS],
+}
+
+impl Template for CounterSection {
+    fn render<R: TemplateRenderer>(self, renderer: &mut R) -> R::Node {
+        let Self { clicks, tour, refs } = self;
+        let mut nodes = vec![
+            Text::new("Counter").size(20.0).render(renderer),
+            Text::dynamic(move || format!("Clicked {} times", clicks.get())).render(renderer),
+            Button::new("Increment")
+                .on_click(move || clicks.update(|n| *n += 1))
+                .with_ref(refs[0])
+                .render(renderer),
+            Button::new("Start tour")
+                .on_click(move || tour.set(1))
+                .render(renderer),
+        ];
+        let step = tour.get() as usize;
+        if (1..=TOUR_STEPS).contains(&step) {
+            let (title, message) = match step {
+                1 => (
+                    "Count taps",
+                    "Tap Increment and the number goes up. The button works while it is lit.",
+                ),
+                2 => (
+                    "Turn it off",
+                    "This checkbox enables and disables the demo.",
+                ),
+                _ => ("Slide it", "Drag the slider to change the level."),
+            };
+            let last = step == TOUR_STEPS;
+            nodes.push(
+                spotlight(refs[step - 1])
+                    .title(title)
+                    .message(message)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .child(
+                                Button::new(if last { "Done" } else { "Next" }).on_click(
+                                    move || tour.set(if last { 0 } else { step as u32 + 1 }),
+                                ),
+                            )
+                            .child(Button::new("Skip").on_click(move || tour.set(0))),
+                    )
+                    .on_dismiss(move || tour.set(0))
+                    .render(renderer),
+            );
+        }
+        let mut props = ContainerProps::new(ContainerKind::Column);
+        props.gap = 8.0;
+        renderer.container(props, nodes)
+    }
+}
+
 /// A button that opens a dialog. The dialog exists only while it is open, and
 /// DISMISS (back, or a tap outside) leaves it to the app to close it.
 struct DialogSection(Signal<bool>);
@@ -673,6 +749,65 @@ mod tests {
             prop: prop::TEXT,
             value: "1".into(),
         }));
+    }
+
+    #[test]
+    fn the_tour_walks_three_targets_and_ends() {
+        let mut app = mount(Viewport::new(360.0, 800.0, 2.0, false));
+        let ops = decode(&app.render()).unwrap();
+        assert!(kind_ids(&ops, kind::SPOTLIGHT).is_empty());
+        let start = text_id(&ops, "Start tour").expect("start button");
+        let increment = text_id(&ops, "Increment").expect("increment");
+        let enabled = kind_ids(&ops, kind::CHECKBOX)[0];
+        let slider = kind_ids(&ops, kind::SLIDER)[0];
+
+        let target_of = |diff: &[Op], spot: u32| {
+            diff.iter().rev().find_map(|op| match op {
+                Op::SetI32 { id, prop: p, value } if *id == spot && *p == prop::SPOT_TARGET => {
+                    Some(*value as u32)
+                }
+                _ => None,
+            })
+        };
+        // Step 1 points at the Increment button, with Next and Skip in the callout.
+        let diff = decode(&app.dispatch(start, Event::Click).expect("diff")).unwrap();
+        let spot = kind_ids(&diff, kind::SPOTLIGHT)[0];
+        assert_eq!(target_of(&diff, spot), Some(increment));
+        assert!(text_id(&diff, "Count taps").is_some());
+        let next = text_id(&diff, "Next").expect("next");
+        // The target keeps working under the spotlight: a click reaches the counter.
+        assert!(app.dispatch(increment, Event::Click).is_some());
+
+        // Step 2 moves the same spotlight to the checkbox, step 3 to the slider.
+        let diff = decode(&app.dispatch(next, Event::Click).expect("diff")).unwrap();
+        assert_eq!(target_of(&diff, spot), Some(enabled));
+        let next = text_id(&ops_after(&mut app), "Next").expect("next again");
+        let diff = decode(&app.dispatch(next, Event::Click).expect("diff")).unwrap();
+        assert_eq!(target_of(&diff, spot), Some(slider));
+        assert!(!diff
+            .iter()
+            .any(|op| matches!(op, Op::Create { kind: k, .. } if *k == kind::SPOTLIGHT)));
+
+        // Done closes it: the node goes away.
+        let done = text_id(&ops_after(&mut app), "Done").expect("done");
+        let diff = decode(&app.dispatch(done, Event::Click).expect("diff")).unwrap();
+        assert!(diff.contains(&Op::Remove { id: spot }), "{diff:?}");
+    }
+
+    /// The full tree as ops, to find the ids of buttons the tour made.
+    fn ops_after(app: &mut AndroidRenderer) -> Vec<Op> {
+        decode(&app.render()).unwrap()
+    }
+
+    #[test]
+    fn dismissing_the_tour_closes_it() {
+        let mut app = mount(Viewport::new(360.0, 800.0, 2.0, false));
+        let ops = decode(&app.render()).unwrap();
+        let start = text_id(&ops, "Start tour").unwrap();
+        let diff = decode(&app.dispatch(start, Event::Click).unwrap()).unwrap();
+        let spot = kind_ids(&diff, kind::SPOTLIGHT)[0];
+        let diff = decode(&app.dispatch(spot, Event::Dismiss).expect("diff")).unwrap();
+        assert!(diff.contains(&Op::Remove { id: spot }));
     }
 
     #[test]

@@ -1011,6 +1011,9 @@ fn default_container(kind: WidgetKind) -> Container {
         WidgetKind::TableRow => Container::Row,
         WidgetKind::DialogLayer => Container::Pad(EdgeInsets::default()),
         WidgetKind::Dialog => Container::Pad(EdgeInsets::default()),
+        WidgetKind::SpotlightLayer | WidgetKind::SpotlightCallout => {
+            Container::Pad(EdgeInsets::default())
+        }
         _ => Container::Column,
     }
 }

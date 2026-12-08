@@ -339,6 +339,10 @@ pub struct A11yNodeDump {
     pub column_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sort_direction: Option<String>,
+    /// Id of the node that describes this one (AccessKit `described_by`), such
+    /// as a spotlight's callout for its target. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub described_by: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<A11yNodeDump>,
 }
@@ -384,7 +388,18 @@ fn scope(scene: &Scene) -> (Option<WidgetId>, Option<WidgetId>) {
     }
     let modal = find_modal_root(scene);
     let root = modal.or_else(|| scene.root().filter(|root| scene.is_visible(*root)));
-    let focus = root.and_then(|root| find_focused(scene, root));
+    let focus = root.and_then(|root| find_focused(scene, root)).or_else(|| {
+        // A spotlight's own control (its Next button) can hold focus above a modal.
+        let root = scene.root()?;
+        let layers = scene.node(root)?.children.iter().copied().filter(|&c| {
+            modal.is_some()
+                && scene.is_visible(c)
+                && scene
+                    .node(c)
+                    .is_some_and(|n| n.kind == WidgetKind::SpotlightLayer)
+        });
+        layers.into_iter().find_map(|layer| find_focused(scene, layer))
+    });
     scene.set_a11y_scope_cache((modal, focus));
     (modal, focus)
 }
@@ -418,6 +433,38 @@ fn accessibility_root(scene: &Scene) -> Option<WidgetId> {
     scope(scene)
         .0
         .or_else(|| scene.root().filter(|root| scene.is_visible(*root)))
+}
+
+/// Spotlight layers that stay reachable while a modal dialog hides the rest of
+/// the page: a spotlight sits above the modal, so its callout is part of the
+/// active scope. Empty without a modal, when the layers are ordinary children of
+/// the root already.
+fn scope_extras(scene: &Scene) -> smallvec::SmallVec<[WidgetId; 2]> {
+    let mut out = smallvec::SmallVec::new();
+    let (Some(modal), Some(root)) = (scope(scene).0, scene.root()) else {
+        return out;
+    };
+    if modal == root {
+        return out;
+    }
+    if let Some(node) = scene.node(root) {
+        out.extend(node.children.iter().copied().filter(|&c| {
+            scene.is_visible(c)
+                && scene
+                    .node(c)
+                    .is_some_and(|n| n.kind == WidgetKind::SpotlightLayer)
+        }));
+    }
+    out
+}
+
+/// Whether `id` is exposed to assistive technology: inside the accessibility root
+/// or inside a spotlight that rides above a modal.
+fn in_a11y_scope(scene: &Scene, id: WidgetId) -> bool {
+    accessibility_root(scene).is_some_and(|root| is_in_subtree(scene, id, root))
+        || scope_extras(scene)
+            .into_iter()
+            .any(|layer| is_in_subtree(scene, id, layer))
 }
 
 fn is_in_subtree(scene: &Scene, id: WidgetId, ancestor: WidgetId) -> bool {
@@ -464,6 +511,12 @@ pub fn dump_tree(scene: &Scene) -> A11yTreeDump {
             column_index: facts.column_index,
             sort_direction: SortDirection::from_u8(a.sort_direction)
                 .map(|direction| direction.label().to_string()),
+            described_by: scene
+                .described_by(id)
+                .filter(|describer| {
+                    scene.is_effectively_visible(*describer) && in_a11y_scope(scene, *describer)
+                })
+                .map(|describer| to_access_id(describer).0),
             children,
         }
     }
@@ -471,7 +524,13 @@ pub fn dump_tree(scene: &Scene) -> A11yTreeDump {
         focus: focused(scene)
             .or_else(|| active_modal_root(scene))
             .map(|id| to_access_id(id).0),
-        root: accessibility_root(scene).map(|r| walk(scene, r, table_facts(scene, r))),
+        root: accessibility_root(scene).map(|r| {
+            let mut node = walk(scene, r, table_facts(scene, r));
+            for layer in scope_extras(scene) {
+                node.children.push(walk(scene, layer, TableFacts::default()));
+            }
+            node
+        }),
     }
 }
 
@@ -848,9 +907,26 @@ fn build_node(
         node.set_column_index(ci);
     }
 
+    // A relation to a node outside the exposed tree (a modal dialog hides the
+    // rest of the page, a hidden branch) would dangle, so it is left out.
+    if let Some(describer) = scene.described_by(id) {
+        if scene.is_effectively_visible(describer)
+            && in_a11y_scope(scene, describer)
+            && in_a11y_scope(scene, id)
+        {
+            node.push_described_by(to_access_id(describer));
+        }
+    }
+
     if let Some(n) = scene.node(id) {
         for c in &n.children {
             node.push_child(to_access_id(*c));
+        }
+    }
+    // The modal is the tree root: spotlights above it hang off it as extra children.
+    if scope(scene).0 == Some(id) && scene.root() != Some(id) {
+        for layer in scope_extras(scene) {
+            node.push_child(to_access_id(layer));
         }
     }
     node
@@ -901,6 +977,9 @@ fn build_full_tree_update_with_window(
             window_context,
             &mut nodes,
         );
+        for layer in scope_extras(scene) {
+            walk(scene, layer, TableFacts::default(), window_context, &mut nodes);
+        }
     }
     let tree = root.map(|root| {
         let mut tree = accesskit::TreeInfo::new(to_access_id(root));
@@ -962,9 +1041,7 @@ fn build_incremental_tree_update_with_window(
     let mut memo = TableMemo::default();
     for &id in dirty {
         if scene.node(id).is_some()
-            && scope
-                .map(|root| is_in_subtree(scene, id, root))
-                .unwrap_or(true)
+            && (scope.is_none() || in_a11y_scope(scene, id))
         {
             count_visit();
             nodes.push((
@@ -1055,6 +1132,9 @@ pub fn with_tab_order<R>(scene: &Scene, f: impl FnOnce(&[WidgetId]) -> R) -> R {
             let mut out = Vec::new();
             if let Some(root) = accessibility_root(scene) {
                 walk(scene, root, &mut out);
+                for layer in scope_extras(scene) {
+                    walk(scene, layer, &mut out);
+                }
             }
             out
         },

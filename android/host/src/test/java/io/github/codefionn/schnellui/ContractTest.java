@@ -79,7 +79,7 @@ public class ContractTest {
     @Test
     public void kindCodesMatchDoc() throws Exception {
         List<String[]> rows = table(doc(), "View kinds");
-        assertEquals(27, rows.size());
+        assertEquals(28, rows.size());
         for (String[] r : rows) {
             assertEquals(r[2], code(r[1]), constant("KIND_" + ident(r[2])));
         }
@@ -88,7 +88,7 @@ public class ContractTest {
     @Test
     public void propCodesMatchDoc() throws Exception {
         List<String[]> rows = table(doc(), "Properties");
-        assertEquals(44, rows.size());
+        assertEquals(54, rows.size());
         for (String[] r : rows) {
             assertEquals(r[2], code(r[1]), constant("PROP_" + ident(r[2])));
         }
@@ -113,7 +113,7 @@ public class ContractTest {
                 count++;
             }
         }
-        assertEquals(9 + 27 + 44 + 6, count);
+        assertEquals(9 + 28 + 54 + 6, count);
         assertEquals(0x53, Codes.MAGIC);
         assertEquals(0x01, Codes.VERSION);
     }

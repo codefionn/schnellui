@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use schnellui::template::{
     Align, ButtonAppearance, ButtonProps, CheckboxProps, ComponentKind, ComponentProps,
     ComponentRef, ContainerKind, ContainerProps, EdgeInsets, FlexChild, Justify, Length,
-    ResponsiveQuery, ResponsiveTarget, Role, SliderProps, TemplateRenderer, TextAlign, TextContent,
-    TextInputProps, TextProps, WrapMode,
+    ResponsiveQuery, ResponsiveTarget, Role, SliderProps, SpotlightPlacement, SpotlightProps,
+    TemplateRenderer, TextAlign, TextContent, TextInputProps, TextProps, WrapMode,
 };
 use schnellui::widgets::Theme;
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,6 +21,8 @@ mod ssr;
 mod template;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_spotlight;
 
 pub use renderer::*;
 #[cfg(all(feature = "ssr", target_arch = "wasm32"))]

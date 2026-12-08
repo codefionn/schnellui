@@ -302,6 +302,9 @@ globalThis.__schnelluiPatch = (bodyHtml, styleText) => {
     () => document.activeElement
   );
   window.__schnelluiLastDomDiff = stats;
+  // Spotlight geometry lives outside the DOM, so a patch can move a target
+  // or change a spotlight without any observer noticing.
+  if (globalThis.__schnelluiSpotlights) globalThis.__schnelluiSpotlights();
   return stats;
 };
 })()

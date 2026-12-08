@@ -1,7 +1,7 @@
 use super::*;
-use crate::render_html::scripts::RECONCILE_SCRIPT;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::render_html::scripts::{drive_script, patch_call_params, BrowserProfile, ConfigError};
+use crate::render_html::scripts::{RECONCILE_SCRIPT, SPOTLIGHT_SCRIPT};
 use crate::render_html::template::{document, normalize_scale, stylesheet, DomTemplate};
 
 // Native HTML renderer for schnellui templates.
@@ -219,6 +219,7 @@ impl HtmlRenderer {
                 r#"[data-sui-ref="{id}"] {{ container-name: sui-ref-{id}; container-type: size; }}"#
             );
         }
+        dom.finish_spotlights();
         let body = dom.display(body).to_string();
         self.styles
             .get_or_init(|| StyleBase::new(self.width, self.height, self.theme));
@@ -268,6 +269,31 @@ impl HtmlRenderer {
             handler_task,
             _profile: profile,
         })
+    }
+
+    /// Loads `html` in headless Chromium, waits two frames and returns what
+    /// `script` evaluates to, for tests that need real layout. `None` when no
+    /// browser can be launched on this machine.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) async fn evaluate_in_browser(
+        &self,
+        html: &str,
+        script: &str,
+    ) -> Option<serde_json::Value> {
+        let launched = self.launch_browser().await.ok()?;
+        let value = async {
+            let page = launched.browser.new_page("about:blank").await.ok()?;
+            page.set_content(html).await.ok()?;
+            page.evaluate(
+                "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))",
+            )
+            .await
+            .ok()?;
+            page.evaluate(script).await.ok()?.into_value().ok()
+        }
+        .await;
+        let _ = launched.close().await;
+        value
     }
 
     /// Captures a PNG with Chromiumoxide. The returned bytes are also written to
@@ -337,6 +363,7 @@ impl HtmlRenderer {
             // when the view's stylesheet differs from it.
             let mut sent_style = Some(rendered.style_hash());
             page.set_content(rendered.document().as_str()).await?;
+            page.evaluate(SPOTLIGHT_SCRIPT).await?;
             page.evaluate(RECONCILE_SCRIPT).await?;
 
             for action in actions {
@@ -595,6 +622,7 @@ fn wasm_rerender(session: &mut WasmSession) -> Result<(), String> {
 fn wasm_install_patch() -> Result<js_sys::Function, wasm_bindgen::JsValue> {
     use wasm_bindgen::JsCast;
 
+    js_sys::eval(SPOTLIGHT_SCRIPT)?;
     js_sys::eval(RECONCILE_SCRIPT)?;
     js_sys::Reflect::get(
         &js_sys::global(),

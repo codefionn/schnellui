@@ -1760,7 +1760,9 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
         // A dialog surface is a semantic container, but its empty padded areas
         // still form an opaque pointer surface. Returning it prevents a click
         // inside the panel from being mistaken for a backdrop click.
-        if node.kind == WidgetKind::Dialog && contains(scene, id, p, offset) {
+        if matches!(node.kind, WidgetKind::Dialog | WidgetKind::SpotlightCallout)
+            && contains(scene, id, p, offset)
+        {
             return Some(id);
         }
         if !node.kind.is_container()
@@ -1788,11 +1790,17 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
     // the same highest `(level, within-level order)` the renderer paints last.
     // Overlays are a sparse set, so this costs nothing in an overlay-less scene.
     // Each overlay's composite offset and clip come from its ancestor chain.
-    fn overlay_hit(runtime: &Runtime, scene: &Scene, root: WidgetId, p: Point) -> Option<WidgetId> {
+    fn overlay_hit(
+        runtime: &Runtime,
+        scene: &Scene,
+        root: WidgetId,
+        p: Point,
+        min_level: u8,
+    ) -> Option<WidgetId> {
         let mut best: Option<((u8, u64), WidgetId)> = None;
         for id in scene.overlays() {
             let key = (scene.overlay_level(id), scene.overlay_order(id));
-            if best.as_ref().is_some_and(|(current, _)| key <= *current) {
+            if key.0 < min_level || best.as_ref().is_some_and(|(current, _)| key <= *current) {
                 continue;
             }
             // Ancestors, nearest first. An overlay nested inside another is
@@ -1899,6 +1907,29 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
         }
         best.map(|(_, hit)| hit)
     }
+    // A spotlight sits above everything, modal dialogs included. Its callout
+    // takes the pointer first, then its dim takes it everywhere outside the
+    // hole. Inside the hole (and with no dim) the pointer goes on to what is
+    // under it, so the target stays usable.
+    // What is marked to stay above the dims comes before every dim.
+    if spotlight::any_mounted(runtime) {
+        let root = scene.root()?;
+        if let Some(hit) = overlay_hit(runtime, scene, root, p, spotlight::EXEMPT_OVERLAY_LEVEL) {
+            return Some(hit);
+        }
+    }
+    for layer in spotlight::layers_front_first(runtime, scene) {
+        let root = scene.root()?;
+        let hit = nested_hit(runtime, scene, root, layer, p)
+            .or_else(|| leaf_hit(runtime, scene, layer, p, false, Point::default(), None));
+        if hit.is_some() {
+            return hit;
+        }
+        if spotlight::swallows(runtime, layer, p) {
+            return Some(layer);
+        }
+    }
+
     // A focus-grabbing modal owns the entire input plane even when a modeless
     // dialog was declared later. Search only its layer; a miss inside the layer
     // is the modal backdrop target. Every sibling and lower dialog is inert.
@@ -1913,7 +1944,7 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
     }
 
     let root = scene.root()?;
-    overlay_hit(runtime, scene, root, p)
+    overlay_hit(runtime, scene, root, p, 0)
         .or_else(|| leaf_hit(runtime, scene, root, p, true, Point::default(), None))
 }
 

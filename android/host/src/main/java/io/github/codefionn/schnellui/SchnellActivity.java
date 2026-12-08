@@ -9,10 +9,13 @@ import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 /**
  * Hosts a native schnellui app in platform views. The library to load comes from the
@@ -36,6 +39,8 @@ public class SchnellActivity extends Activity {
     private float mountDensity;
     private float lastW = -1;
     private float lastH = -1;
+    /** The OnBackInvokedCallback that sends DISMISS to a spotlight, on API 33 and later. */
+    private Object backCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -118,10 +123,68 @@ public class SchnellActivity extends Activity {
 
     private void buildViews() {
         applier = new ViewApplier(this, container, new EventGate(SchnellBridge.sinkFor(app)));
+        applier.setBackListener(this::onBackInterest);
         // Register before the render. A request made during or after the render snapshot
         // then posts a task that runs after this method returns and applies the diff.
         SchnellBridge.register(app, applier);
         applier.apply(SchnellBridge.nativeRender(app));
+    }
+
+    /**
+     * Back and Escape dismiss a spotlight that the app handles. Targeting API 36 and later,
+     * onBackPressed is no longer called, so API 33 and later register a callback while one
+     * is shown.
+     */
+    private void onBackInterest(boolean wanted) {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        if (wanted && backCallback == null) {
+            backCallback = BackApi33.register(this, this::dismissSpotlight);
+        } else if (!wanted && backCallback != null) {
+            BackApi33.unregister(this, backCallback);
+            backCallback = null;
+        }
+    }
+
+    private void dismissSpotlight() {
+        if (applier != null) {
+            applier.dismissTopSpotlight();
+        }
+    }
+
+    /** Keeps the API 33 types out of the verification of the rest of the class. */
+    private static final class BackApi33 {
+        static Object register(Activity activity, Runnable action) {
+            OnBackInvokedCallback callback = action::run;
+            activity.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            return callback;
+        }
+
+        static void unregister(Activity activity, Object callback) {
+            activity.getOnBackInvokedDispatcher()
+                    .unregisterOnBackInvokedCallback((OnBackInvokedCallback) callback);
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (applier != null && applier.dismissTopSpotlight()) {
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE
+                && event.getAction() == KeyEvent.ACTION_UP
+                && applier != null && applier.dismissTopSpotlight()) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     /** Drops the views and keeps the Rust app for the next activity instance. */

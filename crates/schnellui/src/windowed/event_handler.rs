@@ -1071,8 +1071,10 @@ impl WindowedApp {
                     self.backdrop_press = None;
                     if !self.app.begin_drag(p) {
                         let backdrop = hit.filter(|&id| {
-                            self.app.scene().node(id).map(|n| n.kind)
-                                == Some(WidgetKind::DialogLayer)
+                            matches!(
+                                self.app.scene().node(id).map(|n| n.kind),
+                                Some(WidgetKind::DialogLayer | WidgetKind::SpotlightLayer)
+                            )
                         });
                         if backdrop.is_some() {
                             // Dismissal waits for the release.

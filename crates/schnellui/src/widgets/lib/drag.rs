@@ -972,6 +972,10 @@ pub fn hit_test_scroll(scene: &Scene, p: Point) -> Option<WidgetId> {
 /// 1,000-row text document does not visit every leaf. It retains the same modal,
 /// responsive-visibility, nested-viewport clipping, and deepest-target rules.
 pub fn hit_test_scroll_in(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> {
+    // The wheel over a spotlight's dim does not scroll the page under it.
+    if spotlight::any_swallows(runtime, p) {
+        return None;
+    }
     let root = dialog::active_modal_panel_in(runtime, scene).or_else(|| scene.root())?;
 
     fn depth_if_hit(scene: &Scene, root: WidgetId, id: WidgetId, p: Point) -> Option<usize> {

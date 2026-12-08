@@ -12,6 +12,7 @@ use schnellui::template::{
     rich_text, switch, tab, tab_bar, table, table_row, theme_provider, ComponentKind, DriveAction,
     DriveTarget, Template, Text, Widget,
 };
+use schnellui::template::{spotlight, Button, ComponentRef, SpotlightPlacement, SpotlightStyle};
 
 fn mount(view: impl Template) -> App {
     let mut app = App::mount_template_with_size_scaled(view, 640, 480, 1.0);
@@ -211,4 +212,83 @@ fn theme_provider_rich_text_and_progress_build() {
         .find_widget(Role::ProgressIndicator, Some("Upload"))
         .is_some());
     assert!(app.find_widget(Role::Group, Some("Move row")).is_some());
+}
+
+#[test]
+fn a_template_spotlight_mounts_the_retained_spotlight() {
+    let target = ComponentRef::new();
+    let dismissed = Rc::new(Cell::new(0));
+    let sink = dismissed.clone();
+    let mut app = mount(
+        column()
+            .child(Button::new("Target").with_ref(target))
+            .child(Button::new("Neighbour"))
+            .child(
+                spotlight(target)
+                    .title("Step one")
+                    .message("Press the target.")
+                    .placement(SpotlightPlacement::Below)
+                    .padding(4.0)
+                    .on_dismiss(move || sink.set(sink.get() + 1))
+                    .child(Button::new("Next")),
+            ),
+    );
+    let infos = app.spotlights();
+    assert_eq!(infos.len(), 1);
+    let rect = app
+        .scene()
+        .composited_rect(app.resolve_ref(target).expect("target"));
+    let hole = infos[0].hole.expect("hole");
+    assert!(
+        (hole.x - (rect.x - 4.0)).abs() < 0.01 && (hole.width - (rect.width + 8.0)).abs() < 0.01,
+        "padding reaches the widget: {hole:?} around {rect:?}"
+    );
+    let callout = infos[0].callout.expect("callout");
+    assert!(callout.y >= hole.y + hole.height, "below the target");
+    assert!(infos[0].pointer_tip.is_some());
+    // The callout is a dialog named by its title, with real buttons inside.
+    assert!(app.find_widget(Role::Dialog, Some("Step one")).is_some());
+    assert!(app.find_widget(Role::Button, Some("Next")).is_some());
+    let target_id = app.resolve_ref(target).unwrap();
+    assert!(app.scene().described_by(target_id).is_some());
+    assert!(app.dispatch_key(UiKey::Escape));
+    assert_eq!(dismissed.get(), 1);
+}
+
+#[test]
+fn a_template_explainer_dialog_and_exempt_wrapper_match_the_retained_ones() {
+    let target = ComponentRef::new();
+    let dismissed = Rc::new(Cell::new(0));
+    let sink = dismissed.clone();
+    let mut app = mount(
+        column()
+            .child(Button::new("Target").with_ref(target))
+            .child(Button::new("Exempt").above_spotlight())
+            .child(
+                dialog()
+                    .label("Tip")
+                    .explains(target)
+                    .explain_placement(SpotlightPlacement::Below)
+                    .explain_ring(true)
+                    .explain_style(SpotlightStyle {
+                        ring_width: Some(3.0),
+                        ..SpotlightStyle::AUTO
+                    })
+                    .on_click(move || sink.set(sink.get() + 1))
+                    .child(Text::new("Body.")),
+            ),
+    );
+    let infos = app.spotlights();
+    assert_eq!(infos.len(), 1, "the explainer is a spotlight layer");
+    assert!(infos[0].callout.expect("dialog").y >= infos[0].hole.expect("hole").bottom());
+    assert!(infos[0].pointer_tip.is_some());
+    assert!(app.find_widget(Role::Dialog, Some("Tip")).is_some());
+    assert!(app.find_widget(Role::Button, Some("Close Tip")).is_some());
+    let target_id = app.resolve_ref(target).unwrap();
+    assert!(app.scene().described_by(target_id).is_some());
+    // The wrapper raised the button over the dims and added no node.
+    let exempt = app.find_widget(Role::Button, Some("Exempt")).unwrap();
+    assert!(app.scene().is_overlay(exempt));
+    assert!(app.dispatch_key(UiKey::Escape));
+    assert_eq!(dismissed.get(), 1);
 }

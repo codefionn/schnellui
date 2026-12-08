@@ -25,6 +25,7 @@ use strum::IntoEnumIterator;
 
 /// A print-editorial palette: green cutting mat, warm paper, vermilion proof marks.
 const EDITORIAL_THEME: Theme = Theme {
+    spotlight: schnellui::widgets::SpotlightStyle::AUTO,
     text: Color::rgb(0x18, 0x22, 0x1c),
     text_muted: Color::rgb(0x5a, 0x6b, 0x61),
     surface: Color::rgb(0xff, 0xfc, 0xf2),

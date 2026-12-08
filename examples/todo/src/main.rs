@@ -20,6 +20,7 @@ use schnellui::{App, Context, State};
 use strum::IntoEnumIterator;
 
 const TODO_THEME: Theme = Theme {
+    spotlight: schnellui::widgets::SpotlightStyle::AUTO,
     text: Color::rgb(0x24, 0x28, 0x23),
     text_muted: Color::rgb(0x76, 0x70, 0x63),
     surface: Color::rgb(0xff, 0xfb, 0xee),

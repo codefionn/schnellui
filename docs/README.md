@@ -9,6 +9,7 @@ Welcome to the `schnellui` documentation. Guides are organized from first steps 
 | [Getting Started](getting-started.md) | Installation, Cargo features, the `mount` → `frame` → `render` lifecycle, windowed vs headless modes, and environment variables. |
 | [Reactivity & State](reactivity.md) | `Signal`, `Memo`, `Effect`, `Scope`, `Store`/`Selector`, dynamic text and reactive attributes, subtree replacement, remounts, and zero-allocation rules. |
 | [Widgets, Layout & Theming](widgets-and-layout.md) | Two-layer layout/widget design, complete `view!` syntax reference, widget catalog, `Theme`/`Shape` system, localization, motion, and platform APIs. |
+| [Spotlights, Explainers & Tours](spotlights-and-tours.md) | `Spotlight`, `Dialog::explains`, exempt elements, `SpotlightStyle` tokens, per-renderer behaviour, and the `tour` example. |
 | [Renderers & Targets](renderers.md) | Native `wgpu` GPU, SIMD CPU fallback (`render_soft`), semantic HTML/CSS/WASM/SSR (`render_html`), native Android views (`render_android`), and Servo embedding. |
 | [Accessibility, Testing & Agents](accessibility-and-testing.md) | AccessKit integration, semantic driving and assertions, golden PNG diffing, deterministic simulation, fuzzing, allocation benchmarks, and AI-agent loops. |
 
@@ -31,4 +32,4 @@ Welcome to the `schnellui` documentation. Guides are organized from first steps 
 
 ## Examples
 
-- [Examples Catalog](../examples/README.md) — 23 progressive examples covering every feature, plus the common CLI contract and `--headless-windowed` workflow.
+- [Examples Catalog](../examples/README.md) — 24 progressive examples covering every feature, plus the common CLI contract and `--headless-windowed` workflow.

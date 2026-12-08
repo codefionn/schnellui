@@ -38,6 +38,8 @@ struct NodeRec {
     reference: Option<u64>,
     /// Whether the key attribute precedes the ref attribute (application order).
     key_first: bool,
+    /// Lifted over the spotlight dims (see `Template::above_spotlight`).
+    above: bool,
 }
 
 /// HTML implementation of the generic base-component rendering seam.
@@ -63,6 +65,17 @@ pub(crate) struct DomTemplate {
     label_attr: String,
     rule_at: String,
     rule_cond: String,
+    /// Every spotlight emitted, for the links between a spotlight and its target
+    /// that can only be written once the whole tree is known.
+    spotlights: Vec<SpotlightRec>,
+}
+
+/// A spotlight node and the component it points at.
+struct SpotlightRec {
+    node: u32,
+    target: u64,
+    /// Whether the callout has a message the target can be described by.
+    message: bool,
 }
 
 /// A rendered tree that writes itself, in document order, into any formatter.
@@ -106,11 +119,64 @@ impl DomTemplate {
             reference(f)?;
             key(f)?;
         }
+        if rec.above {
+            f.write_str(" data-sui-above-spotlight")?;
+        }
+        if !self.spotlights.is_empty() {
+            self.write_spotlight_links(f, node, rec)?;
+        }
         f.write_str(&self.buf[rec.split..rec.end])?;
         for &kid in &self.kids[rec.kids.clone()] {
             self.write_node(f, kid)?;
         }
         f.write_str(rec.tail)
+    }
+
+    /// A spotlight whose target is not in the tree says so, so the stylesheet can
+    /// centre its callout over a full dim without script. A target a spotlight
+    /// describes carries `aria-describedby` for it. Both need the whole tree, so
+    /// they are written here, not when the spotlight is emitted.
+    fn write_spotlight_links(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        node: HtmlNode,
+        rec: &NodeRec,
+    ) -> fmt::Result {
+        for spot in &self.spotlights {
+            if spot.node == node.0
+                && !self
+                    .nodes
+                    .iter()
+                    .any(|other| other.reference == Some(spot.target))
+            {
+                f.write_str(" data-sui-missing")?;
+            }
+        }
+        if let Some(target) = rec.reference {
+            // The last spotlight on a target describes it.
+            if let Some(spot) = self.spotlights.iter().rev().find(|s| s.target == target) {
+                let part = if spot.message { "-msg" } else { "" };
+                write!(f, r#" aria-describedby="sui-spot-{target}{part}""#)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Anchor names for the targets of spotlights, so CSS anchor positioning can
+    /// find them. They join the page's rules, so the stylesheet changes with the
+    /// set of targets and a removed spotlight leaves no rule behind.
+    pub(crate) fn finish_spotlights(&mut self) {
+        let mut seen: Vec<u64> = Vec::new();
+        for spot in &self.spotlights {
+            if !seen.contains(&spot.target) {
+                seen.push(spot.target);
+                let id = spot.target;
+                let _ = writeln!(
+                    self.responsive_css,
+                    r#"[data-sui-ref="{id}"] {{ anchor-name: --sui-ref-{id}; }}"#
+                );
+            }
+        }
     }
 
     /// Registers the element whose markup was appended to the buffer since
@@ -134,6 +200,7 @@ impl DomTemplate {
             key: None,
             reference: None,
             key_first: false,
+            above: false,
         });
         id
     }
@@ -301,6 +368,13 @@ impl TemplateRenderer for DomTemplate {
         child
     }
 
+    /// A marker attribute on the child's own element: the stylesheet lifts it
+    /// over the spotlight layer.
+    fn above_spotlight(&mut self, child: Self::Node) -> Self::Node {
+        self.nodes[child.0 as usize].above = true;
+        child
+    }
+
     /// A node holds one `data-sui-ref`; the first applied (innermost) one
     /// wins. The old output emitted every ref and the HTML parser kept the
     /// first attribute, so this keeps the same ref in effect.
@@ -460,6 +534,183 @@ impl TemplateRenderer for DomTemplate {
     }
 }
 
+/// A spotlight: a fixed layer holding the dim (a rounded hole whose box-shadow
+/// dims everything else), a ring, panes that swallow input outside the hole,
+/// and the callout. The stylesheet positions every part with CSS anchor
+/// positioning on the target's anchor name; spotlight.js overrides that with
+/// the same layout computed from the page where it runs.
+///
+/// Every visual is a custom property: the page's `:root` carries the theme's
+/// `--sui-spot-*` tokens and an instance override is written on the layer's own
+/// `style`, so a page can restyle either in CSS.
+fn spotlight_html(
+    r: &mut DomTemplate,
+    props: &mut ComponentProps,
+    children: &[HtmlNode],
+    start: usize,
+    title: &str,
+    title_attr: &str,
+) -> HtmlNode {
+    let config = props
+        .spotlight
+        .unwrap_or_else(|| SpotlightProps::new(ComponentRef::new()));
+    let target = config.target.id();
+    let placement = match config.placement {
+        SpotlightPlacement::Auto => "auto",
+        SpotlightPlacement::Above => "above",
+        SpotlightPlacement::Below => "below",
+        SpotlightPlacement::Start => "start",
+        SpotlightPlacement::End => "end",
+    };
+    let dialog = config.dialog;
+    let has_message = !props.detail.is_empty();
+    let has_callout = !title.is_empty() || has_message || !children.is_empty();
+    let dismiss = r.bind(props.on_click.take().map(RustHandler::Click));
+    let gap = if config.pointer {
+        "calc(var(--sui-spot-arrow) + 4px)"
+    } else {
+        "var(--sui-spot-gap-plain)"
+    };
+    let modal = if config.modal { " sui-spotlight-modal" } else { "" };
+    let undimmed = if config.dim { "" } else { " sui-spotlight-undimmed" };
+    emit!(
+        r,
+        r#"<div class="sui-spotlight{modal}{undimmed}" data-sui-component="Spotlight" data-sui-target="{target}" data-sui-placement="{placement}" style="--sui-spot-anchor:--sui-ref-{target};--sui-spot-gap:{gap};--sui-spot-max:{}px;"#,
+        config.max_width
+    );
+    // Only what this instance overrides; the rest follows the page's tokens.
+    let style = config.style;
+    let mut declare = |name: &str, value: Option<String>| {
+        if let Some(value) = value {
+            let _ = write!(r.buf, "--sui-spot-{name}:{value};");
+        }
+    };
+    declare("pad", style.hole_padding.map(|v| format!("{v}px")));
+    declare("radius", style.hole_radius.map(|v| format!("{v}px")));
+    declare("scrim", style.scrim.map(color_css));
+    declare("ring", style.ring.map(color_css));
+    declare("ring-width", style.ring_width.map(|v| format!("{v}px")));
+    declare("surface", style.callout_surface.map(color_css));
+    declare("text", style.callout_text.map(color_css));
+    declare("border", style.callout_border.map(color_css));
+    declare(
+        "shadow",
+        style
+            .callout_shadow
+            .and_then(|on| (!on).then(|| "none".to_owned())),
+    );
+    declare("callout-radius", style.callout_radius.map(|v| format!("{v}px")));
+    declare("callout-pad", style.callout_padding.map(|v| format!("{v}px")));
+    declare("arrow", style.arrow_size.map(|v| format!("{v}px")));
+    declare("gap-plain", style.gap.map(|v| format!("{v}px")));
+    r.buf.push_str(r#"">"#);
+    if config.dim || config.modal {
+        // Four panes around the hole take the pointer, so it reaches the target
+        // through the gap between them. The full pane serves a missing target.
+        // A modal spotlight also takes it in the hole, through the hole box.
+        for pane in ["top", "bottom", "left", "right", "full"] {
+            emit!(
+                r,
+                r#"<div class="sui-spotlight-pane sui-spotlight-pane-{pane}" aria-hidden="true""#
+            );
+            write_binding(&mut r.buf, dismiss, "onclick", "value:''");
+            r.buf.push_str("></div>");
+        }
+        r.buf.push_str(
+            r#"<div class="sui-spotlight-box sui-spotlight-hole" aria-hidden="true"></div>"#,
+        );
+    }
+    if config.ring {
+        r.buf.push_str(
+            r#"<div class="sui-spotlight-box sui-spotlight-ring" aria-hidden="true"></div>"#,
+        );
+    }
+    if dismiss.is_some() {
+        r.buf
+            .push_str(r#"<span class="sui-spotlight-esc" hidden aria-hidden="true""#);
+        write_binding(&mut r.buf, dismiss, "onclick", "value:''");
+        r.buf.push_str("></span>");
+    }
+    if has_callout {
+        let mut name = String::new();
+        if title.is_empty() {
+            escape_into(&mut name, &props.detail, true);
+        }
+        let name = if title.is_empty() { &name } else { title_attr };
+        let look = if dialog { " sui-spotlight-dialog" } else { "" };
+        emit!(
+            r,
+            r#"<div class="sui-spotlight-callout{look}" id="sui-spot-{target}" role="dialog" data-sui-role="dialog" data-sui-name="{name}""#
+        );
+        if title.is_empty() {
+            emit!(r, r#" aria-label="{name}""#);
+        } else {
+            emit!(r, r#" aria-labelledby="sui-spot-{target}-title""#);
+        }
+        r.buf.push('>');
+        if config.pointer {
+            r.buf
+                .push_str(r#"<span class="sui-spotlight-arrow" aria-hidden="true"></span>"#);
+        }
+        if dialog && !title.is_empty() {
+            // A dialog's heading row: the title, and a close button when the
+            // dismiss handler can close it; a rule under it.
+            r.buf.push_str(r#"<div class="sui-spotlight-head">"#);
+            emit!(
+                r,
+                r#"<div class="sui-spotlight-title" id="sui-spot-{target}-title">{title}</div>"#
+            );
+            if dismiss.is_some() {
+                emit!(
+                    r,
+                    r#"<button type="button" class="sui-spotlight-close" aria-label="Close {title_attr}" title="Close {title_attr}""#
+                );
+                write_binding(&mut r.buf, dismiss, "onclick", "value:''");
+                r.buf.push_str(">×</button>");
+            }
+            r.buf.push_str(r#"</div><hr class="sui-spotlight-rule">"#);
+        } else if !title.is_empty() {
+            emit!(
+                r,
+                r#"<div class="sui-spotlight-title" id="sui-spot-{target}-title">{title}</div>"#
+            );
+        }
+        if dialog {
+            // The target is described by the dialog's whole body.
+            emit!(
+                r,
+                r#"<div class="sui-spotlight-body" id="sui-spot-{target}-msg">"#
+            );
+        }
+        if has_message {
+            if dialog {
+                emit!(r, r#"<p class="sui-spotlight-message">{}</p>"#, EscText(&props.detail));
+            } else {
+                emit!(
+                    r,
+                    r#"<p class="sui-spotlight-message" id="sui-spot-{target}-msg">{}</p>"#,
+                    EscText(&props.detail)
+                );
+            }
+        }
+    }
+    let node = r.nodes.len() as u32;
+    r.spotlights.push(SpotlightRec {
+        node,
+        target,
+        message: has_message || (dialog && has_callout),
+    });
+    r.finish(
+        start,
+        match (has_callout, dialog) {
+            (true, true) => "</div></div></div>",
+            (true, false) => "</div></div>",
+            (false, _) => "</div>",
+        },
+        children,
+    )
+}
+
 fn component_html(
     r: &mut DomTemplate,
     props: &mut ComponentProps,
@@ -610,6 +861,10 @@ fn component_html(
             );
             r.finish(start, "</output>", &[])
         }
+        // An explainer dialog is a spotlight whose callout is a dialog.
+        ComponentKind::Dialog if props.spotlight.is_some() => {
+            spotlight_html(r, props, children, start, &label, &label_attr)
+        }
         ComponentKind::Dialog => {
             emit!(
                 r,
@@ -617,6 +872,7 @@ fn component_html(
             );
             r.finish(start, "</dialog>", children)
         }
+        ComponentKind::Spotlight => spotlight_html(r, props, children, start, &label, &label_attr),
         ComponentKind::GroupedTabList => {
             emit!(
                 r,
@@ -847,6 +1103,138 @@ fn write_responsive_condition(out: &mut String, query: ResponsiveQuery) {
     }
 }
 
+/// Spotlight rules. Without anchor positioning (and without spotlight.js) the
+/// callout rests at the bottom of the window and nothing dims, so the page stays
+/// usable and the target stays visible.
+const SPOTLIGHT_CSS: &str = r#"
+.sui-spotlight, .sui-stack > .sui-spotlight {
+  position: fixed; inset: 0; z-index: 1000; pointer-events: none;
+  --sui-spot-pad: var(--sui-spot-hole-pad);
+  --sui-spot-radius: var(--sui-spot-hole-radius, calc(var(--sui-radius) * 1.5 + var(--sui-spot-pad) * 0.5));
+}
+/* Above the dims: a flex item honours z-index unpositioned; elsewhere it needs a position. */
+[data-sui-above-spotlight] { z-index: 1001; }
+:not(.sui-stack) > [data-sui-above-spotlight]:not(.sui-spotlight) { position: relative; }
+.sui-spotlight-pane, .sui-spotlight-box { display: none; position: fixed; }
+.sui-spotlight-pane { pointer-events: auto; }
+.sui-spotlight-box { pointer-events: none; border-radius: var(--sui-spot-radius); }
+.sui-spotlight-hole { box-shadow: 0 0 0 max(100vw, 100vh) var(--sui-spot-scrim); }
+.sui-spotlight-undimmed .sui-spotlight-hole { box-shadow: none; }
+.sui-spotlight-modal .sui-spotlight-hole { pointer-events: auto; }
+.sui-spotlight-ring { border: var(--sui-spot-ring-width) solid var(--sui-spot-ring); }
+.sui-spotlight-callout {
+  position: fixed; pointer-events: auto; z-index: 1;
+  left: 50%; bottom: 12px; translate: -50% 0;
+  width: max-content; max-width: min(var(--sui-spot-max), calc(100vw - 24px));
+  padding: var(--sui-spot-callout-pad);
+  --sui-text: var(--sui-spot-text); --sui-surface: var(--sui-spot-surface); --sui-outline: var(--sui-spot-border);
+  color: var(--sui-spot-text); background: var(--sui-spot-surface);
+  border: 1px solid var(--sui-spot-border); border-radius: var(--sui-spot-callout-radius);
+  box-shadow: var(--sui-spot-shadow);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.sui-spotlight-dialog { gap: 12px; }
+.sui-spotlight-dialog .sui-spotlight-title { font-size: 18px; flex: 1 1 auto; }
+.sui-spotlight-head { display: flex; align-items: center; gap: 8px; }
+.sui-spotlight-close {
+  appearance: none; border: 0; background: transparent; color: inherit; cursor: pointer;
+  font-size: 24px; line-height: 1; width: 36px; height: 36px; border-radius: var(--sui-radius);
+}
+.sui-spotlight-rule { margin: 0; border: 0; border-top: 1px solid var(--sui-spot-border); }
+.sui-spotlight-body { display: flex; flex-direction: column; gap: 12px; }
+.sui-spotlight-title { font-weight: 700; }
+.sui-spotlight-message { margin: 0; overflow-wrap: anywhere; }
+.sui-spotlight-arrow {
+  display: none; position: absolute; rotate: 45deg;
+  width: calc(var(--sui-spot-arrow) * 1.4142); height: calc(var(--sui-spot-arrow) * 1.4142);
+  background: var(--sui-spot-surface); border: 0 solid var(--sui-spot-border);
+}
+.sui-spotlight[data-sui-missing] .sui-spotlight-pane-full { display: block; inset: 0; background: var(--sui-spot-scrim); }
+.sui-spotlight-undimmed[data-sui-missing] .sui-spotlight-pane-full { background: none; }
+.sui-spotlight[data-sui-missing] .sui-spotlight-callout { inset: 0; margin: auto; translate: none; width: fit-content; height: fit-content; max-height: calc(100vh - 24px); }
+@supports (position-area: bottom) {
+  .sui-spotlight:not([data-sui-missing]) :is(.sui-spotlight-box, .sui-spotlight-pane-top, .sui-spotlight-pane-bottom, .sui-spotlight-pane-left, .sui-spotlight-pane-right) {
+    display: block; position-anchor: var(--sui-spot-anchor);
+  }
+  .sui-spotlight-box {
+    top: calc(anchor(top) - var(--sui-spot-pad)); left: calc(anchor(left) - var(--sui-spot-pad));
+    right: calc(anchor(right) - var(--sui-spot-pad)); bottom: calc(anchor(bottom) - var(--sui-spot-pad));
+  }
+  .sui-spotlight-pane-top { top: 0; left: 0; right: 0; bottom: calc(anchor(top) + var(--sui-spot-pad)); }
+  .sui-spotlight-pane-bottom { bottom: 0; left: 0; right: 0; top: calc(anchor(bottom) + var(--sui-spot-pad)); }
+  .sui-spotlight-pane-left { left: 0; top: calc(anchor(top) - var(--sui-spot-pad)); bottom: calc(anchor(bottom) - var(--sui-spot-pad)); right: calc(anchor(left) + var(--sui-spot-pad)); }
+  .sui-spotlight-pane-right { right: 0; top: calc(anchor(top) - var(--sui-spot-pad)); bottom: calc(anchor(bottom) - var(--sui-spot-pad)); left: calc(anchor(right) + var(--sui-spot-pad)); }
+  .sui-spotlight:not([data-sui-missing]) .sui-spotlight-callout {
+    position-anchor: var(--sui-spot-anchor); inset: auto; translate: none;
+    margin: calc(var(--sui-spot-pad) + var(--sui-spot-gap));
+    position-area: span-all bottom; justify-self: safe anchor-center;
+    position-try-fallbacks: --sui-spot-above, --sui-spot-end, --sui-spot-start;
+  }
+  .sui-spotlight[data-sui-placement="above"]:not([data-sui-missing]) .sui-spotlight-callout {
+    position-area: span-all top; position-try-fallbacks: --sui-spot-below, --sui-spot-end, --sui-spot-start;
+  }
+  .sui-spotlight[data-sui-placement="end"]:not([data-sui-missing]) .sui-spotlight-callout {
+    position-area: right span-all; justify-self: normal; align-self: safe anchor-center;
+    position-try-fallbacks: --sui-spot-start, --sui-spot-below, --sui-spot-above;
+  }
+  .sui-spotlight[data-sui-placement="start"]:not([data-sui-missing]) .sui-spotlight-callout {
+    position-area: left span-all; justify-self: normal; align-self: safe anchor-center;
+    position-try-fallbacks: --sui-spot-end, --sui-spot-below, --sui-spot-above;
+  }
+  @position-try --sui-spot-below { position-area: span-all bottom; justify-self: safe anchor-center; align-self: normal; }
+  @position-try --sui-spot-above { position-area: span-all top; justify-self: safe anchor-center; align-self: normal; }
+  @position-try --sui-spot-end { position-area: right span-all; justify-self: normal; align-self: safe anchor-center; }
+  @position-try --sui-spot-start { position-area: left span-all; justify-self: normal; align-self: safe anchor-center; }
+}
+"#;
+
+/// The theme's spotlight tokens as `--sui-spot-*` custom properties for `:root`.
+/// A token the theme leaves open refers to the colour or size it derives from, so
+/// a page that restyles `--sui-accent` or `--sui-radius` moves them too, and a
+/// page can set any of them itself.
+fn spotlight_tokens(theme: Theme) -> String {
+    let s = theme.spotlight;
+    let color = |value: Option<schnellui::scene::Color>, derived: &str| {
+        value.map_or_else(|| derived.to_owned(), color_css)
+    };
+    let px = |value: Option<f32>, derived: f32| format!("{}px", value.unwrap_or(derived).max(0.0));
+    let shadow = match s.callout_shadow {
+        Some(false) => "none".to_owned(),
+        _ if theme.shape.shadow > 0.0 => {
+            format!(
+                "{0}px {0}px 0 var(--sui-text)",
+                theme.shape.shadow
+            )
+        }
+        _ => "0 3px 0 6px rgba(0,0,0,0.039), 0 3px 0 3px rgba(0,0,0,0.071), 0 3px 0 1px rgba(0,0,0,0.133)"
+            .to_owned(),
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "  --sui-spot-scrim: {};", color(
+            s.scrim,
+            if schnellui::widgets::dims_with_black(&theme) { "rgba(0,0,0,0.588)" } else { "var(--sui-scrim)" }
+        ));
+    let _ = writeln!(out, "  --sui-spot-ring: {};", color(s.ring, "var(--sui-accent)"));
+    let _ = writeln!(out, "  --sui-spot-ring-width: {};", px(s.ring_width, 2.0));
+    let _ = writeln!(out, "  --sui-spot-hole-pad: {};", px(s.hole_padding, 6.0));
+    if let Some(radius) = s.hole_radius {
+        let _ = writeln!(out, "  --sui-spot-hole-radius: {}px;", radius.max(0.0));
+    }
+    let _ = writeln!(out, "  --sui-spot-surface: {};", color(s.callout_surface, "var(--sui-surface)"));
+    let _ = writeln!(out, "  --sui-spot-text: {};", color(s.callout_text, "var(--sui-text)"));
+    let _ = writeln!(out, "  --sui-spot-border: {};", color(s.callout_border, "var(--sui-outline)"));
+    let _ = writeln!(out, "  --sui-spot-shadow: {shadow};");
+    let radius = s.callout_radius.map_or_else(
+        || "min(calc(var(--sui-radius) + 2px), 10px)".to_owned(),
+        |r| format!("{}px", r.max(0.0)),
+    );
+    let _ = writeln!(out, "  --sui-spot-callout-radius: {radius};");
+    let _ = writeln!(out, "  --sui-spot-callout-pad: {};", px(s.callout_padding, 14.0));
+    let _ = writeln!(out, "  --sui-spot-arrow: {};", px(s.arrow_size, 7.0));
+    let _ = writeln!(out, "  --sui-spot-gap-plain: {};", px(s.gap, 8.0));
+    out
+}
+
 /// The stylesheet text (the content of the document's `<style>` element).
 /// `responsive_css` is spliced in after the static layout rules.
 pub(crate) fn stylesheet(width: u32, height: u32, theme: Theme, responsive_css: &str) -> String {
@@ -943,6 +1331,7 @@ pub(crate) fn stylesheet(width: u32, height: u32, theme: Theme, responsive_css: 
     let spin = schnellui::motion::css_animation(&SPINNER_MOTION, "sui-spin");
     let spin_shorthand = spin.shorthand;
     let spin_keyframes = spin.keyframes;
+    let spotlight_tokens = spotlight_tokens(theme);
     format!(
         r#"
 :root {{
@@ -959,7 +1348,8 @@ pub(crate) fn stylesheet(width: u32, height: u32, theme: Theme, responsive_css: 
   --sui-frame: {frame}px;
   --sui-shadow: {shadow}px;
   --sui-focus: {focus};
-}}
+  --sui-scrim: color-mix(in srgb, var(--sui-text) 59%, transparent);
+{spotlight_tokens}}}
 * {{ box-sizing: border-box; }}
 html, body {{ margin: 0; width: {width}px; height: {height}px; overflow: hidden; }}
 body {{ background: var(--sui-page); color: var(--sui-text); font: 16px/1.2 Arial, Helvetica, sans-serif; }}
@@ -1019,6 +1409,7 @@ button, input, select, textarea {{ font: inherit; }}
 progress {{ width: 180px; accent-color: var(--sui-accent); }}
 .sui-spinner {{ display: inline-block; width: 24px; height: 24px; border: 3px solid var(--sui-outline); border-top-color: var(--sui-accent); border-radius: 50%; animation: {spin_shorthand}; }}
 {spin_keyframes}
+{spotlight_css}
 .sui-switch-field, .sui-radio-field {{ display: inline-flex; align-items: center; gap: 7px; }}
 .sui-switch {{ accent-color: var(--sui-accent); }}
 .sui-divider {{ width: 100%; margin: 2px 0; border: 0; border-top: 1px solid var(--sui-outline); }}
@@ -1162,6 +1553,7 @@ progress {{ width: 180px; accent-color: var(--sui-accent); }}
         raw_active = raw_active,
         spin_shorthand = spin_shorthand,
         spin_keyframes = spin_keyframes,
+        spotlight_css = SPOTLIGHT_CSS,
     )
 }
 
@@ -1175,7 +1567,21 @@ pub(crate) fn document(style: &str, body: &str) -> String {
     out.push_str("</style>\n</head>\n<body><main id=\"schnellui-root\">");
     out.push_str(body);
     out.push_str("</main>\n");
-    out.push_str(DOCUMENT_TAIL);
+    match body
+        .contains(r#"data-sui-component="Spotlight""#)
+        .then(|| DOCUMENT_TAIL.rsplit_once("</body>"))
+        .flatten()
+    {
+        // Pages with a spotlight carry the script that positions it.
+        Some((scripts, end)) => {
+            out.push_str(scripts);
+            out.push_str("<script>");
+            out.push_str(crate::render_html::scripts::SPOTLIGHT_SCRIPT);
+            out.push_str("</script>\n</body>");
+            out.push_str(end);
+        }
+        None => out.push_str(DOCUMENT_TAIL),
+    }
     out
 }
 

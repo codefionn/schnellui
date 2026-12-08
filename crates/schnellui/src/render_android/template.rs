@@ -10,8 +10,8 @@ use schnellui::scene::Size;
 use schnellui::template::{
     Align, ButtonAppearance, ButtonProps, CheckboxProps, ComponentKind, ComponentProps,
     ComponentRef, ContainerKind, ContainerProps, EdgeInsets, FlexChild, Justify, ResponsiveQuery,
-    ResponsiveTarget, Role, SliderProps, TemplateRenderer, TextAlign, TextContent, TextInputProps,
-    TextProps, WrapMode,
+    ResponsiveTarget, Role, SliderProps, SpotlightPlacement, SpotlightProps, SpotlightStyle, TemplateRenderer,
+    TextAlign, TextContent, TextInputProps, TextProps, WrapMode,
 };
 
 use super::ops::{kind, prop, THEME_DARK, THEME_LIGHT};
@@ -23,6 +23,9 @@ use super::tree::{AndroidNode, OptionMarker, QueryTarget};
 /// Renders templates into an [`AndroidNode`] tree.
 pub struct AndroidTemplate {
     viewport: Viewport,
+    /// The theme's spotlight tokens. The host draws a token left open from its
+    /// own light or dark theme.
+    pub(crate) spotlight_theme: SpotlightStyle,
     #[cfg(feature = "render-android-svg")]
     svg: Rc<RefCell<SvgCache>>,
 }
@@ -31,6 +34,7 @@ impl AndroidTemplate {
     pub fn new(viewport: Viewport) -> Self {
         Self {
             viewport,
+            spotlight_theme: SpotlightStyle::AUTO,
             #[cfg(feature = "render-android-svg")]
             svg: Rc::default(),
         }
@@ -39,7 +43,11 @@ impl AndroidTemplate {
     /// Shares an SVG cache between renders, so a source is rasterised once.
     #[cfg(feature = "render-android-svg")]
     pub(crate) fn with_cache(viewport: Viewport, svg: Rc<RefCell<SvgCache>>) -> Self {
-        Self { viewport, svg }
+        Self {
+            viewport,
+            spotlight_theme: SpotlightStyle::AUTO,
+            svg,
+        }
     }
 }
 
@@ -117,7 +125,98 @@ fn set_text(node: &mut AndroidNode, text: &str) {
     }
 }
 
+/// A colour as the host's packed `0xAARRGGBB` int.
+fn argb(color: schnellui::scene::Color) -> i32 {
+    i32::from_be_bytes([color.a, color.r, color.g, color.b])
+}
+
 impl AndroidTemplate {
+    /// A Spotlight node, or an explainer Dialog (a spotlight with a dialog
+    /// callout). Only what differs from the defaults is sent. Style tokens are
+    /// the instance's over the theme's; a token neither sets is drawn by the host
+    /// from its own theme.
+    fn spotlight_node(
+        &mut self,
+        props: &mut ComponentProps,
+        children: Vec<AndroidNode>,
+    ) -> AndroidNode {
+        let mut node = AndroidNode::new(kind::SPOTLIGHT);
+        set_text(&mut node, &props.label);
+        if !props.detail.is_empty() {
+            node.str(prop::SPOT_MESSAGE, props.detail.clone().into_owned());
+        }
+        if let Some(spotlight) = props.spotlight {
+            node.spotlight_target = Some(spotlight.target);
+            let defaults = SpotlightProps::new(spotlight.target);
+            match spotlight.placement {
+                SpotlightPlacement::Auto => {}
+                SpotlightPlacement::Above => node.i32(prop::SPOT_PLACEMENT, 1),
+                SpotlightPlacement::Below => node.i32(prop::SPOT_PLACEMENT, 2),
+                SpotlightPlacement::Start => node.i32(prop::SPOT_PLACEMENT, 3),
+                SpotlightPlacement::End => node.i32(prop::SPOT_PLACEMENT, 4),
+            }
+            for (code, on) in [
+                (prop::SPOT_DIM, spotlight.dim),
+                (prop::SPOT_RING, spotlight.ring),
+                (prop::SPOT_POINTER, spotlight.pointer),
+            ] {
+                if !on {
+                    node.bool(code, false);
+                }
+            }
+            if spotlight.modal {
+                node.bool(prop::SPOT_MODAL, true);
+            }
+            if spotlight.dialog {
+                node.bool(prop::SPOT_DIALOG, true);
+            }
+            if spotlight.padding != defaults.padding {
+                node.f32(prop::SPOT_PADDING, spotlight.padding);
+            }
+            node.opt_f32(prop::SPOT_RADIUS, spotlight.radius);
+            if spotlight.max_width != defaults.max_width {
+                node.f32(prop::SPOT_MAX_WIDTH, spotlight.max_width);
+            }
+            let style = spotlight.style.over(self.spotlight_theme);
+            for (code, color) in [
+                (prop::SPOT_SCRIM, style.scrim),
+                (prop::SPOT_RING_COLOR, style.ring),
+                (prop::SPOT_SURFACE, style.callout_surface),
+                (prop::SPOT_TEXT, style.callout_text),
+                (prop::SPOT_BORDER, style.callout_border),
+            ] {
+                if let Some(color) = color {
+                    node.i32(code, argb(color));
+                }
+            }
+            for (code, value) in [
+                (prop::SPOT_RING_WIDTH, style.ring_width),
+                (prop::SPOT_CALLOUT_RADIUS, style.callout_radius),
+                (prop::SPOT_CALLOUT_PADDING, style.callout_padding),
+                (prop::SPOT_ARROW, style.arrow_size),
+                (prop::SPOT_GAP, style.gap),
+            ] {
+                node.opt_f32(code, value);
+            }
+            if let Some(shadow) = style.callout_shadow {
+                node.bool(prop::SPOT_SHADOW, shadow);
+            }
+            // Hole padding and radius from the theme, when this one sets none.
+            if spotlight.padding == defaults.padding && spotlight.style.hole_padding.is_none() {
+                node.opt_f32(prop::SPOT_PADDING, self.spotlight_theme.hole_padding);
+            }
+            if spotlight.radius.is_none() {
+                node.opt_f32(prop::SPOT_RADIUS, self.spotlight_theme.hole_radius);
+            }
+        }
+        if props.on_click.is_some() {
+            node.bool(prop::SPOT_DISMISSIBLE, true);
+        }
+        node.children = children;
+        node.handlers.dismiss = props.on_click.take();
+        node
+    }
+
     /// Puts a visible 14 sp label above `widget` when `label` is not empty.
     fn with_label(&mut self, label: &str, widget: AndroidNode) -> AndroidNode {
         if label.is_empty() {
@@ -246,6 +345,12 @@ impl TemplateRenderer for AndroidTemplate {
         child
     }
 
+    /// Lifts the child over the spotlight dims: the host cuts it out of them.
+    fn above_spotlight(&mut self, mut child: Self::Node) -> Self::Node {
+        child.bool(prop::ABOVE_SPOTLIGHT, true);
+        child
+    }
+
     /// A node holds one key. A later call replaces the earlier one.
     fn keyed(&mut self, key: &str, mut child: Self::Node) -> Self::Node {
         child.key = Some(key.to_owned());
@@ -336,7 +441,7 @@ impl TemplateRenderer for AndroidTemplate {
         node
     }
 
-    fn component(&mut self, props: ComponentProps, children: Vec<Self::Node>) -> Self::Node {
+    fn component(&mut self, mut props: ComponentProps, children: Vec<Self::Node>) -> Self::Node {
         let mut node = match props.kind {
             ComponentKind::Row
             | ComponentKind::Column
@@ -525,6 +630,10 @@ impl TemplateRenderer for AndroidTemplate {
             }
             // The retained renderer has no handler for closing a dialog, so the
             // click slot of the props is the dismiss handler here.
+            // An explainer dialog is a spotlight whose callout is a dialog.
+            ComponentKind::Dialog if props.spotlight.is_some() => {
+                self.spotlight_node(&mut props, children)
+            }
             ComponentKind::Dialog => {
                 let mut node = AndroidNode::new(kind::DIALOG);
                 set_text(&mut node, &props.label);
@@ -532,6 +641,9 @@ impl TemplateRenderer for AndroidTemplate {
                 node.handlers.dismiss = props.on_click;
                 node
             }
+            // The title rides TEXT, the message SPOT_MESSAGE and the dismiss handler the
+            // click slot, as for a Dialog. The children are the callout's content.
+            ComponentKind::Spotlight => self.spotlight_node(&mut props, children),
             ComponentKind::TabBar => {
                 let mut node = AndroidNode::new(kind::TAB_BAR);
                 node.children = children;

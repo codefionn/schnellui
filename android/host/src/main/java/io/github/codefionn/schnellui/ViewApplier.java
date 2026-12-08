@@ -31,6 +31,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.Window;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.AdapterView;
@@ -56,9 +57,11 @@ import android.widget.TextView;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -139,6 +142,9 @@ public final class ViewApplier {
         TextView hostText;
         /** The window of a Dialog node. */
         Dialog dialog;
+        /** The overlay of a Spotlight node, and the id of the node it points at. */
+        SpotlightView spot;
+        int spotTarget;
         String src;
         String href;
         String[] items = new String[0];
@@ -177,8 +183,14 @@ public final class ViewApplier {
     private final IdTree tree = new IdTree();
     private int rootId;
     private Button ghostTemplate;
-    /** Live Dialog nodes. Zero lets refreshDialogs return at once. */
-    private int dialogCount;
+    /** Live Dialog and Spotlight nodes. Zero lets refreshDialogs return at once. */
+    private int overlayCount;
+    /** Live Spotlight nodes, so REMOVE finds the ones that point at a removed node. */
+    private final Set<Node> spotNodes = new HashSet<>();
+    /** Nodes marked above the spotlights: cut out of every dim. */
+    private final Set<Node> exemptNodes = new HashSet<>();
+    private BackListener backListener;
+    private boolean backWanted;
     /** Nodes with a size query, so reset and REMOVE find their listeners. */
     private final Set<Node> queryNodes = new HashSet<>();
     /** Contexts of CREATE_THEMED by theme code, built on first use. */
@@ -191,16 +203,47 @@ public final class ViewApplier {
         this.density = context.getResources().getDisplayMetrics().density;
     }
 
+    /** Told when a spotlight that handles DISMISS appears or the last one goes. */
+    public interface BackListener {
+        void onBackInterest(boolean wanted);
+    }
+
+    public void setBackListener(BackListener listener) {
+        backListener = listener;
+    }
+
+    /**
+     * Sends DISMISS for the topmost spotlight that handles it, as back and Escape do.
+     *
+     * @return whether one took the key
+     */
+    public boolean dismissTopSpotlight() {
+        ViewGroup parent = overlayParent();
+        for (int i = parent.getChildCount() - 1; i >= 0; i--) {
+            View v = parent.getChildAt(i);
+            if (v instanceof SpotlightView && ((SpotlightView) v).isDismissible()) {
+                ((SpotlightView) v).requestDismiss();
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Drops every view and id. Call before applying a fresh full render. */
     public void reset() {
         for (Node n : nodes.values()) {
             dismissDialog(n);
+            if (n.spot != null) {
+                n.spot.release();
+            }
         }
+        spotNodes.clear();
+        updateBack();
         for (Node n : new HashSet<>(queryNodes)) {
             unbindQuery(n);
         }
         queryNodes.clear();
-        dialogCount = 0;
+        overlayCount = 0;
         host.removeAllViews();
         nodes.clear();
         tree.clear();
@@ -225,6 +268,8 @@ public final class ViewApplier {
         } finally {
             gate.end();
         }
+        resolveSpotTargets();
+        refreshExempt();
     }
 
     // Ops.
@@ -259,12 +304,18 @@ public final class ViewApplier {
         @Override
         public void setI32(int id, int prop, int value) {
             Node n = node(id);
-            if (n != null && prop == Codes.PROP_SHOW_TARGET) {
+            if (n != null && prop == Codes.PROP_SPOT_TARGET) {
+                // A node id, like SHOW_TARGET.
+                setSpotTarget(n, value);
+            } else if (n != null && prop == Codes.PROP_SHOW_TARGET) {
                 // A node id. The float path would round ids above 2^24.
                 n.queryOn = true;
                 n.showTarget = value;
                 queryNodes.add(n);
                 scheduleQuery(n);
+            } else if (n != null && spotColorIndex(prop) >= 0) {
+                // Packed ARGB: a float would round it.
+                setSpotColor(n, prop, value);
             } else if (n != null) {
                 setNumber(n, prop, value);
             }
@@ -329,6 +380,7 @@ public final class ViewApplier {
         int hostViews = 0;
         TextView hostText = null;
         Dialog dialog = null;
+        SpotlightView spot = null;
         switch (kind) {
             case Codes.KIND_ROW: {
                 FlexLinearLayout l = new FlexLinearLayout(cx, LinearLayout.HORIZONTAL);
@@ -481,6 +533,19 @@ public final class ViewApplier {
                 content = inner;
                 break;
             }
+            case Codes.KIND_SPOTLIGHT: {
+                // A placeholder like a Dialog's. The overlay goes on top of the activity's
+                // content while the node is shown, and the children live in its callout.
+                view = new View(cx);
+                view.setVisibility(View.GONE);
+                spot = new SpotlightView(cx,
+                        themeColor(cx, android.R.attr.colorAccent, 0xFF2196F3),
+                        themeColor(cx, android.R.attr.colorBackground, Color.WHITE));
+                content = spot.content();
+                hostText = spot.titleView();
+                hostViews = 2; // The title and the message.
+                break;
+            }
             case Codes.KIND_TAB_BAR: {
                 HorizontalScrollView hs = new HorizontalScrollView(cx);
                 hs.setHorizontalScrollBarEnabled(false);
@@ -546,8 +611,14 @@ public final class ViewApplier {
         n.hostViews = hostViews;
         n.hostText = hostText;
         n.dialog = dialog;
+        n.spot = spot;
         if (dialog != null) {
-            dialogCount++;
+            overlayCount++;
+        }
+        if (spot != null) {
+            overlayCount++;
+            spotNodes.add(n);
+            spot.setListener(() -> emit(id, Codes.EVENT_DISMISS, 0, 0f, null));
         }
         if (kind == Codes.KIND_LIST_ITEM || kind == Codes.KIND_TAB_BAR
                 || kind == Codes.KIND_TABLE_ROW) {
@@ -733,13 +804,28 @@ public final class ViewApplier {
         Set<Integer> goneSet = new HashSet<>(goneIds);
         for (int gone : goneIds) {
             Node g = nodes.remove(gone);
+            exemptNodes.remove(g);
             if (g != null) {
                 if (g.dialog != null) {
-                    dialogCount--;
+                    overlayCount--;
                 }
                 dismissDialog(g);
+                if (g.spot != null) {
+                    overlayCount--;
+                    spotNodes.remove(g);
+                    g.spot.release();
+                }
             }
         }
+        if (!spotNodes.isEmpty()) {
+            for (Node s : spotNodes) {
+                if (goneSet.contains(s.spotTarget)) {
+                    s.spotTarget = 0;
+                    s.spot.setTarget(null); // Rust points it elsewhere, or clears it, next.
+                }
+            }
+        }
+        updateBack();
         if (!queryNodes.isEmpty()) {
             // A query ends with its node, and with its target.
             for (Node q : new HashSet<>(queryNodes)) {
@@ -776,7 +862,7 @@ public final class ViewApplier {
 
     /** Shows the dialogs in the subtree that are under the root and dismisses the others. */
     private void refreshDialogs(int id) {
-        if (dialogCount == 0) {
+        if (overlayCount == 0) {
             return;
         }
         Node n = nodes.get(id);
@@ -790,9 +876,63 @@ public final class ViewApplier {
                 dismissDialog(n);
             }
         }
+        if (n.spot != null) {
+            if (tree.isUnder(id, rootId) && n.visible && n.queryOk) {
+                n.spot.show(overlayParent(), host);
+            } else {
+                n.spot.hide();
+            }
+            updateBack();
+        }
         for (int child : tree.childrenOf(id)) {
             refreshDialogs(child);
         }
+    }
+
+    /** Where spotlights go: the activity's content frame, above the container. */
+    private ViewGroup overlayParent() {
+        ViewParent p = host.getParent();
+        return p instanceof ViewGroup ? (ViewGroup) p : host;
+    }
+
+    /** Tells the listener when the first dismissible spotlight shows or the last one goes. */
+    private void updateBack() {
+        boolean want = false;
+        for (Node s : spotNodes) {
+            if (s.spot.isShowing() && s.spot.isDismissible()) {
+                want = true;
+                break;
+            }
+        }
+        if (want != backWanted) {
+            backWanted = want;
+            if (backListener != null) {
+                backListener.onBackInterest(want);
+            }
+        }
+    }
+
+    /**
+     * Points spotlights at their target views once the buffer is applied. Rust sends the
+     * target after every node, but a host must not rely on the order of the ops, so a target
+     * that did not exist yet is found here.
+     */
+    private void resolveSpotTargets() {
+        for (Node s : spotNodes) {
+            if (s.spotTarget != 0 && s.spot.target() == null) {
+                setSpotTarget(s, s.spotTarget);
+            }
+        }
+    }
+
+    private void setSpotTarget(Node n, int id) {
+        if (n.spot == null) {
+            skipProp(n, Codes.PROP_SPOT_TARGET);
+            return;
+        }
+        n.spotTarget = id;
+        Node t = id == 0 ? null : nodes.get(id);
+        n.spot.setTarget(t == null ? null : queryTargetView(t));
     }
 
     private void showDialog(Node n) {
@@ -870,6 +1010,13 @@ public final class ViewApplier {
             case Codes.PROP_SRC:
                 setSrc(n, value);
                 break;
+            case Codes.PROP_SPOT_MESSAGE:
+                if (n.spot != null) {
+                    n.spot.setMessage(value);
+                } else {
+                    skipProp(n, prop);
+                }
+                break;
             case Codes.PROP_HREF:
                 if (n.kind == Codes.KIND_LINK) {
                     n.href = value;
@@ -883,6 +1030,10 @@ public final class ViewApplier {
     }
 
     private void setText(Node n, String value) {
+        if (n.kind == Codes.KIND_SPOTLIGHT) {
+            n.spot.setTitle(value);
+            return;
+        }
         if (n.kind == Codes.KIND_DIALOG) {
             // The window title serves accessibility. The visible title is the host view.
             n.dialog.setTitle(value.isEmpty() ? null : value);
@@ -1109,6 +1260,9 @@ public final class ViewApplier {
 
     /** The view that shows the node. A Dialog's own view is a placeholder, so it is the content. */
     private static View face(Node n) {
+        if (n.kind == Codes.KIND_SPOTLIGHT) {
+            return n.content; // The callout card.
+        }
         return n.kind == Codes.KIND_DIALOG ? (View) n.content.getParent() : n.view;
     }
 
@@ -1145,6 +1299,54 @@ public final class ViewApplier {
                 break;
             case Codes.PROP_SHOW_TARGET:
                 clearQuery(n);
+                break;
+            case Codes.PROP_SPOT_TARGET:
+                setSpotTarget(n, 0);
+                break;
+            case Codes.PROP_SPOT_MESSAGE:
+                setString(n, prop, "");
+                break;
+            case Codes.PROP_SPOT_PLACEMENT:
+            case Codes.PROP_SPOT_DISMISSIBLE:
+                setNumber(n, prop, 0);
+                break;
+            case Codes.PROP_SPOT_DIM:
+            case Codes.PROP_SPOT_RING:
+            case Codes.PROP_SPOT_POINTER:
+                setNumber(n, prop, 1);
+                break;
+            case Codes.PROP_SPOT_PADDING:
+                setNumber(n, prop, 6);
+                break;
+            case Codes.PROP_SPOT_RADIUS:
+                setNumber(n, prop, Float.NaN);
+                break;
+            case Codes.PROP_SPOT_MAX_WIDTH:
+                setNumber(n, prop, 320);
+                break;
+            case Codes.PROP_SPOT_SCRIM:
+            case Codes.PROP_SPOT_RING_COLOR:
+            case Codes.PROP_SPOT_SURFACE:
+            case Codes.PROP_SPOT_TEXT:
+            case Codes.PROP_SPOT_BORDER:
+                if (n.spot != null) {
+                    n.spot.clearColor(spotColorIndex(prop));
+                }
+                break;
+            case Codes.PROP_SPOT_RING_WIDTH:
+            case Codes.PROP_SPOT_CALLOUT_RADIUS:
+            case Codes.PROP_SPOT_CALLOUT_PADDING:
+            case Codes.PROP_SPOT_ARROW:
+            case Codes.PROP_SPOT_GAP:
+                setNumber(n, prop, Float.NaN);
+                break;
+            case Codes.PROP_SPOT_SHADOW:
+                setNumber(n, prop, -1);
+                break;
+            case Codes.PROP_SPOT_MODAL:
+            case Codes.PROP_SPOT_DIALOG:
+            case Codes.PROP_ABOVE_SPOTLIGHT:
+                setNumber(n, prop, 0);
                 break;
             case Codes.PROP_SHOW_MIN_W:
             case Codes.PROP_SHOW_MAX_W:
@@ -1252,6 +1454,31 @@ public final class ViewApplier {
                 n.showTarget = (int) v;
                 queryNodes.add(n);
                 scheduleQuery(n);
+                break;
+            case Codes.PROP_SPOT_PLACEMENT:
+            case Codes.PROP_SPOT_DIM:
+            case Codes.PROP_SPOT_RING:
+            case Codes.PROP_SPOT_POINTER:
+            case Codes.PROP_SPOT_PADDING:
+            case Codes.PROP_SPOT_RADIUS:
+            case Codes.PROP_SPOT_MAX_WIDTH:
+            case Codes.PROP_SPOT_DISMISSIBLE:
+            case Codes.PROP_SPOT_RING_WIDTH:
+            case Codes.PROP_SPOT_CALLOUT_RADIUS:
+            case Codes.PROP_SPOT_CALLOUT_PADDING:
+            case Codes.PROP_SPOT_ARROW:
+            case Codes.PROP_SPOT_GAP:
+            case Codes.PROP_SPOT_SHADOW:
+            case Codes.PROP_SPOT_MODAL:
+            case Codes.PROP_SPOT_DIALOG:
+                setSpotNumber(n, prop, v);
+                break;
+            case Codes.PROP_ABOVE_SPOTLIGHT:
+                if (on) {
+                    exemptNodes.add(n);
+                } else {
+                    exemptNodes.remove(n);
+                }
                 break;
             case Codes.PROP_SHOW_MIN_W:
                 n.showMinW = v;
@@ -1422,6 +1649,106 @@ public final class ViewApplier {
         }
     }
 
+    private void setSpotNumber(Node n, int prop, float v) {
+        if (n.spot == null) {
+            skipProp(n, prop);
+            return;
+        }
+        switch (prop) {
+            case Codes.PROP_SPOT_PLACEMENT:
+                n.spot.setPlacement((int) v);
+                break;
+            case Codes.PROP_SPOT_DIM:
+                n.spot.setDim(v != 0);
+                break;
+            case Codes.PROP_SPOT_RING:
+                n.spot.setRing(v != 0);
+                break;
+            case Codes.PROP_SPOT_POINTER:
+                n.spot.setPointer(v != 0);
+                break;
+            case Codes.PROP_SPOT_PADDING:
+                n.spot.setPaddingDp(v);
+                break;
+            case Codes.PROP_SPOT_RADIUS:
+                n.spot.setRadiusDp(v);
+                break;
+            case Codes.PROP_SPOT_MAX_WIDTH:
+                n.spot.setMaxWidthDp(v);
+                break;
+            case Codes.PROP_SPOT_RING_WIDTH:
+                n.spot.setRingWidthDp(v);
+                break;
+            case Codes.PROP_SPOT_CALLOUT_RADIUS:
+                n.spot.setCalloutRadiusDp(v);
+                break;
+            case Codes.PROP_SPOT_CALLOUT_PADDING:
+                n.spot.setCalloutPaddingDp(v);
+                break;
+            case Codes.PROP_SPOT_ARROW:
+                n.spot.setArrowDp(v);
+                break;
+            case Codes.PROP_SPOT_GAP:
+                n.spot.setGapDp(v);
+                break;
+            case Codes.PROP_SPOT_SHADOW:
+                n.spot.setShadow((int) v);
+                break;
+            case Codes.PROP_SPOT_MODAL:
+                n.spot.setModal(v != 0);
+                break;
+            case Codes.PROP_SPOT_DIALOG:
+                n.spot.setDialog(v != 0);
+                break;
+            default:
+                n.spot.setDismissible(v != 0);
+                updateBack();
+                break;
+        }
+    }
+
+    /** The colour token a prop sets, or -1 for a prop that is not a colour. */
+    private static int spotColorIndex(int prop) {
+        switch (prop) {
+            case Codes.PROP_SPOT_SCRIM:
+                return SpotlightView.C_SCRIM;
+            case Codes.PROP_SPOT_RING_COLOR:
+                return SpotlightView.C_RING;
+            case Codes.PROP_SPOT_SURFACE:
+                return SpotlightView.C_SURFACE;
+            case Codes.PROP_SPOT_TEXT:
+                return SpotlightView.C_TEXT;
+            case Codes.PROP_SPOT_BORDER:
+                return SpotlightView.C_BORDER;
+            default:
+                return -1;
+        }
+    }
+
+    private void setSpotColor(Node n, int prop, int argb) {
+        if (n.spot == null) {
+            skipProp(n, prop);
+            return;
+        }
+        n.spot.setColor(spotColorIndex(prop), argb);
+    }
+
+    /** Hands every spotlight the views marked above the spotlights. */
+    private void refreshExempt() {
+        if (spotNodes.isEmpty()) {
+            return;
+        }
+        List<View> views = new ArrayList<>();
+        for (Node e : exemptNodes) {
+            if (e.view != null) {
+                views.add(e.view);
+            }
+        }
+        for (Node s : spotNodes) {
+            s.spot.setExempt(views);
+        }
+    }
+
     private void skipProp(Node n, int prop) {
         Log.w(TAG, "prop " + prop + " does not apply to kind " + n.kind + ", skipped");
     }
@@ -1574,12 +1901,12 @@ public final class ViewApplier {
 
     /** The view whose content box a query measures. A Dialog measures its content. */
     private static View queryTargetView(Node t) {
-        return t.kind == Codes.KIND_DIALOG ? t.content : t.view;
+        return t.kind == Codes.KIND_DIALOG || t.kind == Codes.KIND_SPOTLIGHT ? t.content : t.view;
     }
 
     /** Shows or hides the node from VISIBLE and its size query. */
     private void applyShown(Node n) {
-        if (n.kind == Codes.KIND_DIALOG) {
+        if (n.kind == Codes.KIND_DIALOG || n.kind == Codes.KIND_SPOTLIGHT) {
             refreshDialogs(n.id);
             return;
         }
@@ -1736,8 +2063,8 @@ public final class ViewApplier {
     }
 
     private int size(Node n, boolean horizontalAxis, boolean main, boolean stretch) {
-        if (n.kind == Codes.KIND_DIALOG) {
-            return 0; // A placeholder. The window is separate.
+        if (n.kind == Codes.KIND_DIALOG || n.kind == Codes.KIND_SPOTLIGHT) {
+            return 0; // A placeholder. The window or the overlay is separate.
         }
         float explicit = horizontalAxis ? n.width : n.height;
         float max = horizontalAxis ? n.maxW : n.maxH;

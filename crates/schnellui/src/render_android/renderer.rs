@@ -159,6 +159,8 @@ pub struct AndroidRenderer {
     svg: Rc<RefCell<SvgCache>>,
     wake: Arc<WakeState>,
     listener: ChangeListenerId,
+    /// The theme's spotlight tokens, sent with every spotlight.
+    spotlight_theme: schnellui::widgets::SpotlightStyle,
 }
 
 impl Drop for AndroidRenderer {
@@ -198,7 +200,21 @@ impl AndroidRenderer {
             svg: Rc::default(),
             wake,
             listener,
+            spotlight_theme: schnellui::widgets::SpotlightStyle::AUTO,
         }
+    }
+
+    /// Sends the theme's spotlight tokens (scrim, ring, callout surface and the
+    /// rest) with every spotlight, under what a spotlight sets itself. The rest of
+    /// the look comes from the host's own light or dark theme, so a token the
+    /// theme leaves open is drawn from that.
+    pub fn with_theme(mut self, theme: &schnellui::widgets::Theme) -> Self {
+        self.spotlight_theme = theme.spotlight;
+        if self.spotlight_theme.scrim.is_none() && schnellui::widgets::dims_with_black(theme) {
+            self.spotlight_theme.scrim = Some(schnellui::scene::Color::rgba(0, 0, 0, 150));
+        }
+        self.tree = None;
+        self
     }
 
     /// Sets the callback that asks the host for an update. It runs on any
@@ -230,6 +246,7 @@ impl AndroidRenderer {
         let mut template = AndroidTemplate::with_cache(self.viewport, self.svg.clone());
         #[cfg(not(feature = "render-android-svg"))]
         let mut template = AndroidTemplate::new(self.viewport);
+        template.spotlight_theme = self.spotlight_theme;
         let mut new = (self.view)(&mut template);
         let mut ops = Vec::new();
         new.prune_options();
