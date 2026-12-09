@@ -338,6 +338,44 @@ fn virtual_list_retains_overlapping_rows_refreshes_one_key_and_bounds_mounts() {
 }
 
 #[test]
+fn virtual_list_mounted_again_on_its_controller_builds_its_rows_after_an_append() {
+    use widgets::{ComponentRef, Text, View as _, VirtualList, VirtualListController};
+
+    // An app builds a list again on the same controller when the view around
+    // it changes. The new list has none of its rows yet, while the controller
+    // still knows the window the old list had.
+    let controller = VirtualListController::new(0_usize..40, 20.0);
+    controller.overscan(0.0);
+    let list = |controller: &VirtualListController<usize>, rows: Vec<ComponentRef>| {
+        VirtualList::new(controller.clone(), move |key| {
+            Text::new(format!("row {key}")).with_ref(rows[*key])
+        })
+        .size(240.0, 100.0)
+    };
+    let rows: Vec<_> = (0..41).map(|_| ComponentRef::new()).collect();
+    let list_ref = ComponentRef::new();
+    let mut app =
+        App::mount_with_size(list(&controller, rows.clone()).with_ref(list_ref), 280, 140);
+    app.frame();
+    assert!(app.resolve_ref(rows[0]).is_some());
+
+    let again: Vec<_> = (0..41).map(|_| ComponentRef::new()).collect();
+    app.replace_subtree(
+        list_ref,
+        list(&controller, again.clone()).with_ref(list_ref),
+    )
+    .unwrap();
+    // An append past the window leaves the window as it was.
+    controller.insert(40, 40);
+    app.frame();
+    assert!(
+        app.resolve_ref(again[0]).is_some(),
+        "the list built again mounts the rows in its window"
+    );
+    assert!(app.resolve_ref(again[40]).is_none());
+}
+
+#[test]
 fn virtual_list_follow_end_rearms_when_streamed_rows_grow() {
     use widgets::{ComponentRef, Text, View as _, VirtualList, VirtualListController};
 

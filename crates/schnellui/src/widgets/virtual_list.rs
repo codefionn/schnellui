@@ -470,7 +470,14 @@ where
             // example, appending offscreen rows to the end of a long list).
             // Update only the trailing spacer in place if the viewport stays
             // strictly overflowing, avoiding a full Taffy relayout.
-            if same_window && state.refresh.is_empty() && !pin_end && sync_offset.is_none() {
+            // A list built again on a controller that outlived its last mount has
+            // the same window but none of its rows yet, so it takes the full path.
+            if same_window
+                && state.refresh.is_empty()
+                && !pin_end
+                && sync_offset.is_none()
+                && self.mounted.len() == range.1 - range.0
+            {
                 let new_lead = state.lead();
                 let before = (state.heights.prefix(range.0) + new_lead).max(0.0);
                 let after = (state.heights.total() - state.heights.prefix(range.1)).max(0.0);
