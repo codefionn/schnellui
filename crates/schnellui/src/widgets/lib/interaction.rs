@@ -1755,6 +1755,7 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
     // The base-content leaf hit: children last-drawn-first (top-most wins). With
     // `skip_overlays`, overlay subtrees are invisible (they belong to the layer
     // above); without it, the same walk resolves *inside* one overlay subtree.
+    #[allow(clippy::too_many_arguments)]
     fn leaf_hit(
         runtime: &Runtime,
         scene: &Scene,
@@ -2268,7 +2269,7 @@ fn hover_target_styled(
     None
 }
 
-#[cfg(test)]
+#[cfg_attr(not(any(test, feature = "fuzzing")), allow(dead_code))]
 pub(crate) fn hover_target_at(
     runtime: &Runtime,
     scene: &Scene,

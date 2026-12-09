@@ -383,30 +383,33 @@ impl TrackBatch {
 
         let result = catch_unwind(AssertUnwindSafe(f));
 
-        if result.is_err() || !grave.is_empty() {
-            if active {
-                let mut rt = RUNTIME.lock();
-                if !nested {
-                    finish_subscription_run(&mut rt, id);
+        match result {
+            Ok(value) if grave.is_empty() => {
+                if active {
+                    self.pending_finish = Some((id, nested));
                 }
-                if let Some(saved) = self.saved_observer.take() {
-                    replace_current_observer_for(&mut rt, self.thread, saved);
+                value
+            }
+            result => {
+                if active {
+                    let mut rt = RUNTIME.lock();
+                    if !nested {
+                        finish_subscription_run(&mut rt, id);
+                    }
+                    if let Some(saved) = self.saved_observer.take() {
+                        replace_current_observer_for(&mut rt, self.thread, saved);
+                    }
+                }
+                let dropped = if grave.is_empty() {
+                    Ok(())
+                } else {
+                    catch_unwind(AssertUnwindSafe(|| drop_graveyard(grave)))
+                };
+                match (result, dropped) {
+                    (Ok(value), Ok(())) => value,
+                    (Err(payload), _) | (_, Err(payload)) => resume_unwind(payload),
                 }
             }
-            let dropped = if grave.is_empty() {
-                Ok(())
-            } else {
-                catch_unwind(AssertUnwindSafe(|| drop_graveyard(grave)))
-            };
-            match (result, dropped) {
-                (Ok(value), Ok(())) => value,
-                (Err(payload), _) | (_, Err(payload)) => resume_unwind(payload),
-            }
-        } else {
-            if active {
-                self.pending_finish = Some((id, nested));
-            }
-            result.expect("checked ok above")
         }
     }
 

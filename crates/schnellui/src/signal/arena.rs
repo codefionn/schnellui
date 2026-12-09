@@ -448,11 +448,12 @@ impl Runtime {
         // user code.
         {
             let mut rt = RUNTIME.lock();
-            if rt.pending_effects.is_empty() && rt.flushers == 0 {
-                if rt.pending_subscriptions.is_empty() || settle_direct_subscriptions(&mut rt) {
-                    PENDING_WORK.store(false, Ordering::Release);
-                    return;
-                }
+            if rt.pending_effects.is_empty()
+                && rt.flushers == 0
+                && (rt.pending_subscriptions.is_empty() || settle_direct_subscriptions(&mut rt))
+            {
+                PENDING_WORK.store(false, Ordering::Release);
+                return;
             }
         }
         let _flush = FLUSH_LOCK.lock();
@@ -593,7 +594,7 @@ impl Runtime {
 
                 // Run user effect outside the runtime lock.
                 drop(rt);
-                let outcome = catch_unwind(AssertUnwindSafe(|| compute()));
+                let outcome = catch_unwind(AssertUnwindSafe(&mut compute));
                 rt = RUNTIME.lock();
 
                 finish_effect_locked(&mut rt, id, compute, outcome.is_ok());
@@ -1095,19 +1096,15 @@ pub(crate) fn propagate_change(rt: &mut Runtime, changed: NodeId) {
         }
         node.flags.set_color(NodeFlags::DIRTY);
         match node.kind {
-            NodeKind::Effect { .. } => {
-                if !node.flags.contains(NodeFlags::QUEUED) {
-                    node.flags.insert(NodeFlags::QUEUED);
-                    rt.pending_effects.push(id);
-                    queued_any = true;
-                }
+            NodeKind::Effect { .. } if !node.flags.contains(NodeFlags::QUEUED) => {
+                node.flags.insert(NodeFlags::QUEUED);
+                rt.pending_effects.push(id);
+                queued_any = true;
             }
-            NodeKind::Subscription { .. } => {
-                if !node.flags.contains(NodeFlags::QUEUED) {
-                    node.flags.insert(NodeFlags::QUEUED);
-                    rt.pending_subscriptions.push(id);
-                    queued_any = true;
-                }
+            NodeKind::Subscription { .. } if !node.flags.contains(NodeFlags::QUEUED) => {
+                node.flags.insert(NodeFlags::QUEUED);
+                rt.pending_subscriptions.push(id);
+                queued_any = true;
             }
             _ => {}
         }
@@ -1135,19 +1132,15 @@ pub(crate) fn propagate_change(rt: &mut Runtime, changed: NodeId) {
         }
         node.flags.set_color(NodeFlags::CHECK);
         match node.kind {
-            NodeKind::Effect { .. } => {
-                if !node.flags.contains(NodeFlags::QUEUED) {
-                    node.flags.insert(NodeFlags::QUEUED);
-                    rt.pending_effects.push(id);
-                    queued_any = true;
-                }
+            NodeKind::Effect { .. } if !node.flags.contains(NodeFlags::QUEUED) => {
+                node.flags.insert(NodeFlags::QUEUED);
+                rt.pending_effects.push(id);
+                queued_any = true;
             }
-            NodeKind::Subscription { .. } => {
-                if !node.flags.contains(NodeFlags::QUEUED) {
-                    node.flags.insert(NodeFlags::QUEUED);
-                    rt.pending_subscriptions.push(id);
-                    queued_any = true;
-                }
+            NodeKind::Subscription { .. } if !node.flags.contains(NodeFlags::QUEUED) => {
+                node.flags.insert(NodeFlags::QUEUED);
+                rt.pending_subscriptions.push(id);
+                queued_any = true;
             }
             _ => {}
         }

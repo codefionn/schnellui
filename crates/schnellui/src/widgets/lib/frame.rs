@@ -816,11 +816,7 @@ fn reposition_node_with(
                 return;
             }
         }
-        WidgetKind::TerminalGrid => {
-            if terminal_grid::contains(runtime, id) {
-                return;
-            }
-        }
+        WidgetKind::TerminalGrid if terminal_grid::contains(runtime, id) => return,
         _ => {}
     }
     // Content-sized panels derive their paint from their final child-driven box.

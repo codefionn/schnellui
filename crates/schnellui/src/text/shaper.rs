@@ -660,8 +660,11 @@ fn place_coverage_bitmap(
     )
 }
 
-fn embedded_bitmaps() -> &'static RwLock<FxHashMap<(u32, u16, u32), CachedBitmap>> {
-    static BITMAPS: OnceLock<RwLock<FxHashMap<(u32, u16, u32), CachedBitmap>>> = OnceLock::new();
+/// Rasterized embedded bitmaps by (font id, glyph id, pixel size).
+type EmbeddedBitmaps = RwLock<FxHashMap<(u32, u16, u32), CachedBitmap>>;
+
+fn embedded_bitmaps() -> &'static EmbeddedBitmaps {
+    static BITMAPS: OnceLock<EmbeddedBitmaps> = OnceLock::new();
     BITMAPS.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
