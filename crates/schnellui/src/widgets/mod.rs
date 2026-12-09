@@ -83,7 +83,6 @@ pub use virtual_list::*;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -1368,6 +1367,10 @@ struct TextLayout {
     dirty: bool,
     /// The ellipsis cut `shaped`: its paint carries a tooltip with the whole text.
     truncated: bool,
+    /// Retained Parley layout for width-only reflow without re-shaping.
+    parley_cache: Option<Box<crate::text::ShapedLayout>>,
+    /// Cached full-line width and cluster cuts for ellipsis truncation.
+    ellipsis_cuts: Option<Box<crate::text::EllipsisCuts>>,
 }
 
 impl TextLayout {
@@ -1395,13 +1398,17 @@ impl TextLayout {
                     FontFace::Sans
                 };
                 self.truncated = match max_w {
-                    Some(mw) => shaper.truncate_to_width_face_into(
-                        &self.text,
-                        phys,
-                        mw,
-                        face,
-                        &mut self.shaped,
-                    ),
+                    Some(mw) => {
+                        let cuts = self.ellipsis_cuts.get_or_insert_with(Default::default);
+                        shaper.truncate_cached_into(
+                            &self.text,
+                            phys,
+                            mw,
+                            face,
+                            cuts,
+                            &mut self.shaped,
+                        )
+                    }
                     None => {
                         shaper.shape_into(
                             &self.text,
@@ -1419,7 +1426,8 @@ impl TextLayout {
                 if self.bold {
                     opts = opts.face(FontFace::SansBold);
                 }
-                shaper.shape_into(&self.text, &opts, &mut self.shaped);
+                let cache = self.parley_cache.get_or_insert_with(Default::default);
+                shaper.shape_cached_into(&self.text, &opts, cache, &mut self.shaped);
             }
             // NaN never equals itself, so an unconstrained width just reshapes.
             self.shaped_width = Some(avail_w_logical);
@@ -1455,6 +1463,12 @@ impl TextLayout {
         self.cache.clear();
         self.shaped_width = None;
         self.dirty = true;
+        if let Some(cache) = &mut self.parley_cache {
+            cache.invalidate();
+        }
+        if let Some(cuts) = &mut self.ellipsis_cuts {
+            cuts.invalidate();
+        }
     }
 }
 
@@ -1707,6 +1721,9 @@ struct WidgetRuntime {
     /// Reused for the whole text of a cut label between its layout and its
     /// tooltip (`emit_wrapped_paint`).
     tooltip_label_scratch: String,
+    /// Reused glyph buffer when splicing a cut label's base primitives while
+    /// preserving its already-emitted hover tooltip.
+    wrapped_paint_scratch: PaintData,
     /// Hosts of `hover_tooltips` that show only while a drag hovers a drop
     /// target under them (see [`DropTip`]).
     drop_tips: SecondaryMap<WidgetId, ()>,
@@ -1826,6 +1843,18 @@ impl Runtime {
         access(&self.inner)
     }
 
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub(crate) fn has_authored(&self, id: WidgetId) -> bool {
+        self.inner.borrow().authored.contains_key(id)
+    }
+
+    pub(crate) fn any_authored(&self) -> bool {
+        !self.inner.borrow().authored.is_empty()
+    }
+
     /// Evaluates a just-mounted dynamic producer under a targeted signal
     /// subscription.  Its private counterpart drains only ready widget ids at
     /// frame time; public widget constructors stay unchanged.
@@ -1847,6 +1876,103 @@ impl Runtime {
 
     pub(crate) fn return_ready_dynamic_ids(&self, ids: Vec<u64>) {
         self.with(|rt| rt.borrow_mut().reactivity.return_ready(ids));
+    }
+
+    pub(crate) fn has_dialogs(&self) -> bool {
+        self.with(|rt| {
+            let rt = rt.borrow();
+            !rt.dialog_panels.is_empty() || rt.dialog_pointer.is_some()
+        })
+    }
+
+    pub(crate) fn has_scrolls(&self) -> bool {
+        self.with(|rt| !rt.borrow().scrolls.is_empty())
+    }
+
+    /// Snapshot of which optional widget subsystems are present in this app,
+    /// gathered in one runtime borrow so `App::settle_frame` skips empty passes.
+    pub(crate) fn frame_activity(&self) -> FrameActivity {
+        let mut bits = 0u32;
+        self.with(|rt| {
+            let rt = rt.borrow();
+            if rt.pending_submit.is_some() {
+                bits |= FrameActivity::PENDING_SUBMIT;
+            }
+            if rt.attributes.has_entries() {
+                bits |= FrameActivity::REACTIVE_ATTRS;
+            }
+            if !rt.reactivity.is_empty() {
+                bits |= FrameActivity::DYNAMIC_SLOTS;
+            }
+            if !rt.dropdown_relabels.is_empty() {
+                bits |= FrameActivity::DROPDOWN_RELABELS;
+            }
+            if !rt.dynamic_image_ids.is_empty() {
+                bits |= FrameActivity::DYNAMIC_IMAGES;
+            }
+            if rt.edge_auto_scroll.is_some() {
+                bits |= FrameActivity::EDGE_AUTO_SCROLL;
+            }
+            if !rt.spinner_ids.is_empty() {
+                bits |= FrameActivity::SPINNERS;
+            }
+            if !rt.edit_ids.is_empty() {
+                bits |= FrameActivity::FLOATING_LABELS;
+            }
+            if rt.svg_pending > 0 {
+                bits |= FrameActivity::SVG_PENDING;
+            }
+            if !rt.spotlight_ids.is_empty() {
+                bits |= FrameActivity::SPOTLIGHTS;
+            }
+            if !rt.virtual_lists.is_empty() {
+                bits |= FrameActivity::VIRTUAL_LISTS;
+            }
+            if rt.row_refocus.is_some() {
+                bits |= FrameActivity::ROW_REFOCUS;
+            }
+            if rt.pending_reveal.is_some() {
+                bits |= FrameActivity::PENDING_REVEAL;
+            }
+            if !rt.areas.is_empty() {
+                bits |= FrameActivity::TEXT_AREAS;
+            }
+            if rt.attributes.has_colors() {
+                bits |= FrameActivity::REACTIVE_COLORS;
+            }
+        });
+        if self.terminal_grid.has_any() {
+            bits |= FrameActivity::TERMINAL_GRIDS;
+        }
+        FrameActivity(bits)
+    }
+}
+
+/// Bitmask of optional widget subsystems active in a [`Runtime`].
+#[derive(Clone, Copy)]
+pub(crate) struct FrameActivity(u32);
+
+impl FrameActivity {
+    pub(crate) const PENDING_SUBMIT: u32 = 1 << 0;
+    pub(crate) const REACTIVE_ATTRS: u32 = 1 << 1;
+    pub(crate) const DYNAMIC_SLOTS: u32 = 1 << 2;
+    pub(crate) const DROPDOWN_RELABELS: u32 = 1 << 3;
+    pub(crate) const DYNAMIC_IMAGES: u32 = 1 << 4;
+    pub(crate) const EDGE_AUTO_SCROLL: u32 = 1 << 5;
+    pub(crate) const SPINNERS: u32 = 1 << 6;
+    pub(crate) const FLOATING_LABELS: u32 = 1 << 7;
+    pub(crate) const SVG_PENDING: u32 = 1 << 8;
+    pub(crate) const SPOTLIGHTS: u32 = 1 << 9;
+    pub(crate) const VIRTUAL_LISTS: u32 = 1 << 10;
+    pub(crate) const ROW_REFOCUS: u32 = 1 << 11;
+    pub(crate) const PENDING_REVEAL: u32 = 1 << 12;
+    pub(crate) const TERMINAL_GRIDS: u32 = 1 << 13;
+    pub(crate) const TEXT_AREAS: u32 = 1 << 14;
+    pub(crate) const REACTIVE_COLORS: u32 = 1 << 15;
+
+    #[inline]
+    pub(crate) fn has(self, flag: u32) -> bool {
+        (self.0 & flag) != 0
     }
 }
 
@@ -1935,7 +2061,7 @@ pub fn reset(runtime: &Runtime) {
 pub fn purge_nodes(runtime: &Runtime, scene: &mut Scene, nodes: &[WidgetId]) {
     // One membership structure for the whole purge, so every dense index below is
     // filtered in a single pass instead of once per removed node.
-    let removed_set: HashSet<WidgetId> = nodes.iter().copied().collect();
+    let removed_set: rustc_hash::FxHashSet<WidgetId> = nodes.iter().copied().collect();
     let removed = |id: WidgetId| removed_set.contains(&id);
 
     drag::abandon_drag(runtime, scene, removed);
@@ -1980,57 +2106,72 @@ pub fn purge_nodes(runtime: &Runtime, scene: &mut Scene, nodes: &[WidgetId]) {
 
     context_menu::purge_nodes(runtime, nodes);
     terminal_grid::purge_nodes(runtime, scene, nodes);
-    for &id in nodes {
-        forget_node_theme(runtime, id);
-    }
+    forget_node_themes(runtime, nodes);
 
     runtime.with(|rt| {
         let mut rt = rt.borrow_mut();
         if rt.pending_submit.is_some_and(&removed) {
             rt.pending_submit = None;
         }
+        macro_rules! purge_map {
+            ($map:expr) => {
+                if !$map.is_empty() {
+                    for &id in nodes {
+                        $map.remove(id);
+                    }
+                }
+            };
+        }
+        purge_map!(rt.handlers);
+        purge_map!(rt.tab_appearances);
+        purge_map!(rt.tab_styles);
+        purge_map!(rt.tab_close_buttons);
+        purge_map!(rt.tab_reorders);
+        purge_map!(rt.tab_reorder_items);
         for &id in nodes {
-            rt.handlers.remove(id);
-            rt.tab_appearances.remove(id);
-            rt.tab_styles.remove(id);
-            rt.tab_close_buttons.remove(id);
-            rt.tab_reorders.remove(id);
-            rt.tab_reorder_items.remove(id);
             rt.reactivity.forget(id);
             rt.attributes.forget(id);
-            rt.button_appearances.remove(id);
-            rt.slots.remove(id);
-            // Image regions go back to the atlas, so a remounted image of the
-            // same size reuses them instead of growing it.
-            if let Some(texels) = rt.dynamic_images.remove(id).and_then(|state| state.texels) {
-                scene.images_mut().free(texels);
-            }
-            if let Some(texels) = rt.image_regions.remove(id) {
-                scene.images_mut().free(texels);
-            }
-            rt.sliders.remove(id);
-            rt.authored.remove(id);
-            rt.scrolls.remove(id);
-            rt.spinners.remove(id);
-            rt.proximity_reveals.remove(id);
-            rt.hover_within.remove(id);
-            rt.focus_within.remove(id);
-            rt.hover_tooltips.remove(id);
-            rt.tooltip_labels.remove(id);
-            rt.drop_tips.remove(id);
-            rt.tooltip_when.remove(id);
-            rt.text_layouts.remove(id);
-            rt.edits.remove(id);
-            rt.comboboxes.remove(id);
-            rt.dropdown_triggers.remove(id);
-            rt.rich.remove(id);
-            rt.rich_links.remove(id);
-            rt.panels.remove(id);
-            rt.areas.remove(id);
-            rt.dialog_layers.remove(id);
-            rt.dialog_panels.remove(id);
-            rt.spotlights.remove(id);
         }
+        purge_map!(rt.button_appearances);
+        purge_map!(rt.slots);
+        // Image regions go back to the atlas, so a remounted image of the
+        // same size reuses them instead of growing it.
+        if !rt.dynamic_images.is_empty() {
+            for &id in nodes {
+                if let Some(texels) = rt.dynamic_images.remove(id).and_then(|state| state.texels) {
+                    scene.images_mut().free(texels);
+                }
+            }
+        }
+        if !rt.image_regions.is_empty() {
+            for &id in nodes {
+                if let Some(texels) = rt.image_regions.remove(id) {
+                    scene.images_mut().free(texels);
+                }
+            }
+        }
+        purge_map!(rt.sliders);
+        purge_map!(rt.authored);
+        purge_map!(rt.scrolls);
+        purge_map!(rt.spinners);
+        purge_map!(rt.proximity_reveals);
+        purge_map!(rt.hover_within);
+        purge_map!(rt.focus_within);
+        purge_map!(rt.hover_tooltips);
+        purge_map!(rt.tooltip_labels);
+        purge_map!(rt.drop_tips);
+        purge_map!(rt.tooltip_when);
+        purge_map!(rt.text_layouts);
+        purge_map!(rt.edits);
+        purge_map!(rt.comboboxes);
+        purge_map!(rt.dropdown_triggers);
+        purge_map!(rt.rich);
+        purge_map!(rt.rich_links);
+        purge_map!(rt.panels);
+        purge_map!(rt.areas);
+        purge_map!(rt.dialog_layers);
+        purge_map!(rt.dialog_panels);
+        purge_map!(rt.spotlights);
         rt.scroll_ids.retain(|id| !removed(*id));
         rt.spotlight_ids.retain(|id| !removed(*id));
         rt.dialog_layer_ids.retain(|id| !removed(*id));
@@ -2119,6 +2260,76 @@ pub fn inherit_remount_state(
     }
 
     inherited_edit || inherited_spinner.is_some()
+}
+
+/// Batched remount state transfer for a list of `(previous_id, target_id)` pairs.
+/// Handles the common unchanged-`TextInput` case in a single borrow pair with zero
+/// string clones or per-node `RefCell` churn, delegating edited controls and other
+/// widget kinds to [`inherit_control_value`] and [`inherit_remount_state`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inherit_remount_nodes(
+    runtime: &Runtime,
+    scene: &mut Scene,
+    shaper: &mut TextShaper,
+    atlas: &mut GlyphAtlas,
+    previous_runtime: &Runtime,
+    previous_scene: &Scene,
+    pairs: impl IntoIterator<Item = (WidgetId, WidgetId)>,
+) {
+    let mut deferred: SmallVec<[(WidgetId, WidgetId); 8]> = SmallVec::new();
+    if !runtime.same_instance(previous_runtime) {
+        previous_runtime.with(|prev_cell| {
+            let mut prev_rt = prev_cell.borrow_mut();
+            runtime.with(|curr_cell| {
+                let mut curr_rt = curr_cell.borrow_mut();
+                for (previous_id, target) in pairs {
+                    let is_text_input = previous_scene
+                        .node(previous_id)
+                        .is_some_and(|n| n.kind == WidgetKind::TextInput)
+                        && scene
+                            .node(target)
+                            .is_some_and(|n| n.kind == WidgetKind::TextInput);
+                    if !is_text_input {
+                        deferred.push((previous_id, target));
+                        continue;
+                    }
+                    let reported = prev_rt
+                        .handlers
+                        .get(previous_id)
+                        .is_some_and(|h| h.input.is_some());
+                    let authored = prev_rt.authored.get(previous_id).copied();
+                    let Some(prev_edit) = prev_rt.edits.get_mut(previous_id) else {
+                        continue;
+                    };
+                    let changed_by_user = !reported
+                        && authored.is_some_and(|authored| authored != text_bits(&prev_edit.value));
+                    if changed_by_user {
+                        deferred.push((previous_id, target));
+                        continue;
+                    }
+                    if let Some(curr_edit) = curr_rt.edits.get_mut(target) {
+                        text_edit::copy_edit_selection(curr_edit, prev_edit);
+                    }
+                }
+            });
+        });
+    } else {
+        deferred.extend(pairs);
+    }
+
+    for (previous_id, target) in deferred {
+        inherit_control_value(
+            runtime,
+            scene,
+            shaper,
+            atlas,
+            target,
+            previous_runtime,
+            previous_scene,
+            previous_id,
+        );
+        inherit_remount_state(runtime, scene, target, previous_runtime, previous_id);
+    }
 }
 
 /// Whether `id` currently wears the generic keyboard-visible focus decoration.

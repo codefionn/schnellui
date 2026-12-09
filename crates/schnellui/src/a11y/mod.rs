@@ -398,7 +398,9 @@ fn scope(scene: &Scene) -> (Option<WidgetId>, Option<WidgetId>) {
                     .node(c)
                     .is_some_and(|n| n.kind == WidgetKind::SpotlightLayer)
         });
-        layers.into_iter().find_map(|layer| find_focused(scene, layer))
+        layers
+            .into_iter()
+            .find_map(|layer| find_focused(scene, layer))
     });
     scene.set_a11y_scope_cache((modal, focus));
     (modal, focus)
@@ -527,7 +529,8 @@ pub fn dump_tree(scene: &Scene) -> A11yTreeDump {
         root: accessibility_root(scene).map(|r| {
             let mut node = walk(scene, r, table_facts(scene, r));
             for layer in scope_extras(scene) {
-                node.children.push(walk(scene, layer, TableFacts::default()));
+                node.children
+                    .push(walk(scene, layer, TableFacts::default()));
             }
             node
         }),
@@ -978,7 +981,13 @@ fn build_full_tree_update_with_window(
             &mut nodes,
         );
         for layer in scope_extras(scene) {
-            walk(scene, layer, TableFacts::default(), window_context, &mut nodes);
+            walk(
+                scene,
+                layer,
+                TableFacts::default(),
+                window_context,
+                &mut nodes,
+            );
         }
     }
     let tree = root.map(|root| {
@@ -1040,9 +1049,7 @@ fn build_incremental_tree_update_with_window(
     let mut nodes = Vec::with_capacity(dirty.len());
     let mut memo = TableMemo::default();
     for &id in dirty {
-        if scene.node(id).is_some()
-            && (scope.is_none() || in_a11y_scope(scene, id))
-        {
+        if scene.node(id).is_some() && (scope.is_none() || in_a11y_scope(scene, id)) {
             count_visit();
             nodes.push((
                 to_access_id(id),

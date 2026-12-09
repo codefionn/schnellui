@@ -160,6 +160,14 @@ impl Default for AttributeBindings {
     }
 }
 impl AttributeBindings {
+    #[inline]
+    pub(crate) fn has_entries(&self) -> bool {
+        !self.entries.is_empty()
+    }
+    #[inline]
+    pub(crate) fn has_colors(&self) -> bool {
+        !self.colors.is_empty()
+    }
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.colors.clear();
@@ -235,6 +243,10 @@ pub fn run_reactive_attributes(
 }
 /// Restores cached colors after text or interaction code re-emits primitives.
 pub fn reapply_reactive_colors(runtime: &Runtime, scene: &mut Scene) {
+    if scene.paint_dirty().is_empty() || runtime.with(|rt| rt.borrow().attributes.colors.is_empty())
+    {
+        return;
+    }
     let mut index = 0;
     while index < scene.paint_dirty().len() {
         let id = scene.paint_dirty()[index];

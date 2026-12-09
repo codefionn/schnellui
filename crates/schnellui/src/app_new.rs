@@ -106,7 +106,7 @@ impl App {
             renderer: None,
             backend: Backend::Auto,
             hot_reload: None,
-            test_registry: HashMap::new(),
+            test_registry: rustc_hash::FxHashMap::default(),
             shortcut_registry: HashMap::new(),
             global_shortcuts: Default::default(),
             global_menu: Default::default(),

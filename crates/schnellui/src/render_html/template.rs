@@ -571,8 +571,16 @@ fn spotlight_html(
     } else {
         "var(--sui-spot-gap-plain)"
     };
-    let modal = if config.modal { " sui-spotlight-modal" } else { "" };
-    let undimmed = if config.dim { "" } else { " sui-spotlight-undimmed" };
+    let modal = if config.modal {
+        " sui-spotlight-modal"
+    } else {
+        ""
+    };
+    let undimmed = if config.dim {
+        ""
+    } else {
+        " sui-spotlight-undimmed"
+    };
     emit!(
         r,
         r#"<div class="sui-spotlight{modal}{undimmed}" data-sui-component="Spotlight" data-sui-target="{target}" data-sui-placement="{placement}" style="--sui-spot-anchor:--sui-ref-{target};--sui-spot-gap:{gap};--sui-spot-max:{}px;"#,
@@ -599,8 +607,14 @@ fn spotlight_html(
             .callout_shadow
             .and_then(|on| (!on).then(|| "none".to_owned())),
     );
-    declare("callout-radius", style.callout_radius.map(|v| format!("{v}px")));
-    declare("callout-pad", style.callout_padding.map(|v| format!("{v}px")));
+    declare(
+        "callout-radius",
+        style.callout_radius.map(|v| format!("{v}px")),
+    );
+    declare(
+        "callout-pad",
+        style.callout_padding.map(|v| format!("{v}px")),
+    );
     declare("arrow", style.arrow_size.map(|v| format!("{v}px")));
     declare("gap-plain", style.gap.map(|v| format!("{v}px")));
     r.buf.push_str(r#"">"#);
@@ -684,7 +698,11 @@ fn spotlight_html(
         }
         if has_message {
             if dialog {
-                emit!(r, r#"<p class="sui-spotlight-message">{}</p>"#, EscText(&props.detail));
+                emit!(
+                    r,
+                    r#"<p class="sui-spotlight-message">{}</p>"#,
+                    EscText(&props.detail)
+                );
             } else {
                 emit!(
                     r,
@@ -1210,26 +1228,54 @@ fn spotlight_tokens(theme: Theme) -> String {
             .to_owned(),
     };
     let mut out = String::new();
-    let _ = writeln!(out, "  --sui-spot-scrim: {};", color(
+    let _ = writeln!(
+        out,
+        "  --sui-spot-scrim: {};",
+        color(
             s.scrim,
-            if schnellui::widgets::dims_with_black(&theme) { "rgba(0,0,0,0.588)" } else { "var(--sui-scrim)" }
-        ));
-    let _ = writeln!(out, "  --sui-spot-ring: {};", color(s.ring, "var(--sui-accent)"));
+            if schnellui::widgets::dims_with_black(&theme) {
+                "rgba(0,0,0,0.588)"
+            } else {
+                "var(--sui-scrim)"
+            }
+        )
+    );
+    let _ = writeln!(
+        out,
+        "  --sui-spot-ring: {};",
+        color(s.ring, "var(--sui-accent)")
+    );
     let _ = writeln!(out, "  --sui-spot-ring-width: {};", px(s.ring_width, 2.0));
     let _ = writeln!(out, "  --sui-spot-hole-pad: {};", px(s.hole_padding, 6.0));
     if let Some(radius) = s.hole_radius {
         let _ = writeln!(out, "  --sui-spot-hole-radius: {}px;", radius.max(0.0));
     }
-    let _ = writeln!(out, "  --sui-spot-surface: {};", color(s.callout_surface, "var(--sui-surface)"));
-    let _ = writeln!(out, "  --sui-spot-text: {};", color(s.callout_text, "var(--sui-text)"));
-    let _ = writeln!(out, "  --sui-spot-border: {};", color(s.callout_border, "var(--sui-outline)"));
+    let _ = writeln!(
+        out,
+        "  --sui-spot-surface: {};",
+        color(s.callout_surface, "var(--sui-surface)")
+    );
+    let _ = writeln!(
+        out,
+        "  --sui-spot-text: {};",
+        color(s.callout_text, "var(--sui-text)")
+    );
+    let _ = writeln!(
+        out,
+        "  --sui-spot-border: {};",
+        color(s.callout_border, "var(--sui-outline)")
+    );
     let _ = writeln!(out, "  --sui-spot-shadow: {shadow};");
     let radius = s.callout_radius.map_or_else(
         || "min(calc(var(--sui-radius) + 2px), 10px)".to_owned(),
         |r| format!("{}px", r.max(0.0)),
     );
     let _ = writeln!(out, "  --sui-spot-callout-radius: {radius};");
-    let _ = writeln!(out, "  --sui-spot-callout-pad: {};", px(s.callout_padding, 14.0));
+    let _ = writeln!(
+        out,
+        "  --sui-spot-callout-pad: {};",
+        px(s.callout_padding, 14.0)
+    );
     let _ = writeln!(out, "  --sui-spot-arrow: {};", px(s.arrow_size, 7.0));
     let _ = writeln!(out, "  --sui-spot-gap-plain: {};", px(s.gap, 8.0));
     out

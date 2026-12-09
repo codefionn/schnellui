@@ -38,10 +38,8 @@ impl<T: Send + Sync + 'static> Signal<T> {
         T: Clone,
     {
         let mut rt = RUNTIME.lock();
-        track_read(&mut rt, self.id);
-        let node = rt.nodes.get(self.id)?;
-        node.value
-            .as_ref()
+        let node = track_read_and_get(&mut rt, self.id)?;
+        node.value_ref()
             .and_then(|v| v.downcast_ref::<T>())
             .cloned()
     }
@@ -56,7 +54,7 @@ impl<T: Send + Sync + 'static> Signal<T> {
             track_read(&mut rt, self.id);
             rt.nodes
                 .get_mut(self.id)
-                .and_then(|n| n.value.take())
+                .and_then(|n| n.take_value())
                 .expect("Signal::with on a disposed node")
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -64,7 +62,7 @@ impl<T: Send + Sync + 'static> Signal<T> {
             f(v)
         }));
         if let Some(n) = RUNTIME.lock().nodes.get_mut(self.id) {
-            n.value = Some(cell);
+            n.put_value(cell);
         }
         match result {
             Ok(value) => value,
@@ -88,14 +86,14 @@ impl<T: Send + Sync + 'static> Signal<T> {
     pub fn try_peek<R>(self, reader: impl FnOnce(&T) -> R) -> Option<R> {
         let cell = {
             let mut rt = RUNTIME.lock();
-            rt.nodes.get_mut(self.id).and_then(|n| n.value.take())
+            rt.nodes.get_mut(self.id).and_then(|n| n.take_value())
         }?;
         let result = catch_unwind(AssertUnwindSafe(|| {
             let v = cell.downcast_ref::<T>().expect("Signal type mismatch");
             reader(v)
         }));
         if let Some(n) = RUNTIME.lock().nodes.get_mut(self.id) {
-            n.value = Some(cell);
+            n.put_value(cell);
         }
         match result {
             Ok(value) => Some(value),
@@ -125,8 +123,15 @@ impl<T: Send + Sync + 'static> Signal<T> {
             Some(n) => n,
             _ => return,
         };
-        let equals = node.equals;
-        let slot = match node.value.as_mut().and_then(|v| v.downcast_mut::<T>()) {
+        let NodeKind::Signal {
+            value: cell,
+            equals,
+        } = &mut node.kind
+        else {
+            return;
+        };
+        let equals = *equals;
+        let slot = match cell.as_mut().and_then(|v| v.downcast_mut::<T>()) {
             Some(s) => s,
             None => return,
         };
@@ -140,7 +145,7 @@ impl<T: Send + Sync + 'static> Signal<T> {
         // is released because its `Drop` may re-enter the runtime.
         let old = std::mem::replace(slot, value);
         node.version = node.version.wrapping_add(1);
-        rt.global_version = rt.global_version.wrapping_add(1);
+        bump_global_version(&mut rt);
         propagate_change(&mut rt, self.id);
         drop(rt);
         drop(old);
@@ -176,7 +181,7 @@ impl<T: Send + Sync + 'static> Signal<T> {
                 Some(n) => n,
                 _ => return None,
             };
-            let any = node.value.take().expect("signal value already borrowed");
+            let any = node.take_value().expect("signal value already borrowed");
             any.downcast::<T>().expect("Signal type mismatch")
         };
 
@@ -184,14 +189,14 @@ impl<T: Send + Sync + 'static> Signal<T> {
 
         let mut rt = RUNTIME.lock();
         let restored = if let Some(node) = rt.nodes.get_mut(self.id) {
-            node.value = Some(taken);
+            node.put_value(taken);
             node.version = node.version.wrapping_add(1);
             true
         } else {
             false
         };
         if restored {
-            rt.global_version = rt.global_version.wrapping_add(1);
+            bump_global_version(&mut rt);
             propagate_change(&mut rt, self.id);
         }
         drop(rt);
@@ -243,10 +248,8 @@ impl<T: 'static> Memo<T> {
         T: Clone,
     {
         let mut rt = settle(self.id);
-        track_read(&mut rt, self.id);
-        let node = rt.nodes.get(self.id)?;
-        node.value
-            .as_ref()
+        let node = track_read_and_get(&mut rt, self.id)?;
+        node.value_ref()
             .and_then(|v| v.downcast_ref::<Option<T>>())
             .and_then(|opt| opt.clone())
     }
@@ -259,7 +262,7 @@ impl<T: 'static> Memo<T> {
             track_read(&mut rt, self.id);
             rt.nodes
                 .get_mut(self.id)
-                .and_then(|n| n.value.take())
+                .and_then(|n| n.take_value())
                 .expect("Memo::with on a disposed node")
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -270,7 +273,7 @@ impl<T: 'static> Memo<T> {
             f(val)
         }));
         if let Some(n) = RUNTIME.lock().nodes.get_mut(self.id) {
-            n.value = Some(cell);
+            n.put_value(cell);
         }
         match result {
             Ok(value) => value,
@@ -293,7 +296,7 @@ impl<T: 'static> Memo<T> {
     pub fn try_peek<R>(self, reader: impl FnOnce(&T) -> R) -> Option<R> {
         let cell = {
             let mut rt = settle(self.id);
-            rt.nodes.get_mut(self.id).and_then(|n| n.value.take())
+            rt.nodes.get_mut(self.id).and_then(|n| n.take_value())
         }?;
         let result = catch_unwind(AssertUnwindSafe(|| {
             let opt = cell
@@ -303,7 +306,7 @@ impl<T: 'static> Memo<T> {
             reader(val)
         }));
         if let Some(n) = RUNTIME.lock().nodes.get_mut(self.id) {
-            n.value = Some(cell);
+            n.put_value(cell);
         }
         match result {
             Ok(value) => Some(value),
@@ -410,9 +413,7 @@ pub(crate) fn make_memo<T: Send + Sync + Clone + 'static>(
     });
     let cell: AnyCell = Box::new(None::<T>);
     let mut rt = RUNTIME.lock();
-    let id = rt
-        .nodes
-        .insert(Node::compute_node(cell, wrapper, equals, false));
+    let id = rt.nodes.insert(Node::memo(cell, wrapper));
     attach_to_current_scope(&mut rt, id);
     Memo {
         id,
@@ -423,19 +424,9 @@ pub(crate) fn make_memo<T: Send + Sync + Clone + 'static>(
 /// Creates an effect: runs once now (creating any nodes), re-runs on tracked
 /// change, cancels when its scope disposes (SOUL §3.3).
 pub fn create_effect(f: impl FnMut() + Send + 'static) -> Effect {
-    let mut f = f;
-    let wrapper: ComputeFn = Box::new(move |_slot: &mut dyn Any| {
-        f(); // user code — runs with the lock released
-        false // effects are sinks: they never propagate a value change
-    });
     let id = {
         let mut rt = RUNTIME.lock();
-        let id = rt.nodes.insert(Node::compute_node(
-            Box::new(()),
-            wrapper,
-            None,
-            /* tracking = effect */ true,
-        ));
+        let id = rt.nodes.insert(Node::effect(Box::new(f)));
         attach_to_current_scope(&mut rt, id);
         id
     };

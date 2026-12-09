@@ -220,7 +220,7 @@ pub struct Scene {
 pub struct Preorder<'a> {
     scene: &'a Scene,
     next: Option<WidgetId>,
-    ancestors: SmallVec<[(WidgetId, usize); 32]>,
+    ancestors: SmallVec<[(&'a [WidgetId], usize); 32]>,
 }
 
 impl Iterator for Preorder<'_> {
@@ -228,19 +228,18 @@ impl Iterator for Preorder<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let current = self.next?;
-        if let Some(&first_child) = self.scene.node(current)?.children.first() {
-            self.ancestors.push((current, 1));
+        let children = self.scene.node(current)?.children.as_slice();
+        if let Some(&first_child) = children.first() {
+            if children.len() > 1 {
+                self.ancestors.push((children, 1));
+            }
             self.next = Some(first_child);
             return Some(current);
         }
 
         self.next = None;
-        while let Some((parent, next_child)) = self.ancestors.last_mut() {
-            let Some(children) = self.scene.node(*parent).map(|node| &node.children) else {
-                self.ancestors.pop();
-                continue;
-            };
-            if let Some(&sibling) = children.get(*next_child) {
+        while let Some((siblings, next_child)) = self.ancestors.last_mut() {
+            if let Some(&sibling) = siblings.get(*next_child) {
                 *next_child += 1;
                 self.next = Some(sibling);
                 break;
@@ -382,31 +381,55 @@ impl Scene {
     /// list or the dirty queues; the caller reconciles those once per operation.
     fn drop_node(&mut self, id: WidgetId) {
         self.tree.remove(id);
-        self.bounds.get_mut().remove(id);
-        self.child_index.get_mut().remove(id);
+        let bounds = self.bounds.get_mut();
+        if !bounds.is_empty() {
+            bounds.remove(id);
+        }
+        let child_index = self.child_index.get_mut();
+        if !child_index.is_empty() {
+            child_index.remove(id);
+        }
         self.layout.remove(id);
         self.paint.remove(id);
         self.a11y.remove(id);
         self.dirty.remove(id);
-        self.scroll.remove(id);
-        self.properties.remove(id);
-        self.overlay.remove(id);
-        if let Some(pos) = self.overlay_pos.remove(id) {
-            let pos = pos as usize;
-            self.overlay_roots.swap_remove(pos);
-            if let Some(&moved) = self.overlay_roots.get(pos) {
-                self.overlay_pos.insert(moved, pos as u32);
+        if !self.scroll.is_empty() {
+            self.scroll.remove(id);
+        }
+        if !self.properties.is_empty() {
+            self.properties.remove(id);
+        }
+        if !self.overlay.is_empty() {
+            self.overlay.remove(id);
+            if let Some(pos) = self.overlay_pos.remove(id) {
+                let pos = pos as usize;
+                self.overlay_roots.swap_remove(pos);
+                if let Some(&moved) = self.overlay_roots.get(pos) {
+                    self.overlay_pos.insert(moved, pos as u32);
+                }
+            }
+            self.overlay_order.remove(id);
+        }
+        if !self.placed_by_hand.is_empty() {
+            self.placed_by_hand.remove(id);
+        }
+        if !self.overlay_tail.is_empty() {
+            self.overlay_tail.remove(id);
+        }
+        if !self.top_in_view.is_empty() {
+            self.top_in_view.remove(id);
+        }
+        if !self.hidden.is_empty() {
+            self.hidden.remove(id);
+        }
+        if !self.component_refs_by_node.is_empty() {
+            if let Some(reference) = self.component_refs_by_node.remove(id) {
+                self.component_refs.remove(&reference);
             }
         }
-        self.overlay_order.remove(id);
-        self.placed_by_hand.remove(id);
-        self.overlay_tail.remove(id);
-        self.top_in_view.remove(id);
-        self.hidden.remove(id);
-        if let Some(reference) = self.component_refs_by_node.remove(id) {
-            self.component_refs.remove(&reference);
+        if !self.described_by.is_empty() {
+            self.described_by.remove(id);
         }
-        self.described_by.remove(id);
     }
 
     /// Removes `root` and all of its descendants as one structural operation.
@@ -604,6 +627,12 @@ impl Scene {
             .filter(|id| self.node(*id).is_some())
     }
 
+    /// Whether any live component reference is registered in this scene.
+    #[inline]
+    pub(crate) fn has_component_refs(&self) -> bool {
+        !self.component_refs.is_empty()
+    }
+
     /// Declares that `describer` describes `id` (AccessKit `described_by`), or
     /// clears the relation with `None`. Marks `id` a11y-dirty only when the
     /// relation changes, so the incremental tree update re-sends that one node.
@@ -716,6 +745,53 @@ impl Scene {
         &mut self.paint.entry(id).unwrap().or_default().primitives[range]
     }
 
+    /// Mutable access to two disjoint, ordered primitive ranges (`first.end <= second.start`)
+    /// of one node, recording each non-empty range as paint-dirty just like
+    /// [`Scene::paint_range_mut`].
+    pub(crate) fn paint_two_ranges_mut(
+        &mut self,
+        id: WidgetId,
+        first: Range<usize>,
+        second: Range<usize>,
+    ) -> (&mut [Primitive], &mut [Primitive]) {
+        debug_assert!(first.end <= second.start);
+        for range in [&first, &second] {
+            if range.is_empty() {
+                continue;
+            }
+            let whole = self.dirty_flags(id).contains(DirtyFlags::PAINT);
+            let rec = range.start as u32..range.end as u32;
+            match self.paint_ranges.get_mut(id) {
+                Some(entry) if entry.active => {
+                    if !entry.whole {
+                        entry.ranges.push(rec);
+                    }
+                }
+                Some(entry) => {
+                    entry.active = true;
+                    entry.whole = whole;
+                    entry.ranges.clear();
+                    if !whole {
+                        entry.ranges.push(rec);
+                    }
+                }
+                None => {
+                    if let Some(slot) = self.paint_ranges.entry(id) {
+                        slot.or_insert(PaintRanges {
+                            active: true,
+                            whole,
+                            ranges: if whole { Vec::new() } else { vec![rec] },
+                        });
+                    }
+                }
+            }
+            self.mark_dirty_inner(id, DirtyFlags::PAINT);
+        }
+        let prims = &mut self.paint.entry(id).unwrap().or_default().primitives;
+        let (head, tail) = prims.split_at_mut(second.start);
+        (&mut head[first], &mut tail[..second.len()])
+    }
+
     /// The primitive ranges of `id` changed since the last [`Scene::clear_dirty`],
     /// or `None` when the node must be treated as changed as a whole (it was
     /// painted through [`Scene::paint_mut`], [`Scene::mark_dirty`] or any other
@@ -797,8 +873,9 @@ impl Scene {
     }
 
     /// Whether this node itself is not a responsive hidden root.
+    #[inline]
     pub fn is_visible(&self, id: WidgetId) -> bool {
-        self.node(id).is_some() && !self.hidden.contains_key(id)
+        self.node(id).is_some() && (self.hidden.is_empty() || !self.hidden.contains_key(id))
     }
 
     /// Whether this node and every ancestor are visible.
@@ -975,7 +1052,11 @@ impl Scene {
         }
     }
 
+    #[inline]
     pub fn composite_properties(&self, id: WidgetId) -> CompositeProperties {
+        if self.properties.is_empty() {
+            return CompositeProperties::default();
+        }
         self.properties.get(id).copied().unwrap_or_default()
     }
 
@@ -1171,6 +1252,11 @@ impl Scene {
         self.scroll.get(id).copied().unwrap_or_default()
     }
 
+    /// Whether any node currently has a recorded scroll offset.
+    pub(crate) fn has_scroll_offsets(&self) -> bool {
+        !self.scroll.is_empty()
+    }
+
     /// Flags `id` as an **overlay-layer root** (SOUL §3.2 z-order): the renderer
     /// draws its whole subtree after the base pass — above content later in tree
     /// order — and hit-testing checks it first. Structural (like the tree shape),
@@ -1224,8 +1310,9 @@ impl Scene {
     }
 
     /// `true` if `id` roots an overlay subtree (SOUL §3.2).
+    #[inline]
     pub fn is_overlay(&self, id: WidgetId) -> bool {
-        self.overlay.contains_key(id)
+        !self.overlay.is_empty() && self.overlay.contains_key(id)
     }
 
     /// The explicit overlay stacking level, or zero for base/default overlays.
@@ -1486,6 +1573,9 @@ impl Scene {
     /// testing prunes whole branches with it. Recomputed lazily and only along the
     /// ancestor chains of nodes whose geometry or structure changed.
     pub fn subtree_bounds(&self, id: WidgetId) -> Rect {
+        if let Some(entry) = self.bounds.borrow().get(id).filter(|entry| !entry.dirty) {
+            return entry.rect;
+        }
         let mut bounds = self.bounds.borrow_mut();
         let mut index = self.child_index.borrow_mut();
         self.refresh_bounds(&mut bounds, &mut index, id)

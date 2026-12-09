@@ -695,7 +695,9 @@ impl TemplateRenderer for SceneTemplate {
 
 /// Lets an adapter-produced type-erased child be mounted as an ordinary retained
 /// view. The extra box is consumed immediately and does not survive in the scene.
-fn map_placement(placement: crate::template::SpotlightPlacement) -> crate::widgets::SpotlightPlacement {
+fn map_placement(
+    placement: crate::template::SpotlightPlacement,
+) -> crate::widgets::SpotlightPlacement {
     use crate::template::SpotlightPlacement as T;
     use crate::widgets::SpotlightPlacement as W;
     match placement {

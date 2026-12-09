@@ -207,6 +207,32 @@ pub(crate) struct TextSelection {
     pub(crate) anchor: usize,
 }
 
+pub(crate) fn copy_edit_selection(curr: &mut EditState, prev: &mut EditState) -> bool {
+    // Preserve only the matching label's visual position. The replacement
+    // value and subsequent focus restoration remain authoritative for its
+    // target, so a modal that steals focus can still animate the label down.
+    if curr.placeholder == prev.placeholder {
+        curr.label_progress = prev.label_progress;
+    }
+    if curr.value != prev.value || curr.password != prev.password {
+        return false;
+    }
+    curr.caret = prev.caret;
+    curr.anchor = prev.anchor;
+    if !prev.secondary.is_empty() || !curr.secondary.is_empty() {
+        curr.secondary.clone_from(&prev.secondary);
+    }
+    curr.scroll_x = prev.scroll_x;
+    curr.pointer_origin = None;
+    // The history rides along with the value it was recorded against. A
+    // counterpart can be visited twice (focused and listed); the second
+    // visit finds the history already taken.
+    if !prev.history.is_empty() {
+        curr.history = std::mem::take(&mut prev.history);
+    }
+    true
+}
+
 /// Carries the user-controlled selection and undo history of a single-line
 /// editor into its counterpart in a freshly mounted runtime. The replacement
 /// view remains authoritative for the value: a changed controlled value
@@ -218,6 +244,21 @@ pub(crate) fn inherit_edit_selection(
     previous_runtime: &crate::widgets::Runtime,
     previous_id: WidgetId,
 ) -> bool {
+    if !runtime.same_instance(previous_runtime) {
+        return previous_runtime.with(|prev_rt| {
+            let mut prev_rt = prev_rt.borrow_mut();
+            let Some(prev) = prev_rt.edits.get_mut(previous_id) else {
+                return false;
+            };
+            runtime.with(|rt| {
+                let mut rt = rt.borrow_mut();
+                let Some(curr) = rt.edits.get_mut(id) else {
+                    return false;
+                };
+                copy_edit_selection(curr, prev)
+            })
+        });
+    }
     let previous = previous_runtime.with(|rt| {
         rt.borrow_mut().edits.get_mut(previous_id).map(|state| {
             (

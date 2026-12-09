@@ -246,8 +246,24 @@ fn sync_lines(cache: &mut AreaCache, value: &str) -> Plan {
     let removed_widest = cache.lines[remove.clone()]
         .iter()
         .fold(0.0f32, |w, l| w.max(l.width));
-    let fresh = hashes[pre..m - suf].iter().map(|&h| LineInfo::new(h));
-    cache.lines.splice(remove.clone(), fresh);
+    let fresh_hashes = &hashes[pre..m - suf];
+    if fresh_hashes.len() == remove.len() {
+        // Same-line-count edit (typing / backspace): reuse existing `LineInfo`
+        // slots in place so their `Box<ShapedText>` and glyph capacities stay warm.
+        for (slot, &h) in cache.lines[remove.clone()].iter_mut().zip(fresh_hashes) {
+            slot.hash = h;
+            slot.sig = h;
+            slot.epoch = 0;
+            slot.flat = None;
+            slot.rows = 1;
+            slot.width = 0.0;
+            slot.text_prims = 0;
+            slot.overflow = None;
+        }
+    } else {
+        let fresh = fresh_hashes.iter().map(|&h| LineInfo::new(h));
+        cache.lines.splice(remove.clone(), fresh);
+    }
     if cache.lines.len() != n {
         return rebuild(cache);
     }
@@ -307,19 +323,21 @@ fn shape_window(
     for i in range {
         let (s, e) = (cache.starts[i], cache.line_end(i, value.len()));
         let line = &value[s..e];
-        let shaped = if wrapping {
-            shape_area_line_wrapped(shaper, line, key.phys, key.wrap, key.max_w)
-        } else {
-            shape_area_line(shaper, line, key.phys)
-        };
         let info = &mut cache.lines[i];
+        let shaped = info
+            .shape
+            .get_or_insert_with(|| Box::new(ShapedText::default()));
+        if wrapping {
+            shape_area_line_wrapped_into(shaper, line, key.phys, key.wrap, key.max_w, shaped);
+        } else {
+            shape_area_line_into(shaper, line, key.phys, shaped);
+        }
         info.rows = if wrapping {
             shaped.lines.len().max(1) as u32
         } else {
             1
         };
         info.width = shaped.width * inv;
-        info.shape = Some(Box::new(shaped));
         info.epoch = cache.epoch;
     }
     cache.shape_dirty = false;

@@ -47,6 +47,7 @@ pub fn rasterize_and_push(
     origin: Point,
 ) {
     let inv = 1.0 / norm_scale(scale);
+    pd.primitives.reserve(shaped.glyphs.len());
     let mut pen = 0.0f32; // physical pen advance along the baseline
     for g in &shaped.glyphs {
         // Each glyph carries Fontique's resolved face so fallback symbols are
@@ -101,6 +102,7 @@ pub fn rasterize_lines_and_push(
     origin: Point,
 ) {
     let inv = 1.0 / norm_scale(scale);
+    pd.primitives.reserve(shaped.glyphs.len());
     for line in &shaped.lines {
         let g0 = line.glyph_start as usize;
         let g1 = g0 + line.glyph_count as usize;
@@ -179,27 +181,107 @@ pub fn emit_text_paint_face(
     scale: f32,
     face: FontFace,
 ) -> Size {
-    let inv = 1.0 / norm_scale(scale);
-    let phys = phys_size_px(size_px, scale);
-    let shaped = shaper.shape_with(text, &ShapeOptions::new(phys).face(face));
-    let logical = Size {
-        width: shaped.width * inv,
-        height: shaped.height * inv,
-    };
-    let pd = scene.paint_mut(id);
-    pd.primitives.clear();
-    pd.origin = Some(Point { x: 0.0, y: 0.0 });
-    rasterize_and_push(
-        pd,
+    emit_text_paint_face_inner(
+        scene,
         shaper,
         atlas,
-        &shaped,
-        phys as u32,
+        id,
+        text,
+        size_px,
         color,
         scale,
+        face,
+        false,
         Point { x: 0.0, y: 0.0 },
+    )
+}
+
+/// Like [`emit_text_paint_face`], placing the paint origin (and the glyph quads)
+/// at `origin` instead of the node's top-left corner.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_text_paint_face_at(
+    scene: &mut Scene,
+    shaper: &mut TextShaper,
+    atlas: &mut GlyphAtlas,
+    id: WidgetId,
+    text: &str,
+    size_px: f32,
+    color: Color,
+    scale: f32,
+    face: FontFace,
+    origin: Point,
+) -> Size {
+    emit_text_paint_face_inner(
+        scene, shaper, atlas, id, text, size_px, color, scale, face, false, origin,
+    )
+}
+
+/// Like [`emit_text_paint_face`], caching the placed single-line glyph quads on
+/// `shaper` so repeated builds and theme rebuilds skip Parley shaping.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_text_paint_face_cached(
+    scene: &mut Scene,
+    shaper: &mut TextShaper,
+    atlas: &mut GlyphAtlas,
+    id: WidgetId,
+    text: &str,
+    size_px: f32,
+    color: Color,
+    scale: f32,
+    face: FontFace,
+) -> Size {
+    emit_text_paint_face_inner(
+        scene,
+        shaper,
+        atlas,
+        id,
+        text,
+        size_px,
+        color,
+        scale,
+        face,
+        true,
+        Point { x: 0.0, y: 0.0 },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_text_paint_face_inner(
+    scene: &mut Scene,
+    shaper: &mut TextShaper,
+    atlas: &mut GlyphAtlas,
+    id: WidgetId,
+    text: &str,
+    size_px: f32,
+    color: Color,
+    scale: f32,
+    face: FontFace,
+    cache_on_miss: bool,
+    origin: Point,
+) -> Size {
+    let scale = norm_scale(scale);
+    let phys = phys_size_px(size_px, scale);
+    let pd = scene.paint_mut(id);
+    pd.primitives.clear();
+    pd.origin = Some(origin);
+    let (width, height) = shaper.emit_single_line_quads(
+        atlas,
+        text,
+        phys,
+        scale,
+        face,
+        cache_on_miss,
+        &mut pd.primitives,
+        |prims, count| prims.reserve(count),
+        |prims, rect, uv| {
+            prims.push(Primitive::GlyphQuad {
+                rect: Rect::new(origin.x + rect[0], origin.y + rect[1], rect[2], rect[3]),
+                atlas_uv: Rect::new(uv[0], uv[1], uv[2], uv[3]),
+                color,
+            });
+        },
     );
-    logical
+    Size { width, height }
 }
 
 /// A button's intrinsic size for a given label size under the ambient shape
@@ -286,9 +368,11 @@ pub fn emit_button_paint(
     } else {
         FontFace::Sans
     };
-    let shaped = shaper.shape_with(
+    let mut shaped = shaper.take_scratch_shaped();
+    shaper.shape_into(
         if show_label { label } else { "" },
         &ShapeOptions::new(phys).face(face),
+        &mut shaped,
     );
     let ts = Size {
         width: shaped.width * inv,
@@ -368,6 +452,7 @@ pub fn emit_button_paint(
             ),
         },
     );
+    shaper.return_scratch_shaped(shaped);
     ts
 }
 

@@ -25,7 +25,7 @@ impl Scope {
 /// Opens a new ownership scope as a child of the current one (SOUL §3.1).
 pub fn create_scope() -> Scope {
     let mut rt = RUNTIME.lock();
-    let id = rt.nodes.insert(Node::signal(Box::new(()), None));
+    let id = rt.nodes.insert(Node::scope());
     rt.scopes.insert(id, SmallVec::new());
     attach_to_current_scope(&mut rt, id);
     Scope { id }
@@ -75,6 +75,9 @@ pub(crate) fn attach_to_current_scope(rt: &mut Runtime, id: NodeId) {
     if let Some(node) = rt.nodes.get_mut(id) {
         node.owner = Some(owner);
     }
+    if let Some(owner_node) = rt.nodes.get_mut(owner) {
+        owner_node.flags.insert(NodeFlags::HAS_CHILDREN);
+    }
     match rt.scopes.get_mut(owner) {
         Some(list) => list.push(id),
         None => {
@@ -88,7 +91,14 @@ pub(crate) fn attach_to_current_scope(rt: &mut Runtime, id: NodeId) {
 /// Values and compute closures removed from the arena. User `Drop` impls may
 /// re-enter the runtime (a captured scope owner disposes its scope), so they are
 /// dropped only after the arena lock is released.
-pub(crate) type Graveyard = Vec<(Option<AnyCell>, Option<ComputeFn>)>;
+#[allow(dead_code)] // Payloads are held solely so their `Drop` runs outside the lock.
+pub(crate) enum DroppedPayload {
+    Cell(AnyCell),
+    Compute(ComputeFn),
+    Effect(EffectFn),
+}
+
+pub(crate) type Graveyard = Vec<DroppedPayload>;
 
 /// Drops removed values with no observer installed on this thread, so a `Drop`
 /// that reads a signal cannot become a dependency of whatever is tracking. The
@@ -131,8 +141,13 @@ pub(crate) fn dispose_tree(
     stack.clear();
     if include_root {
         stack.push(root);
-    } else if let Some(list) = rt.scopes.get_mut(root) {
-        stack.extend(list.drain(..));
+    } else {
+        if let Some(node) = rt.nodes.get_mut(root) {
+            node.flags.remove(NodeFlags::HAS_CHILDREN);
+        }
+        if let Some(list) = rt.scopes.get_mut(root) {
+            stack.extend(list.drain(..));
+        }
     }
     while let Some(id) = stack.pop() {
         if let Some(list) = rt.scopes.remove(id) {
@@ -177,10 +192,28 @@ pub(crate) fn remove_node(rt: &mut Runtime, id: NodeId, grave: &mut Graveyard) {
         }
     }
     if let Some(node) = rt.nodes.remove(id) {
-        // Nodes without user-owned payload (subscriptions) drop in place, which
-        // keeps their teardown allocation-free.
-        if node.value.is_some() || node.compute.is_some() {
-            grave.push((node.value, node.compute));
+        // Nodes without user-owned payload (subscriptions, scopes) drop in place,
+        // which keeps their teardown allocation-free.
+        match node.kind {
+            NodeKind::Signal { value, .. } => {
+                if let Some(v) = value {
+                    grave.push(DroppedPayload::Cell(v));
+                }
+            }
+            NodeKind::Memo { value, compute, .. } => {
+                if let Some(v) = value {
+                    grave.push(DroppedPayload::Cell(v));
+                }
+                if let Some(c) = compute {
+                    grave.push(DroppedPayload::Compute(c));
+                }
+            }
+            NodeKind::Effect { compute } => {
+                if let Some(c) = compute {
+                    grave.push(DroppedPayload::Effect(c));
+                }
+            }
+            NodeKind::Subscription { .. } | NodeKind::Scope => {}
         }
     }
 }

@@ -463,9 +463,46 @@ where
             }
             state.dirty = false;
             state.mounted_range = Some(range);
-            std::mem::swap(&mut state.refresh, &mut scratch.refresh);
             let pin_end = state.follow_end && state.at_end;
             let sync_offset = state.take_scroll_sync();
+
+            // Fast path: the mounted window and refresh set are unchanged (for
+            // example, appending offscreen rows to the end of a long list).
+            // Update only the trailing spacer in place if the viewport stays
+            // strictly overflowing, avoiding a full Taffy relayout.
+            if same_window && state.refresh.is_empty() && !pin_end && sync_offset.is_none() {
+                let new_lead = state.lead();
+                let before = (state.heights.prefix(range.0) + new_lead).max(0.0);
+                let after = (state.heights.total() - state.heights.prefix(range.1)).max(0.0);
+                drop(state);
+                let before_unchanged = new_lead == self.lead
+                    && layout.container_style(self.before).and_then(|s| s.height) == Some(before);
+                if before_unchanged
+                    && layout.try_resize_tail_spacer_in_place(
+                        scene,
+                        self.scroll,
+                        self.content,
+                        self.after,
+                        after,
+                    )
+                {
+                    crate::widgets::emit_scrollbar_paint(runtime, scene, self.scroll);
+                    self.scratch = scratch;
+                    return false;
+                }
+                self.lead = new_lead;
+                set_spacer_height(layout, self.before, before);
+                set_spacer_height(layout, self.after, after);
+                layout.sync_dirty_nodes(scene, &[self.content, self.before, self.after]);
+                let mut dirty = DirtyFlags::LAYOUT;
+                dirty.insert(DirtyFlags::PAINT);
+                dirty.insert(DirtyFlags::A11Y);
+                scene.mark_dirty(self.content, dirty);
+                self.scratch = scratch;
+                return true;
+            }
+
+            std::mem::swap(&mut state.refresh, &mut scratch.refresh);
             // Mounted rows outside the window (or pending a refresh) go; the
             // retained ones keep their ids. Positions answer membership
             // without cloning keys or building a set.
@@ -830,22 +867,31 @@ where
             !self.positions.contains_key(&key),
             "VirtualList keys must be unique"
         );
-        self.capture_anchor();
         let index = index.min(self.keys.len());
         if index == self.keys.len() {
             // Streaming append: one hash insert and one Fenwick node, so the
             // cost is logarithmic instead of a rebuild of both indexes.
+            // Appending at the end never shifts any earlier row's offset, so a
+            // non-end-following anchor stays put and the mounted range stays
+            // valid until `window()` checks whether the new row entered it.
+            let follow = self.follow_end && self.at_end;
             self.positions.insert(key.clone(), index);
             self.keys.push(key);
             self.heights.push(self.estimate);
+            if follow {
+                self.offset = (self.heights.total() - self.viewport).max(0.0);
+                self.scroll_sync = Some(self.offset);
+                self.mounted_range = None;
+            }
         } else {
+            self.capture_anchor();
             self.positions.insert(key.clone(), index);
             self.keys.insert(index, key);
             self.reindex_from(index + 1);
             self.heights.insert(index, self.estimate);
+            self.mounted_range = None;
+            self.restore_anchor();
         }
-        self.mounted_range = None;
-        self.restore_anchor();
         self.dirty = true;
     }
 

@@ -668,6 +668,29 @@ impl GlyphAtlas {
         }
     }
 
+    /// A zero-allocation stand-in atlas for a value about to be dropped (e.g.
+    /// after handing the live atlas to a replacement app).
+    #[doc(hidden)]
+    pub fn detached() -> GlyphAtlas {
+        GlyphAtlas {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+            dirty: AtlasRect::default(),
+            id: NEXT_GLYPH_ATLAS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            generation: 0,
+            write_log: Vec::new(),
+            log_floor: 0,
+            shelf_x: 0,
+            shelf_y: 0,
+            shelf_h: 0,
+            max_height: 0,
+            exhausted: true,
+            fork_base: None,
+            color: ColorPlane::default(),
+        }
+    }
+
     /// Width of the colour plane in texels, 0 while no colour glyph was placed.
     pub fn color_width(&self) -> u32 {
         self.color.width

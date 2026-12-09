@@ -786,17 +786,29 @@ impl App {
     /// The native host uses this narrow seam to publish AccessKit changes and
     /// present pixels before retiring the frame; headless callers use [`App::frame`].
     pub(crate) fn settle_frame(&mut self) -> bool {
+        use schnellui::widgets::FrameActivity;
+
         let mut layout_changed = false;
+        let mut activity = self.widgets.frame_activity();
         // An opt-in reactive theme binding is a whole-tree structural dependency:
         // poll it before every other pull so a changed design rebuilds first and
         // the remainder of this frame operates exclusively on the replacement.
         // Subscription readiness is delivered by the flush, so settle first.
         // A submit requested through the widget API directly (a host calling
         // `dispatch_click`) runs before anything else reads the tree.
-        let _ = self.run_pending_submit();
+        if activity.has(FrameActivity::PENDING_SUBMIT) {
+            let _ = self.run_pending_submit();
+            activity = self.widgets.frame_activity();
+        }
         schnellui::signal::Runtime::flush();
-        self.poll_theme_binding();
-        self.poll_hot_reload();
+        if self.theme_binding.is_some() {
+            self.poll_theme_binding();
+            activity = self.widgets.frame_activity();
+        }
+        if self.hot_reload.is_some() {
+            self.poll_hot_reload();
+            activity = self.widgets.frame_activity();
+        }
         // ---- PULL: settle the signal graph, then the widgets-side dynamic slots.
         // Runtime::flush drains queued effects/subscriptions (SOUL §3.1).
         // run_dynamic_slots re-runs only ready producers, and on a *changed* value
@@ -809,57 +821,82 @@ impl App {
         // each `|| -> Color` and write it to its node. `set_color` compares before
         // writing, so an unchanged colour stays clean; a changed one flags PAINT and
         // folds the node's rect into `scene.paint_dirty()` — no relayout, no allocation.
+        let pre_paint_dirty_len = self.scene.paint_dirty().len();
         self.paint_bindings.run(&mut self.scene);
-        schnellui::widgets::run_reactive_attributes(
-            &self.widgets,
-            &mut self.scene,
-            &mut self.layout,
-            &mut self.text,
-            &mut self.atlas,
-        );
-        schnellui::widgets::run_dynamic_slots(
-            &self.widgets,
-            &mut self.scene,
-            &mut self.text,
-            &mut self.atlas,
-        );
-        schnellui::widgets::relabel_dropdown_triggers(
-            &self.widgets,
-            &mut self.scene,
-            &mut self.text,
-            &mut self.atlas,
-        );
-        schnellui::widgets::poll_dynamic_images(&self.widgets, &mut self.scene);
-        // Pointer-edge scrolling is an input-driven animation. It remains active
-        // under reduced-motion preferences because it directly tracks a held
-        // pointer rather than adding decorative motion.
-        schnellui::widgets::tick_edge_auto_scroll(&self.widgets, &mut self.scene);
-        // Continuously animated indicators and short input-label transitions mutate
-        // retained fragments in place. Trees without either pay only sparse-map
-        // emptiness checks and remain purely reactive.
-        if self.animations_enabled {
-            schnellui::widgets::tick_loading_spinners(&self.widgets, &mut self.scene);
-            schnellui::widgets::tick_floating_labels(
+        let post_paint_bindings_epoch = self.scene.paint_epoch();
+        if activity.has(FrameActivity::REACTIVE_ATTRS) {
+            schnellui::widgets::run_reactive_attributes(
                 &self.widgets,
                 &mut self.scene,
+                &mut self.layout,
                 &mut self.text,
                 &mut self.atlas,
             );
-        } else {
-            schnellui::widgets::pause_loading_spinners(&self.widgets);
-            // Reduced motion keeps the state change but removes its interpolation.
-            schnellui::widgets::finish_floating_label_animations(
+            activity = self.widgets.frame_activity();
+        }
+        if activity.has(FrameActivity::DYNAMIC_SLOTS | FrameActivity::TERMINAL_GRIDS) {
+            schnellui::widgets::run_dynamic_slots(
                 &self.widgets,
                 &mut self.scene,
                 &mut self.text,
                 &mut self.atlas,
             );
         }
+        if activity.has(FrameActivity::DROPDOWN_RELABELS) {
+            schnellui::widgets::relabel_dropdown_triggers(
+                &self.widgets,
+                &mut self.scene,
+                &mut self.text,
+                &mut self.atlas,
+            );
+        }
+        if activity.has(FrameActivity::DYNAMIC_IMAGES) {
+            schnellui::widgets::poll_dynamic_images(&self.widgets, &mut self.scene);
+        }
+        // Pointer-edge scrolling is an input-driven animation. It remains active
+        // under reduced-motion preferences because it directly tracks a held
+        // pointer rather than adding decorative motion.
+        if activity.has(FrameActivity::EDGE_AUTO_SCROLL) {
+            schnellui::widgets::tick_edge_auto_scroll(&self.widgets, &mut self.scene);
+        }
+        // Continuously animated indicators and short input-label transitions mutate
+        // retained fragments in place. Trees without either pay only sparse-map
+        // emptiness checks and remain purely reactive.
+        if activity.has(FrameActivity::SPINNERS | FrameActivity::FLOATING_LABELS) {
+            if self.animations_enabled {
+                if activity.has(FrameActivity::SPINNERS) {
+                    schnellui::widgets::tick_loading_spinners(&self.widgets, &mut self.scene);
+                }
+                if activity.has(FrameActivity::FLOATING_LABELS) {
+                    schnellui::widgets::tick_floating_labels(
+                        &self.widgets,
+                        &mut self.scene,
+                        &mut self.text,
+                        &mut self.atlas,
+                    );
+                }
+            } else {
+                if activity.has(FrameActivity::SPINNERS) {
+                    schnellui::widgets::pause_loading_spinners(&self.widgets);
+                }
+                // Reduced motion keeps the state change but removes its interpolation.
+                if activity.has(FrameActivity::FLOATING_LABELS) {
+                    schnellui::widgets::finish_floating_label_animations(
+                        &self.widgets,
+                        &mut self.scene,
+                        &mut self.text,
+                        &mut self.atlas,
+                    );
+                }
+            }
+        }
         // Pull in any finished async SVG rasterizations (SOUL §8.1 image pipeline):
         // each landing writes its reserved atlas rect (revision bump ⇒ the renderer
         // re-uploads) and flags the widget paint-dirty. Non-blocking; with nothing
         // in flight this is a single counter check — no lock, no allocation.
-        schnellui::widgets::drain_svg_rasters(&self.widgets, &mut self.scene);
+        if activity.has(FrameActivity::SVG_PENDING) {
+            schnellui::widgets::drain_svg_rasters(&self.widgets, &mut self.scene);
+        }
 
         // ---- LAYOUT (if layout-dirty): recompute geometry, then anchor paint to it.
         // A virtual list is the one retained view that needs a bounded feedback
@@ -868,24 +905,35 @@ impl App {
         // absorb an initial viewport and changed estimates; clean frames still do
         // no list work and take the ordinary single-pass path.
         // A spotlight layer is as big as the window, whatever the root content is.
-        if schnellui::widgets::fit_spotlight_layers(&self.widgets, &mut self.layout, self.size) {
+        if activity.has(FrameActivity::SPOTLIGHTS)
+            && schnellui::widgets::fit_spotlight_layers(&self.widgets, &mut self.layout, self.size)
+        {
             self.laid_out = false;
         }
+        let has_virtual_lists = activity.has(FrameActivity::VIRTUAL_LISTS);
+        let mut check_row_refocus = activity.has(FrameActivity::ROW_REFOCUS);
         for _ in 0..3 {
-            let virtual_changed = schnellui::widgets::reconcile_virtual_lists(
-                &self.widgets,
-                &self.context,
-                &mut self.scene,
-                &mut self.layout,
-                &mut self.text,
-                &mut self.atlas,
-                self.scale,
-            );
+            let virtual_changed = if has_virtual_lists {
+                check_row_refocus = true;
+                schnellui::widgets::reconcile_virtual_lists(
+                    &self.widgets,
+                    &self.context,
+                    &mut self.scene,
+                    &mut self.layout,
+                    &mut self.text,
+                    &mut self.atlas,
+                    self.scale,
+                )
+            } else {
+                false
+            };
             // A row rebuilt in place keeps the keyboard where it was: on the same control
             // of the new row.
-            if let Some((heir, ring)) = schnellui::widgets::take_row_refocus(&self.widgets) {
-                if self.scene.node(heir).is_some() {
-                    let _ = self.focus_after_replacement(heir, ring);
+            if check_row_refocus {
+                if let Some((heir, ring)) = schnellui::widgets::take_row_refocus(&self.widgets) {
+                    if self.scene.node(heir).is_some() {
+                        let _ = self.focus_after_replacement(heir, ring);
+                    }
                 }
             }
             let Some(root) = self.scene.root() else { break };
@@ -930,17 +978,19 @@ impl App {
             schnellui::widgets::reposition_paint(&self.widgets, &mut self.scene);
             self.laid_out = true;
             layout_changed = true;
-            if !schnellui::widgets::measure_virtual_lists(
-                &self.widgets,
-                &mut self.scene,
-                &mut self.layout,
-            ) {
+            if !has_virtual_lists
+                || !schnellui::widgets::measure_virtual_lists(
+                    &self.widgets,
+                    &mut self.scene,
+                    &mut self.layout,
+                )
+            {
                 break;
             }
         }
 
         // A focus or an edit that waited for layout scrolls its viewports now.
-        if self.laid_out {
+        if self.laid_out && (layout_changed || activity.has(FrameActivity::PENDING_REVEAL)) {
             schnellui::widgets::flush_pending_reveal(
                 &self.widgets,
                 &mut self.scene,
@@ -973,39 +1023,41 @@ impl App {
         // dimensions. Emit that retained paint on every settled frame; the widget
         // skips clean grids, while changed grids no longer wait for an unrelated
         // layout or pointer event before their primitives reach the renderer.
-        schnellui::widgets::emit_terminal_grid_paint(
-            &self.widgets,
-            &mut self.scene,
-            &mut self.text,
-            &mut self.atlas,
-        );
+        if activity.has(FrameActivity::TERMINAL_GRIDS) {
+            schnellui::widgets::emit_terminal_grid_paint(
+                &self.widgets,
+                &mut self.scene,
+                &mut self.text,
+                &mut self.atlas,
+            );
+        }
         // Scrolling never relayouts, so text areas in a Scroll re-emit their
         // visible row band here when the offset leaves it.
-        schnellui::widgets::emit_scrolled_text_areas(
-            &self.widgets,
-            &mut self.scene,
-            &mut self.text,
-            &mut self.atlas,
-        );
+        if activity.has(FrameActivity::TEXT_AREAS) {
+            schnellui::widgets::emit_scrolled_text_areas(
+                &self.widgets,
+                &mut self.scene,
+                &mut self.text,
+                &mut self.atlas,
+            );
+        }
 
         // Spotlights follow their targets: after layout, scroll offsets and the
         // widget repaints above, so the hole is where the target is drawn.
-        schnellui::widgets::update_spotlights(&self.widgets, &mut self.scene, &mut self.text);
+        if activity.has(FrameActivity::SPOTLIGHTS) {
+            schnellui::widgets::update_spotlights(&self.widgets, &mut self.scene, &mut self.text);
+        }
 
         // Widget repaints above re-emit primitives in theme colours; put bound
         // colours back on the repainted nodes (no closure calls) before the
         // dirty channels are consumed.
-        schnellui::widgets::reapply_reactive_colors(&self.widgets, &mut self.scene);
-        self.paint_bindings.reapply(&mut self.scene);
+        if activity.has(FrameActivity::REACTIVE_COLORS) {
+            schnellui::widgets::reapply_reactive_colors(&self.widgets, &mut self.scene);
+        }
+        if pre_paint_dirty_len > 0 || self.scene.paint_epoch() != post_paint_bindings_epoch {
+            self.paint_bindings.reapply(&mut self.scene);
+        }
 
-        // ---- PAINT / A11Y: every setter in the pull phase has already flagged its
-        // node on `scene.paint_dirty()` / `scene.a11y_dirty()` and advanced the paint
-        // epoch. The GPU renderer patches the retained instance slots of those nodes
-        // in `render_to_png`/`render_rgba8`; the incremental AccessKit `TreeUpdate`
-        // is built on demand from the a11y-dirty set by an attached platform adapter
-        // (headless has none, see `a11y_tree_update`). Nothing more to do here. The
-        // caller retires the dirty channels after accessibility and pixels have both
-        // consumed them (SOUL §8.1: clear_dirty after present).
         layout_changed
     }
 

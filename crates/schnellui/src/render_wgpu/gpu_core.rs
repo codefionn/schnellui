@@ -832,6 +832,20 @@ impl GpuCore {
         }
         self.inst.last_upload_work.bytes.other_bytes +=
             (rect.width as usize * BYTES_PER_PIXEL as usize * rect.height as usize) as u64;
+        if images.with_pending_write(rect, |rgba| {
+            write_texels(
+                &self.queue,
+                &self.image_atlas.as_ref().unwrap().texture,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                rect.width * BYTES_PER_PIXEL,
+                rgba,
+            );
+        }) {
+            return;
+        }
         write_rect(
             &self.queue,
             &self.image_atlas.as_ref().unwrap().texture,

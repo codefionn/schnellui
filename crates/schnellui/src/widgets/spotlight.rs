@@ -1146,12 +1146,6 @@ pub fn dispatch_spotlight_escape(runtime: &crate::widgets::Runtime, scene: &Scen
 
 /// A spotlight layer's paint is owned by [`update_spotlights`]: it is in window
 /// space already, so the generic slide to the layout origin must not touch it.
-pub(crate) fn reposition(scene: &Scene, id: WidgetId) -> bool {
-    scene
-        .node(id)
-        .is_some_and(|node| node.kind == WidgetKind::SpotlightLayer)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

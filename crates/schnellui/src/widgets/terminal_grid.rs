@@ -310,14 +310,60 @@ impl TerminalGridModel {
 
     /// Appends one row's accessible text to `out`.
     fn push_row_text(&self, row: usize, out: &mut String) {
-        for column in 0..self.columns {
-            let point = TerminalGridPoint::new(row, column);
-            match self.cell(point) {
-                Some(cell) if cell.width == TerminalCellWidth::Continuation => {}
-                Some(cell) if !cell.grapheme.is_empty() => out.push_str(&cell.grapheme),
-                _ => out.push(' '),
+        let start = row.saturating_mul(self.columns);
+        if start >= self.cells.len() {
+            out.reserve(self.columns);
+            // SAFETY: ASCII spaces are valid UTF-8.
+            let buf = unsafe { out.as_mut_vec() };
+            buf.resize(buf.len() + self.columns, b' ');
+            return;
+        }
+        let end = (start + self.columns).min(self.cells.len());
+        out.reserve(self.columns);
+        // SAFETY: only ASCII space (0x20) and valid UTF-8 grapheme bytes are appended.
+        let buf = unsafe { out.as_mut_vec() };
+        for cell in &self.cells[start..end] {
+            if cell.width == TerminalCellWidth::Continuation {
+                continue;
+            }
+            let bytes = cell.grapheme.as_bytes();
+            if bytes.is_empty() {
+                buf.push(b' ');
+            } else if bytes.len() == 1 {
+                buf.push(bytes[0]);
+            } else {
+                buf.extend_from_slice(bytes);
             }
         }
+        if end - start < self.columns {
+            buf.resize(buf.len() + (self.columns - (end - start)), b' ');
+        }
+    }
+
+    /// Writes a single-width ASCII row directly into `dst` (which must have length
+    /// `self.columns`). Returns `false` without guaranteeing `dst` contents if any
+    /// cell is wide-continuation or multi-byte UTF-8, so the caller can fall back.
+    #[inline]
+    fn try_write_ascii_row_bytes(&self, row: usize, dst: &mut [u8]) -> bool {
+        let cols = self.columns;
+        let start = row.saturating_mul(cols);
+        if dst.len() != cols || start + cols > self.cells.len() {
+            return false;
+        }
+        for (slot, cell) in dst.iter_mut().zip(&self.cells[start..start + cols]) {
+            if cell.width == TerminalCellWidth::Continuation {
+                return false;
+            }
+            let bytes = cell.grapheme.as_bytes();
+            if bytes.is_empty() {
+                *slot = b' ';
+            } else if bytes.len() == 1 && bytes[0] < 128 {
+                *slot = bytes[0];
+            } else {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -558,10 +604,9 @@ struct CachedImage {
     texels: TexelRect,
 }
 
-/// Render-ready fragments for one terminal row. Backgrounds and glyphs live in
-/// separate vectors because the GPU consumes them in separate instanced batches.
-/// Keeping the row fragments lets a cursor move or one echoed character replace
-/// just that row instead of re-shaping the entire viewport.
+/// Render-ready fragment bookkeeping for one terminal row. In steady state,
+/// row fragments write directly into the scene's primitive ranges; the per-row
+/// vectors are only populated when a row's capacity grows or on a full rebuild.
 #[derive(Default)]
 struct TerminalRowPaint {
     backgrounds: Vec<Primitive>,
@@ -569,6 +614,30 @@ struct TerminalRowPaint {
     /// Grow-only fragment lengths (see [`pad_row_fragment`]).
     background_capacity: usize,
     glyph_capacity: usize,
+    /// Number of live (non-pad) primitives written on the last emit for each
+    /// section, so a shorter row only re-pads the shrunken tail.
+    last_background_live: usize,
+    last_glyph_live: usize,
+    background_overflowed: bool,
+    glyph_overflowed: bool,
+}
+
+#[inline]
+fn row_pad_primitive(anchor: Point, glyph: bool) -> Primitive {
+    let rect = Rect::new(anchor.x, anchor.y, 1.0, 1.0);
+    if glyph {
+        Primitive::GlyphQuad {
+            rect,
+            atlas_uv: Rect::new(0.0, 0.0, 0.0, 0.0),
+            color: Color::TRANSPARENT,
+        }
+    } else {
+        Primitive::SolidRect {
+            rect,
+            color: Color::TRANSPARENT,
+            corner_radius: 0.0,
+        }
+    }
 }
 
 /// Pads a row fragment with invisible 1x1 primitives up to a grow-only capacity.
@@ -586,21 +655,70 @@ fn pad_row_fragment(prims: &mut Vec<Primitive>, capacity: &mut usize, anchor: Po
     if live > *capacity {
         *capacity = live + live / 2 + 4;
     }
-    let rect = Rect::new(anchor.x, anchor.y, 1.0, 1.0);
-    let pad = if glyph {
-        Primitive::GlyphQuad {
-            rect,
-            atlas_uv: Rect::new(0.0, 0.0, 0.0, 0.0),
-            color: Color::TRANSPARENT,
+    prims.resize(*capacity, row_pad_primitive(anchor, glyph));
+}
+
+/// Writes a row's primitives straight into its resident scene slice while they
+/// fit in the row's current capacity, spilling into `overflow` only on a grow.
+struct RowSlotWriter<'a> {
+    dst: &'a mut [Primitive],
+    overflow: &'a mut Vec<Primitive>,
+    live: usize,
+    overflowed: bool,
+}
+
+impl<'a> RowSlotWriter<'a> {
+    #[inline]
+    fn new(dst: &'a mut [Primitive], overflow: &'a mut Vec<Primitive>) -> Self {
+        Self {
+            dst,
+            overflow,
+            live: 0,
+            overflowed: false,
         }
-    } else {
-        Primitive::SolidRect {
-            rect,
-            color: Color::TRANSPARENT,
-            corner_radius: 0.0,
+    }
+
+    #[inline]
+    fn push(&mut self, prim: Primitive) {
+        if !self.overflowed {
+            if self.live < self.dst.len() {
+                self.dst[self.live] = prim;
+                self.live += 1;
+                return;
+            }
+            self.overflow.clear();
+            self.overflow.extend_from_slice(&self.dst[..self.live]);
+            self.overflowed = true;
         }
-    };
-    prims.resize(*capacity, pad);
+        self.overflow.push(prim);
+        self.live += 1;
+    }
+
+    /// Finalizes the row: pads only the shrunken tail on the in-place path, or
+    /// grows capacity and pads `overflow` on the overflow path. Returns whether
+    /// this row overflowed its previous capacity.
+    #[inline]
+    fn finish(
+        self,
+        capacity: &mut usize,
+        last_live: &mut usize,
+        anchor: Point,
+        glyph: bool,
+    ) -> bool {
+        let live = self.live;
+        if !self.overflowed {
+            let prev = (*last_live).min(self.dst.len());
+            if live < prev {
+                self.dst[live..prev].fill(row_pad_primitive(anchor, glyph));
+            }
+            *last_live = live;
+            false
+        } else {
+            pad_row_fragment(self.overflow, capacity, anchor, glyph);
+            *last_live = live;
+            true
+        }
+    }
 }
 
 fn row_anchor(rect: Rect, metrics: TerminalCellMetrics, row: usize) -> Point {
@@ -631,6 +749,8 @@ struct TerminalPaintCache {
     positive_images: Vec<Primitive>,
     cursor: Vec<Primitive>,
     ranges: TerminalPaintRanges,
+    /// Reused buffer for rebuilding the flattened display list on overflow.
+    compose_scratch: Vec<Primitive>,
 }
 
 impl TerminalPaintCache {
@@ -640,21 +760,21 @@ impl TerminalPaintCache {
         self.ranges.glyphs.resize(rows, 0..0);
     }
 
-    /// Rebuild range metadata from cached fragment lengths. This is O(rows), not
-    /// O(cells), and never copies a primitive.
+    /// Rebuild range metadata from cached fragment capacities. This is O(rows),
+    /// not O(cells), and never copies a primitive.
     fn reindex(&mut self) {
         self.ranges.backgrounds.clear();
         self.ranges.glyphs.clear();
         let mut at = 1; // full-grid backdrop
         for row in &self.rows {
-            let end = at + row.backgrounds.len();
+            let end = at + row.background_capacity;
             self.ranges.backgrounds.push(at..end);
             at = end;
         }
         self.ranges.negative_images = at..at + self.negative_images.len();
         at = self.ranges.negative_images.end;
         for row in &self.rows {
-            let end = at + row.glyphs.len();
+            let end = at + row.glyph_capacity;
             self.ranges.glyphs.push(at..end);
             at = end;
         }
@@ -725,12 +845,6 @@ impl RowSet {
             self.flags[row] = false;
         }
         self.list.clear();
-    }
-
-    /// Sorts the listed rows in place (no allocation) and returns them.
-    fn sorted(&mut self) -> &[usize] {
-        self.list.sort_unstable();
-        &self.list
     }
 }
 
@@ -814,8 +928,10 @@ fn sync_a11y_value(scene: &mut Scene, id: WidgetId, state: &mut TerminalGridStat
         return true;
     }
     let mut changed = false;
-    for index in 0..state.a11y_rows.list.len() {
+    let mut index = 0;
+    while index < state.a11y_rows.list.len() {
         let row = state.a11y_rows.list[index];
+        index += 1;
         if row >= rows {
             continue;
         }
@@ -834,22 +950,96 @@ fn sync_a11y_value(scene: &mut Scene, id: WidgetId, state: &mut TerminalGridStat
         if same {
             continue;
         }
+        // First changed row: obtain `&mut String` once (marks A11Y dirty once)
+        // and apply this row plus every remaining dirty row while holding it.
         let value = scene
             .a11y_text_mut(id)
             .value
             .as_mut()
             .expect("checked consistent above");
-        value.replace_range(start..end, &state.a11y_scratch);
-        let new_end = start + state.a11y_scratch.len();
-        if new_end != end {
-            for later in &mut state.a11y_row_ends[row..] {
-                *later = *later + new_end - end;
-            }
-        }
         changed = true;
+        apply_a11y_row_patch(
+            value,
+            &mut state.a11y_row_ends,
+            row,
+            start,
+            end,
+            &state.a11y_scratch,
+        );
+        let cols = state.model.columns;
+        while index < state.a11y_rows.list.len() {
+            let row = state.a11y_rows.list[index];
+            index += 1;
+            if row >= rows {
+                continue;
+            }
+            let start = if row == 0 {
+                0
+            } else {
+                state.a11y_row_ends[row - 1] + 1
+            };
+            let end = state.a11y_row_ends[row];
+            // Fast path: once A11Y is already dirty and the row's byte slot is
+            // exact `cols` bytes, write ASCII cells straight into `value` in one pass.
+            if end - start == cols && value.is_char_boundary(start) && value.is_char_boundary(end) {
+                // SAFETY: `start..end` are valid UTF-8 boundaries; on `true` every
+                // byte written is `< 128` (valid UTF-8); on `false` we immediately
+                // overwrite `start..end` via `replace_range` below (after restoring
+                // ASCII spaces so `value` is valid UTF-8 before `replace_range`).
+                let ok = unsafe {
+                    let slice = &mut value.as_bytes_mut()[start..end];
+                    if state.model.try_write_ascii_row_bytes(row, slice) {
+                        true
+                    } else {
+                        slice.fill(b' ');
+                        false
+                    }
+                };
+                if ok {
+                    continue;
+                }
+            }
+            state.a11y_scratch.clear();
+            state.model.push_row_text(row, &mut state.a11y_scratch);
+            apply_a11y_row_patch(
+                value,
+                &mut state.a11y_row_ends,
+                row,
+                start,
+                end,
+                &state.a11y_scratch,
+            );
+        }
     }
     state.a11y_rows.clear();
     changed
+}
+
+#[inline]
+fn apply_a11y_row_patch(
+    value: &mut String,
+    row_ends: &mut [usize],
+    row: usize,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) {
+    let new_len = replacement.len();
+    if new_len == end - start && value.is_char_boundary(start) && value.is_char_boundary(end) {
+        // SAFETY: `start` and `end` are valid UTF-8 boundaries in `value`, and
+        // `replacement` is valid UTF-8 of the exact same byte length.
+        unsafe {
+            value.as_bytes_mut()[start..end].copy_from_slice(replacement.as_bytes());
+        }
+        return;
+    }
+    value.replace_range(start..end, replacement);
+    let new_end = start + new_len;
+    if new_end != end {
+        for later in &mut row_ends[row..] {
+            *later = *later + new_end - end;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -878,6 +1068,11 @@ impl Runtime {
     #[cfg(test)]
     pub(crate) fn dense_len(&self) -> usize {
         self.0.borrow().ids.len()
+    }
+
+    #[inline]
+    pub(crate) fn has_any(&self) -> bool {
+        !self.0.borrow().ids.is_empty()
     }
 
     fn take_ids(&self, include: impl Fn(&TerminalGridState) -> bool) -> Vec<WidgetId> {
@@ -1076,21 +1271,6 @@ fn snap_to_physical_pixel(value: f32, scale: f32) -> f32 {
     (value * scale).round() / scale
 }
 
-fn cell_run_paint_rect(
-    metrics: TerminalCellMetrics,
-    origin: Point,
-    row: usize,
-    start_column: usize,
-    end_column: usize,
-    scale: f32,
-) -> Rect {
-    let left = snap_to_physical_pixel(origin.x + start_column as f32 * metrics.width, scale);
-    let right = snap_to_physical_pixel(origin.x + end_column as f32 * metrics.width, scale);
-    let top = snap_to_physical_pixel(origin.y + row as f32 * metrics.height, scale);
-    let bottom = snap_to_physical_pixel(origin.y + (row + 1) as f32 * metrics.height, scale);
-    Rect::new(left, top, right - left, bottom - top)
-}
-
 fn effective_cell_colors(model: &TerminalGridModel, point: TerminalGridPoint) -> (Color, Color) {
     let cell = model.cell(point);
     let mut foreground = cell.map_or(model.foreground, |cell| cell.foreground);
@@ -1208,6 +1388,100 @@ fn prepare_images(
     images
 }
 
+fn emit_background_row(
+    model: &TerminalGridModel,
+    metrics: TerminalCellMetrics,
+    scale: f32,
+    rect: Rect,
+    row: usize,
+    mut emit: impl FnMut(Primitive),
+) {
+    let cols = model.columns;
+    if cols == 0 {
+        return;
+    }
+    let top = snap_to_physical_pixel(rect.y + row as f32 * metrics.height, scale);
+    let bottom = snap_to_physical_pixel(rect.y + (row + 1) as f32 * metrics.height, scale);
+    let height = bottom - top;
+    let default_bg = model.background;
+
+    let row_has_selection = model.selection.is_some_and(|s| {
+        let (start, end) = if s.start <= s.end {
+            (s.start, s.end)
+        } else {
+            (s.end, s.start)
+        };
+        row >= start.row && row <= end.row
+    });
+    let block_cursor_col = model
+        .cursor
+        .filter(|c| c.position.row == row && c.paints() && c.style == TerminalCursorStyle::Block)
+        .map(|c| c.position.column);
+
+    let row_start = row.saturating_mul(cols);
+    if !row_has_selection && block_cursor_col.is_none() && row_start + cols <= model.cells.len() {
+        let cells = &model.cells[row_start..row_start + cols];
+        let mut col = 0;
+        while col < cols {
+            let cell = &cells[col];
+            let color = if cell.attrs.inverse {
+                cell.foreground
+            } else {
+                cell.background
+            };
+            let run_start = col;
+            col += 1;
+            while col < cols {
+                let next = &cells[col];
+                let next_color = if next.attrs.inverse {
+                    next.foreground
+                } else {
+                    next.background
+                };
+                if next_color != color {
+                    break;
+                }
+                col += 1;
+            }
+            if color != default_bg {
+                let left = snap_to_physical_pixel(rect.x + run_start as f32 * metrics.width, scale);
+                let right = snap_to_physical_pixel(rect.x + col as f32 * metrics.width, scale);
+                emit(Primitive::SolidRect {
+                    rect: Rect::new(left, top, right - left, height),
+                    color,
+                    corner_radius: 0.0,
+                });
+            }
+        }
+        return;
+    }
+
+    let mut run_start = 0;
+    let mut color = effective_cell_colors(model, TerminalGridPoint::new(row, 0)).1;
+    while run_start < cols {
+        let mut run_end = run_start + 1;
+        let mut next_color = color;
+        while run_end < cols {
+            next_color = effective_cell_colors(model, TerminalGridPoint::new(row, run_end)).1;
+            if next_color != color {
+                break;
+            }
+            run_end += 1;
+        }
+        if color != default_bg {
+            let left = snap_to_physical_pixel(rect.x + run_start as f32 * metrics.width, scale);
+            let right = snap_to_physical_pixel(rect.x + run_end as f32 * metrics.width, scale);
+            emit(Primitive::SolidRect {
+                rect: Rect::new(left, top, right - left, height),
+                color,
+                corner_radius: 0.0,
+            });
+        }
+        run_start = run_end;
+        color = next_color;
+    }
+}
+
 fn rebuild_background_row(
     model: &TerminalGridModel,
     metrics: TerminalCellMetrics,
@@ -1218,34 +1492,11 @@ fn rebuild_background_row(
 ) {
     let primitives = &mut row_paint.backgrounds;
     primitives.clear();
-    let mut run_start = 0;
-    while run_start < model.columns {
-        let (_, color) = effective_cell_colors(model, TerminalGridPoint::new(row, run_start));
-        let mut run_end = run_start + 1;
-        while run_end < model.columns
-            && effective_cell_colors(model, TerminalGridPoint::new(row, run_end)).1 == color
-        {
-            run_end += 1;
-        }
-        if color != model.background {
-            primitives.push(Primitive::SolidRect {
-                rect: cell_run_paint_rect(
-                    metrics,
-                    Point {
-                        x: rect.x,
-                        y: rect.y,
-                    },
-                    row,
-                    run_start,
-                    run_end,
-                    scale,
-                ),
-                color,
-                corner_radius: 0.0,
-            });
-        }
-        run_start = run_end;
-    }
+    emit_background_row(model, metrics, scale, rect, row, |prim| {
+        primitives.push(prim);
+    });
+    row_paint.last_background_live = primitives.len();
+    row_paint.background_overflowed = false;
     pad_row_fragment(
         primitives,
         &mut row_paint.background_capacity,
@@ -1285,10 +1536,21 @@ struct CellGlyphShaping<'a> {
 /// table without hashing. Atlas slots never move (the atlas only grows and keeps
 /// its texels), so an entry stays valid until the font size or cell metrics
 /// change, which clears the cache.
+/// Flat fast-path entry for a single-width ASCII byte (the 99.9% case):
+/// avoids `SmallVec` tag branching and `CellGlyphShaping` construction on hit.
+#[derive(Clone, Copy)]
+enum FastAsciiGlyph {
+    Empty,
+    Single(CellGlyphQuad),
+    Complex,
+}
+
 #[derive(Default)]
 struct CellGlyphCache {
     physical_size: u32,
     metrics: Option<TerminalCellMetrics>,
+    /// `[bold]`, flat Copy table indexed by ASCII byte for 0/1-quad hits.
+    ascii_fast: [Vec<Option<FastAsciiGlyph>>; 2],
     /// `[bold]`, each indexed by the ASCII byte. Empty until first used.
     ascii: [Vec<Option<CellGlyph>>; 2],
     /// `[bold * 2 + wide]`, every other grapheme.
@@ -1305,8 +1567,15 @@ impl CellGlyphCache {
         }
         self.physical_size = physical_size;
         self.metrics = Some(metrics);
+        self.ascii_fast.iter_mut().for_each(Vec::clear);
         self.ascii.iter_mut().for_each(Vec::clear);
         self.other.iter_mut().for_each(FxHashMap::clear);
+    }
+
+    #[inline]
+    fn get_ascii_fast(&self, bold: bool, byte: u8) -> Option<FastAsciiGlyph> {
+        let table = &self.ascii_fast[bold as usize];
+        *table.get(byte as usize)?
     }
 
     fn get(
@@ -1321,6 +1590,7 @@ impl CellGlyphCache {
             _ => None,
         };
         let Self {
+            ascii_fast,
             ascii,
             other,
             scratch,
@@ -1331,8 +1601,18 @@ impl CellGlyphCache {
             if table.is_empty() {
                 table.resize(128, None);
             }
-            return table[byte]
+            let entry = table[byte]
                 .get_or_insert_with(|| Self::shape(scratch, bold, wide, grapheme, shaping));
+            let fast = &mut ascii_fast[bold as usize];
+            if fast.is_empty() {
+                fast.resize(128, None);
+            }
+            fast[byte] = Some(match entry.quads.as_slice() {
+                [] => FastAsciiGlyph::Empty,
+                [quad] => FastAsciiGlyph::Single(*quad),
+                _ => FastAsciiGlyph::Complex,
+            });
+            return entry;
         }
         let map = &mut other[bold as usize * 2 + wide as usize];
         if !map.contains_key(grapheme.as_str()) {
@@ -1404,6 +1684,209 @@ impl CellGlyphCache {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_glyph_row(
+    model: &TerminalGridModel,
+    metrics: TerminalCellMetrics,
+    font_family: Option<&str>,
+    scale: f32,
+    physical_size: f32,
+    glyph_cells: &mut CellGlyphCache,
+    shaper: &mut TextShaper,
+    atlas: &mut GlyphAtlas,
+    rect: Rect,
+    row: usize,
+    mut emit: impl FnMut(Primitive),
+) {
+    let cols = model.columns;
+    let row_start = row.saturating_mul(cols);
+    let row_end = (row_start + cols).min(model.cells.len());
+    if row_start >= row_end {
+        return;
+    }
+    let cells = &model.cells[row_start..row_end];
+    let row_y = rect.y + row as f32 * metrics.height;
+    let row_has_selection = model.selection.is_some_and(|s| {
+        let (start, end) = if s.start <= s.end {
+            (s.start, s.end)
+        } else {
+            (s.end, s.start)
+        };
+        row >= start.row && row <= end.row
+    });
+    let block_cursor_col = model
+        .cursor
+        .filter(|c| c.position.row == row && c.paints() && c.style == TerminalCursorStyle::Block)
+        .map(|c| c.position.column);
+    let plain_row = !row_has_selection && block_cursor_col.is_none();
+
+    for (column, cell) in cells.iter().enumerate() {
+        if cell.width == TerminalCellWidth::Continuation || cell.grapheme.is_empty() {
+            continue;
+        }
+        let cell_x = rect.x + column as f32 * metrics.width;
+        let attrs = cell.attrs;
+        let default_attrs = attrs == TerminalCellAttrs::default();
+
+        // Fast path: plain row, default attributes, single-width ASCII byte.
+        if plain_row && default_attrs && cell.width == TerminalCellWidth::Single {
+            let bytes = cell.grapheme.as_bytes();
+            if bytes.len() == 1 && bytes[0] < 128 {
+                if let Some(fast) = glyph_cells.get_ascii_fast(false, bytes[0]) {
+                    match fast {
+                        FastAsciiGlyph::Single(quad) => {
+                            emit(Primitive::GlyphQuad {
+                                rect: Rect::new(
+                                    cell_x + quad.rect.x,
+                                    row_y + quad.rect.y,
+                                    quad.rect.width,
+                                    quad.rect.height,
+                                ),
+                                atlas_uv: quad.atlas_uv,
+                                color: cell.foreground,
+                            });
+                            continue;
+                        }
+                        FastAsciiGlyph::Empty => continue,
+                        FastAsciiGlyph::Complex => {}
+                    }
+                }
+            }
+        }
+
+        let mut foreground = cell.foreground;
+        let mut background = cell.background;
+        if attrs.inverse {
+            std::mem::swap(&mut foreground, &mut background);
+        }
+        if row_has_selection {
+            let point = TerminalGridPoint::new(row, column);
+            if let Some(selection) = model.selection.filter(|s| s.contains(point)) {
+                foreground = selection.foreground.unwrap_or(foreground);
+            }
+        }
+        if block_cursor_col == Some(column) {
+            foreground = background;
+        }
+        if attrs.faint {
+            foreground = color_with_alpha(foreground, 1, 2);
+        }
+
+        let wide = cell.width == TerminalCellWidth::Wide;
+        let bytes = cell.grapheme.as_bytes();
+        if bytes.len() == 1 && bytes[0] < 128 && !wide {
+            if let Some(fast) = glyph_cells.get_ascii_fast(attrs.bold, bytes[0]) {
+                match fast {
+                    FastAsciiGlyph::Single(quad) => {
+                        emit(Primitive::GlyphQuad {
+                            rect: Rect::new(
+                                cell_x + quad.rect.x,
+                                row_y + quad.rect.y,
+                                quad.rect.width,
+                                quad.rect.height,
+                            ),
+                            atlas_uv: quad.atlas_uv,
+                            color: foreground,
+                        });
+                        if attrs.underline || attrs.strike {
+                            emit_cell_decorations(
+                                cell_x, row_y, metrics, false, attrs, foreground, &mut emit,
+                            );
+                        }
+                        continue;
+                    }
+                    FastAsciiGlyph::Empty => {
+                        if attrs.underline || attrs.strike {
+                            emit_cell_decorations(
+                                cell_x, row_y, metrics, false, attrs, foreground, &mut emit,
+                            );
+                        }
+                        continue;
+                    }
+                    FastAsciiGlyph::Complex => {}
+                }
+            }
+        } else if bytes.len() == 3 && bytes[0] == 0xE2 && bytes[1] == 0x96 {
+            let cell_rect = Rect::new(cell_x, row_y, metrics.width, metrics.height);
+            if emit_block_element(
+                &mut emit,
+                cell.grapheme.as_str(),
+                cell_rect,
+                foreground,
+                scale,
+            ) {
+                continue;
+            }
+        }
+
+        let glyph = glyph_cells.get(
+            attrs.bold,
+            wide,
+            &cell.grapheme,
+            CellGlyphShaping {
+                shaper,
+                atlas,
+                font_family,
+                metrics,
+                scale,
+                physical_size,
+            },
+        );
+        for quad in &glyph.quads {
+            emit(Primitive::GlyphQuad {
+                rect: Rect::new(
+                    cell_x + quad.rect.x,
+                    row_y + quad.rect.y,
+                    quad.rect.width,
+                    quad.rect.height,
+                ),
+                atlas_uv: quad.atlas_uv,
+                color: foreground,
+            });
+        }
+        if attrs.underline || attrs.strike {
+            emit_cell_decorations(cell_x, row_y, metrics, wide, attrs, foreground, &mut emit);
+        }
+    }
+}
+
+#[inline]
+fn emit_cell_decorations(
+    cell_x: f32,
+    row_y: f32,
+    metrics: TerminalCellMetrics,
+    wide: bool,
+    attrs: TerminalCellAttrs,
+    foreground: Color,
+    emit: &mut impl FnMut(Primitive),
+) {
+    let span_width = metrics.width * if wide { 2.0 } else { 1.0 };
+    if attrs.underline {
+        let y = row_y + metrics.height - 1.5;
+        emit(Primitive::Line {
+            from: Point { x: cell_x, y },
+            to: Point {
+                x: cell_x + span_width,
+                y,
+            },
+            width: 1.0,
+            color: foreground,
+        });
+    }
+    if attrs.strike {
+        let y = row_y + metrics.height * 0.52;
+        emit(Primitive::Line {
+            from: Point { x: cell_x, y },
+            to: Point {
+                x: cell_x + span_width,
+                y,
+            },
+            width: 1.0,
+            color: foreground,
+        });
+    }
+}
+
 fn rebuild_glyph_row(
     state: &mut TerminalGridState,
     shaper: &mut TextShaper,
@@ -1426,111 +1909,26 @@ fn rebuild_glyph_row(
     let scale = norm_scale(*scale);
     let physical_size = phys_size_px(metrics.font_size, scale);
     glyph_cells.prepare(physical_size as u32, metrics);
-    let mut paint = PaintData {
-        primitives: std::mem::take(&mut paint_cache.rows[row].glyphs),
-        origin: None,
-    };
-    paint.primitives.clear();
-
-    for column in 0..model.columns {
-        let point = TerminalGridPoint::new(row, column);
-        let Some(cell) = model.cell(point) else {
-            continue;
-        };
-        if cell.width == TerminalCellWidth::Continuation || cell.grapheme.is_empty() {
-            continue;
-        }
-        let mut foreground = cell.foreground;
-        let mut background = cell.background;
-        if cell.attrs.inverse {
-            std::mem::swap(&mut foreground, &mut background);
-        }
-        if let Some(selection) = model.selection.filter(|s| s.contains(point)) {
-            foreground = selection.foreground.unwrap_or(foreground);
-        }
-        let cursor = model
-            .cursor
-            .filter(|cursor| cursor.position == point && cursor.paints());
-        if cursor.is_some_and(|cursor| cursor.style == TerminalCursorStyle::Block) {
-            foreground = background;
-        }
-        if cell.attrs.faint {
-            foreground = color_with_alpha(foreground, 1, 2);
-        }
-        let cell_rect = metrics.cell_rect(
-            Point {
-                x: rect.x,
-                y: rect.y,
-            },
-            point,
-        );
-        if push_block_element(
-            &mut paint.primitives,
-            cell.grapheme.as_str(),
-            cell_rect,
-            foreground,
-            scale,
-        ) {
-            continue;
-        }
-
-        let wide = cell.width == TerminalCellWidth::Wide;
-        let glyph = glyph_cells.get(
-            cell.attrs.bold,
-            wide,
-            &cell.grapheme,
-            CellGlyphShaping {
-                shaper,
-                atlas,
-                font_family: font_family.as_deref(),
-                metrics,
-                scale,
-                physical_size,
-            },
-        );
-        for quad in &glyph.quads {
-            paint.primitives.push(Primitive::GlyphQuad {
-                rect: Rect::new(
-                    cell_rect.x + quad.rect.x,
-                    cell_rect.y + quad.rect.y,
-                    quad.rect.width,
-                    quad.rect.height,
-                ),
-                atlas_uv: quad.atlas_uv,
-                color: foreground,
-            });
-        }
-        let span_width = metrics.width * if wide { 2.0 } else { 1.0 };
-
-        if cell.attrs.underline {
-            let y = cell_rect.y + metrics.height - 1.5;
-            paint.primitives.push(Primitive::Line {
-                from: Point { x: cell_rect.x, y },
-                to: Point {
-                    x: cell_rect.x + span_width,
-                    y,
-                },
-                width: 1.0,
-                color: foreground,
-            });
-        }
-        if cell.attrs.strike {
-            let y = cell_rect.y + metrics.height * 0.52;
-            paint.primitives.push(Primitive::Line {
-                from: Point { x: cell_rect.x, y },
-                to: Point {
-                    x: cell_rect.x + span_width,
-                    y,
-                },
-                width: 1.0,
-                color: foreground,
-            });
-        }
-    }
     let row_paint = &mut paint_cache.rows[row];
-    row_paint.glyphs = paint.primitives;
+    let primitives = &mut row_paint.glyphs;
+    primitives.clear();
+    emit_glyph_row(
+        model,
+        metrics,
+        font_family.as_deref(),
+        scale,
+        physical_size,
+        glyph_cells,
+        shaper,
+        atlas,
+        rect,
+        row,
+        |prim| primitives.push(prim),
+    );
+    row_paint.last_glyph_live = primitives.len();
+    row_paint.glyph_overflowed = false;
     pad_row_fragment(
-        &mut row_paint.glyphs,
+        primitives,
         &mut row_paint.glyph_capacity,
         row_anchor(rect, metrics, row),
         true,
@@ -1541,8 +1939,8 @@ fn rebuild_glyph_row(
 /// pixel grid instead of a font glyph. Glyphs rarely fill the line height, so
 /// half blocks and quadrants of neighboring cells, such as in Claude Code's
 /// logo, would show gaps between them. Returns false for any other grapheme.
-fn push_block_element(
-    primitives: &mut Vec<Primitive>,
+fn emit_block_element(
+    emit: &mut impl FnMut(Primitive),
     grapheme: &str,
     cell: Rect,
     color: Color,
@@ -1582,7 +1980,7 @@ fn push_block_element(
     let mut push = |[x0, y0, x1, y1]: [u8; 4]| {
         let x = |e: u8| snap_to_physical_pixel(cell.x + cell.width * f32::from(e) / 8.0, scale);
         let y = |e: u8| snap_to_physical_pixel(cell.y + cell.height * f32::from(e) / 8.0, scale);
-        primitives.push(Primitive::SolidRect {
+        emit(Primitive::SolidRect {
             rect: Rect::new(x(x0), y(y0), x(x1) - x(x0), y(y1) - y(y0)),
             color,
             corner_radius: 0.0,
@@ -1716,120 +2114,417 @@ fn rebuild_all_rows(
     }
 }
 
-/// Rebuilds the fragments of the rows on `dirty_rows` only. Returns whether any
-/// row's primitive count changed, which is the only case that moves the scene
-/// ranges of later rows.
-fn rebuild_dirty_rows(
+fn compose_with_overflow(pd: &mut PaintData, cache: &mut TerminalPaintCache) {
+    let out = &mut cache.compose_scratch;
+    out.clear();
+    out.push(cache.backdrop.expect("terminal cache has a backdrop"));
+    for (row_idx, row) in cache.rows.iter_mut().enumerate() {
+        if row.background_overflowed {
+            out.extend_from_slice(&row.backgrounds);
+            row.background_overflowed = false;
+        } else {
+            out.extend_from_slice(&pd.primitives[cache.ranges.backgrounds[row_idx].clone()]);
+        }
+    }
+    out.extend_from_slice(&cache.negative_images);
+    for (row_idx, row) in cache.rows.iter_mut().enumerate() {
+        if row.glyph_overflowed {
+            out.extend_from_slice(&row.glyphs);
+            row.glyph_overflowed = false;
+        } else {
+            out.extend_from_slice(&pd.primitives[cache.ranges.glyphs[row_idx].clone()]);
+        }
+    }
+    out.extend_from_slice(&cache.positive_images);
+    out.extend_from_slice(&cache.cursor);
+    std::mem::swap(&mut pd.primitives, out);
+    cache.reindex();
+}
+
+/// Single-pass emission of both backgrounds and glyphs for one row, reading
+/// each `TerminalCell` once from L1 cache instead of scanning the row twice.
+#[allow(clippy::too_many_arguments)]
+fn emit_row_bg_and_glyphs(
+    model: &TerminalGridModel,
+    metrics: TerminalCellMetrics,
+    font_family: Option<&str>,
+    scale: f32,
+    physical_size: f32,
+    glyph_cells: &mut CellGlyphCache,
+    shaper: &mut TextShaper,
+    atlas: &mut GlyphAtlas,
+    rect: Rect,
+    row: usize,
+    mut emit_bg: impl FnMut(Primitive),
+    mut emit_glyph: impl FnMut(Primitive),
+) {
+    let cols = model.columns;
+    if cols == 0 {
+        return;
+    }
+    let row_start = row.saturating_mul(cols);
+    let row_has_selection = model.selection.is_some_and(|s| {
+        let (start, end) = if s.start <= s.end {
+            (s.start, s.end)
+        } else {
+            (s.end, s.start)
+        };
+        row >= start.row && row <= end.row
+    });
+    let block_cursor_col = model
+        .cursor
+        .filter(|c| c.position.row == row && c.paints() && c.style == TerminalCursorStyle::Block)
+        .map(|c| c.position.column);
+
+    if row_has_selection || block_cursor_col.is_some() || row_start + cols > model.cells.len() {
+        emit_background_row(model, metrics, scale, rect, row, emit_bg);
+        emit_glyph_row(
+            model,
+            metrics,
+            font_family,
+            scale,
+            physical_size,
+            glyph_cells,
+            shaper,
+            atlas,
+            rect,
+            row,
+            emit_glyph,
+        );
+        return;
+    }
+
+    let cells = &model.cells[row_start..row_start + cols];
+    let top = snap_to_physical_pixel(rect.y + row as f32 * metrics.height, scale);
+    let bottom = snap_to_physical_pixel(rect.y + (row + 1) as f32 * metrics.height, scale);
+    let bg_height = bottom - top;
+    let row_y = rect.y + row as f32 * metrics.height;
+    let default_bg = model.background;
+
+    let first = &cells[0];
+    let mut bg_run_start = 0usize;
+    let mut bg_run_color = if first.attrs.inverse {
+        first.foreground
+    } else {
+        first.background
+    };
+
+    for (column, cell) in cells.iter().enumerate() {
+        let attrs = cell.attrs;
+        let default_attrs = attrs == TerminalCellAttrs::default();
+        let bg_color = if !default_attrs && attrs.inverse {
+            cell.foreground
+        } else {
+            cell.background
+        };
+        if bg_color != bg_run_color {
+            if bg_run_color != default_bg {
+                let left =
+                    snap_to_physical_pixel(rect.x + bg_run_start as f32 * metrics.width, scale);
+                let right = snap_to_physical_pixel(rect.x + column as f32 * metrics.width, scale);
+                emit_bg(Primitive::SolidRect {
+                    rect: Rect::new(left, top, right - left, bg_height),
+                    color: bg_run_color,
+                    corner_radius: 0.0,
+                });
+            }
+            bg_run_start = column;
+            bg_run_color = bg_color;
+        }
+
+        if cell.grapheme.is_empty() || cell.width == TerminalCellWidth::Continuation {
+            continue;
+        }
+        let cell_x = rect.x + column as f32 * metrics.width;
+        let bytes = cell.grapheme.as_bytes();
+        if default_attrs
+            && cell.width == TerminalCellWidth::Single
+            && bytes.len() == 1
+            && bytes[0] < 128
+        {
+            if let Some(fast) = glyph_cells.get_ascii_fast(false, bytes[0]) {
+                match fast {
+                    FastAsciiGlyph::Single(quad) => {
+                        emit_glyph(Primitive::GlyphQuad {
+                            rect: Rect::new(
+                                cell_x + quad.rect.x,
+                                row_y + quad.rect.y,
+                                quad.rect.width,
+                                quad.rect.height,
+                            ),
+                            atlas_uv: quad.atlas_uv,
+                            color: cell.foreground,
+                        });
+                        continue;
+                    }
+                    FastAsciiGlyph::Empty => continue,
+                    FastAsciiGlyph::Complex => {}
+                }
+            }
+        }
+
+        let mut foreground = if attrs.inverse {
+            cell.background
+        } else {
+            cell.foreground
+        };
+        if attrs.faint {
+            foreground = color_with_alpha(foreground, 1, 2);
+        }
+        let wide = cell.width == TerminalCellWidth::Wide;
+        if bytes.len() == 1 && bytes[0] < 128 && !wide {
+            if let Some(fast) = glyph_cells.get_ascii_fast(attrs.bold, bytes[0]) {
+                match fast {
+                    FastAsciiGlyph::Single(quad) => {
+                        emit_glyph(Primitive::GlyphQuad {
+                            rect: Rect::new(
+                                cell_x + quad.rect.x,
+                                row_y + quad.rect.y,
+                                quad.rect.width,
+                                quad.rect.height,
+                            ),
+                            atlas_uv: quad.atlas_uv,
+                            color: foreground,
+                        });
+                        if attrs.underline || attrs.strike {
+                            emit_cell_decorations(
+                                cell_x,
+                                row_y,
+                                metrics,
+                                false,
+                                attrs,
+                                foreground,
+                                &mut emit_glyph,
+                            );
+                        }
+                        continue;
+                    }
+                    FastAsciiGlyph::Empty => {
+                        if attrs.underline || attrs.strike {
+                            emit_cell_decorations(
+                                cell_x,
+                                row_y,
+                                metrics,
+                                false,
+                                attrs,
+                                foreground,
+                                &mut emit_glyph,
+                            );
+                        }
+                        continue;
+                    }
+                    FastAsciiGlyph::Complex => {}
+                }
+            }
+        } else if bytes.len() == 3 && bytes[0] == 0xE2 && bytes[1] == 0x96 {
+            let cell_rect = Rect::new(cell_x, row_y, metrics.width, metrics.height);
+            if emit_block_element(
+                &mut emit_glyph,
+                cell.grapheme.as_str(),
+                cell_rect,
+                foreground,
+                scale,
+            ) {
+                continue;
+            }
+        }
+
+        let glyph = glyph_cells.get(
+            attrs.bold,
+            wide,
+            &cell.grapheme,
+            CellGlyphShaping {
+                shaper,
+                atlas,
+                font_family,
+                metrics,
+                scale,
+                physical_size,
+            },
+        );
+        for quad in &glyph.quads {
+            emit_glyph(Primitive::GlyphQuad {
+                rect: Rect::new(
+                    cell_x + quad.rect.x,
+                    row_y + quad.rect.y,
+                    quad.rect.width,
+                    quad.rect.height,
+                ),
+                atlas_uv: quad.atlas_uv,
+                color: foreground,
+            });
+        }
+        if attrs.underline || attrs.strike {
+            emit_cell_decorations(
+                cell_x,
+                row_y,
+                metrics,
+                wide,
+                attrs,
+                foreground,
+                &mut emit_glyph,
+            );
+        }
+    }
+
+    if bg_run_color != default_bg {
+        let left = snap_to_physical_pixel(rect.x + bg_run_start as f32 * metrics.width, scale);
+        let right = snap_to_physical_pixel(rect.x + cols as f32 * metrics.width, scale);
+        emit_bg(Primitive::SolidRect {
+            rect: Rect::new(left, top, right - left, bg_height),
+            color: bg_run_color,
+            corner_radius: 0.0,
+        });
+    }
+}
+
+/// Writes dirty rows straight into their resident scene primitive ranges when
+/// they fit in their current capacities, avoiding per-row scratch copies. Any
+/// row that exceeds its capacity spills into its overflow buffer and triggers
+/// one linear `compose_with_overflow` pass afterwards.
+fn update_dirty_rows_direct(
+    scene: &mut Scene,
+    id: WidgetId,
     state: &mut TerminalGridState,
     shaper: &mut TextShaper,
     atlas: &mut GlyphAtlas,
     rect: Rect,
     work: &mut TerminalPaintWork,
-) -> bool {
-    let scale = norm_scale(state.scale);
-    let mut lengths_changed = false;
-    let rows = std::mem::take(&mut state.dirty_rows.list);
-    for &row in &rows {
-        if row >= state.model.rows {
-            continue;
-        }
-        let before = (
-            state.paint_cache.rows[row].backgrounds.len(),
-            state.paint_cache.rows[row].glyphs.len(),
-        );
-        rebuild_background_row(
-            &state.model,
-            state.metrics,
-            scale,
-            rect,
-            row,
-            &mut state.paint_cache.rows[row],
-        );
-        rebuild_glyph_row(state, shaper, atlas, rect, row);
-        let after = (
-            state.paint_cache.rows[row].backgrounds.len(),
-            state.paint_cache.rows[row].glyphs.len(),
-        );
-        lengths_changed |= before != after;
-        work.background_rows += 1;
-        work.glyph_rows += 1;
-        work.cells += state.model.columns;
-    }
-    state.dirty_rows.list = rows;
-    lengths_changed
-}
-
-fn patch_dirty_rows(
-    scene: &mut Scene,
-    id: WidgetId,
-    state: &mut TerminalGridState,
-    lengths_changed: bool,
-    work: &mut TerminalPaintWork,
 ) {
-    // Patch glyphs first. The cached ranges still describe the scene's old display
-    // list, while the cached row fragments already hold the new data. A glyph-size
-    // change must therefore use its old range before a background splice shifts the
-    // entire glyph section. Work backwards so a variable-length row never invalidates
-    // ranges before it. Sorting the dirty list is in place and O(dirty log dirty).
-    let rows = state.model.rows;
     let TerminalGridState {
-        dirty_rows,
+        model,
+        metrics,
+        font_family,
+        scale,
+        glyph_cells,
         paint_cache,
+        dirty_rows,
         ..
     } = state;
-    let dirty = dirty_rows.sorted();
-    if !lengths_changed {
-        // Every row kept its primitive counts, so each row overwrites its own
-        // range in place. `paint_range_mut` records the ranges, which lets the
-        // renderer re-encode just these primitives instead of the whole grid.
-        for &row in dirty.iter().filter(|&&row| row < rows) {
-            let cached = &paint_cache.rows[row];
-            for (range, fragment) in [
-                (
-                    paint_cache.ranges.backgrounds[row].clone(),
-                    &cached.backgrounds,
-                ),
-                (paint_cache.ranges.glyphs[row].clone(), &cached.glyphs),
-            ] {
-                if !range.is_empty() {
-                    scene.paint_range_mut(id, range).copy_from_slice(fragment);
-                }
-                work.scene_range_writes += 1;
-            }
+    let metrics = *metrics;
+    let scale = norm_scale(*scale);
+    let physical_size = phys_size_px(metrics.font_size, scale);
+    glyph_cells.prepare(physical_size as u32, metrics);
+
+    let rows = model.rows;
+    let cols = model.columns;
+    let mut any_overflow = false;
+    let dirty_list = std::mem::take(&mut dirty_rows.list);
+
+    if dirty_list.len() == rows && rows > 0 {
+        // Full-screen update: claim both contiguous spans once and emit each
+        // row's backgrounds and glyphs in a single pass over its cells.
+        let bg_span =
+            paint_cache.ranges.backgrounds[0].start..paint_cache.ranges.backgrounds[rows - 1].end;
+        let glyph_span =
+            paint_cache.ranges.glyphs[0].start..paint_cache.ranges.glyphs[rows - 1].end;
+        let bg_base = bg_span.start;
+        let glyph_base = glyph_span.start;
+        let (bg_slice, glyph_slice) = scene.paint_two_ranges_mut(id, bg_span, glyph_span);
+        for row in 0..rows {
+            let bgr = &paint_cache.ranges.backgrounds[row];
+            let gr = &paint_cache.ranges.glyphs[row];
+            let bg_dst = if bgr.is_empty() {
+                &mut [][..]
+            } else {
+                &mut bg_slice[bgr.start - bg_base..bgr.end - bg_base]
+            };
+            let glyph_dst = if gr.is_empty() {
+                &mut [][..]
+            } else {
+                &mut glyph_slice[gr.start - glyph_base..gr.end - glyph_base]
+            };
+            let row_paint = &mut paint_cache.rows[row];
+            let mut bg_writer = RowSlotWriter::new(bg_dst, &mut row_paint.backgrounds);
+            let mut glyph_writer = RowSlotWriter::new(glyph_dst, &mut row_paint.glyphs);
+            emit_row_bg_and_glyphs(
+                model,
+                metrics,
+                font_family.as_deref(),
+                scale,
+                physical_size,
+                glyph_cells,
+                shaper,
+                atlas,
+                rect,
+                row,
+                |p| bg_writer.push(p),
+                |p| glyph_writer.push(p),
+            );
+            let anchor = row_anchor(rect, metrics, row);
+            let bg_overflowed = bg_writer.finish(
+                &mut row_paint.background_capacity,
+                &mut row_paint.last_background_live,
+                anchor,
+                false,
+            );
+            let glyph_overflowed = glyph_writer.finish(
+                &mut row_paint.glyph_capacity,
+                &mut row_paint.last_glyph_live,
+                anchor,
+                true,
+            );
+            row_paint.background_overflowed = bg_overflowed;
+            row_paint.glyph_overflowed = glyph_overflowed;
+            any_overflow |= bg_overflowed | glyph_overflowed;
         }
-        return;
+        work.background_rows += rows;
+        work.glyph_rows += rows;
+        work.cells += rows * cols;
+        work.scene_range_writes += if any_overflow { 1 } else { 2 };
+    } else {
+        for &row in &dirty_list {
+            if row >= rows {
+                continue;
+            }
+            let bg_range = paint_cache.ranges.backgrounds[row].clone();
+            let glyph_range = paint_cache.ranges.glyphs[row].clone();
+            let (bg_dst, glyph_dst) = scene.paint_two_ranges_mut(id, bg_range, glyph_range);
+            let row_paint = &mut paint_cache.rows[row];
+            let mut bg_writer = RowSlotWriter::new(bg_dst, &mut row_paint.backgrounds);
+            let mut glyph_writer = RowSlotWriter::new(glyph_dst, &mut row_paint.glyphs);
+            emit_row_bg_and_glyphs(
+                model,
+                metrics,
+                font_family.as_deref(),
+                scale,
+                physical_size,
+                glyph_cells,
+                shaper,
+                atlas,
+                rect,
+                row,
+                |p| bg_writer.push(p),
+                |p| glyph_writer.push(p),
+            );
+            let anchor = row_anchor(rect, metrics, row);
+            let bg_overflowed = bg_writer.finish(
+                &mut row_paint.background_capacity,
+                &mut row_paint.last_background_live,
+                anchor,
+                false,
+            );
+            let glyph_overflowed = glyph_writer.finish(
+                &mut row_paint.glyph_capacity,
+                &mut row_paint.last_glyph_live,
+                anchor,
+                true,
+            );
+            row_paint.background_overflowed = bg_overflowed;
+            row_paint.glyph_overflowed = glyph_overflowed;
+            any_overflow |= bg_overflowed | glyph_overflowed;
+
+            work.background_rows += 1;
+            work.glyph_rows += 1;
+            work.cells += cols;
+            work.scene_range_writes += 2;
+        }
     }
-    let pd = scene.paint_mut(id);
-    if dirty.len() > 1 {
-        // Each splice moves every primitive after its row, so splicing many
-        // rows is quadratic in the grid. Composing the cached fragments once is
-        // linear and is what a full emit does anyway.
-        compose_full(pd, paint_cache);
-        paint_cache.reindex();
-        work.scene_range_writes += 1;
-        return;
+
+    if any_overflow {
+        compose_with_overflow(scene.paint_mut(id), paint_cache);
     }
-    for &row in dirty.iter().rev().filter(|&&row| row < rows) {
-        replace_range(
-            pd,
-            paint_cache.ranges.glyphs[row].clone(),
-            &paint_cache.rows[row].glyphs,
-        );
-        work.scene_range_writes += 1;
-    }
-    for &row in dirty.iter().rev().filter(|&&row| row < rows) {
-        replace_range(
-            pd,
-            paint_cache.ranges.backgrounds[row].clone(),
-            &paint_cache.rows[row].backgrounds,
-        );
-        work.scene_range_writes += 1;
-    }
-    // Equal-length rewrites (the common echo/redraw case) leave every range
-    // where it was, so only a length change pays the O(rows) reindex.
-    if lengths_changed {
-        paint_cache.reindex();
-    }
+    dirty_rows.list = dirty_list;
 }
 
 fn emit_one(
@@ -1868,8 +2563,7 @@ fn emit_one(
             work.full_rebuilds = 1;
         } else {
             if rows_dirty {
-                let lengths_changed = rebuild_dirty_rows(state, shaper, atlas, rect, &mut work);
-                patch_dirty_rows(scene, id, state, lengths_changed, &mut work);
+                update_dirty_rows_direct(scene, id, state, shaper, atlas, rect, &mut work);
             }
 
             if state.images_dirty {

@@ -698,13 +698,24 @@ pub(crate) fn mix_color(a: Color, b: Color, amount: f32) -> Color {
     )
 }
 
+#[inline]
 fn linear_channel(channel: u8) -> f32 {
-    let value = channel as f32 / 255.0;
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut table = [0.0f32; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let value = i as f32 / 255.0;
+            table[i] = if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            };
+            i += 1;
+        }
+        table
+    });
+    lut[channel as usize]
 }
 
 /// Relative luminance in linear-light sRGB.
@@ -970,6 +981,18 @@ pub(crate) fn forget_node_theme(runtime: &crate::widgets::Runtime, id: WidgetId)
     runtime
         .themes
         .with_scoped(|themes| themes.borrow_mut().forget(id));
+}
+
+pub(crate) fn forget_node_themes(runtime: &crate::widgets::Runtime, nodes: &[WidgetId]) {
+    runtime.themes.with_scoped(|themes| {
+        let mut themes = themes.borrow_mut();
+        if themes.nodes.is_empty() {
+            return;
+        }
+        for &id in nodes {
+            themes.forget(id);
+        }
+    });
 }
 
 /// Gives every node of the subtree under `id` the provider's theme, except nodes

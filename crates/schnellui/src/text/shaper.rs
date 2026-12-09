@@ -1,5 +1,5 @@
 use crate::text::types::*;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::borrow::Cow;
 use std::sync::{mpsc, Arc, OnceLock};
 
@@ -13,7 +13,8 @@ use parley::{
     GenericFamily, Layout, LayoutContext, OverflowWrap, PositionedLayoutItem, RangedBuilder,
     StyleProperty, TextWrapMode,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
+use std::hash::{Hash, Hasher};
 use swash::scale::image::{Content, Image};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
@@ -46,6 +47,10 @@ pub struct TextShaper {
     scratch_text: String,
     /// Reused cut-point list for [`TextShaper::truncate_to_width_into`].
     scratch_cuts: Vec<(u32, f32)>,
+    /// Reused shaped-text buffer for one-shot paint callers (`emit_text_paint_face`).
+    scratch_shaped: ShapedText,
+    /// Single-entry local cache of resolved ASCII line metrics (avoids lock on repeated size/face).
+    last_ascii: Option<(AsciiMetricsKey, AsciiMetrics)>,
     /// Font data used by swash, indexed by the stable [`FontId`] stored on shaped glyphs.
     pub(crate) font_resources: Vec<FontData>,
     /// Maps Fontique blob/index identities to the rasterizer-facing id above.
@@ -59,6 +64,55 @@ pub struct TextShaper {
     pub(crate) narrowed: u64,
     /// Test switch: shape everything with the full family stack.
     full_stack_only: bool,
+    /// Bounded cache of pre-placed single-line glyph quads keyed by
+    /// `(text, phys_size, scale, face)` for a given atlas id. Theme transitions
+    /// and remounts that carry this shaper hit here instead of re-shaping every
+    /// unchanged paragraph through Parley.
+    line_paint_cache: SingleLinePaintCache,
+}
+
+const SINGLE_LINE_CACHE_LIMIT: usize = 2048;
+
+#[derive(Clone, Copy)]
+struct CachedLineGlyph {
+    rect: [f32; 4],
+    atlas_uv: [f32; 4],
+}
+
+struct CachedLinePaint {
+    text: String,
+    phys_bits: u32,
+    scale_bits: u32,
+    face: FontFace,
+    logical: (f32, f32),
+    quads: Vec<CachedLineGlyph>,
+}
+
+impl CachedLinePaint {
+    #[inline]
+    fn matches(&self, text: &str, phys_bits: u32, scale_bits: u32, face: FontFace) -> bool {
+        self.phys_bits == phys_bits
+            && self.scale_bits == scale_bits
+            && self.face == face
+            && self.text == text
+    }
+}
+
+#[derive(Default)]
+struct SingleLinePaintCache {
+    atlas_id: u64,
+    full_stack_only: bool,
+    entries: FxHashMap<u64, CachedLinePaint>,
+}
+
+#[inline]
+fn single_line_cache_hash(text: &str, phys_bits: u32, scale_bits: u32, face: FontFace) -> u64 {
+    let mut h = FxHasher::default();
+    text.as_bytes().hash(&mut h);
+    phys_bits.hash(&mut h);
+    scale_bits.hash(&mut h);
+    (face as u8).hash(&mut h);
+    h.finish()
 }
 
 const FACE_COUNT: usize = FontFace::MonoBold as usize + 1;
@@ -505,6 +559,247 @@ impl Default for TextShaper {
     }
 }
 
+/// Number of entries in the embedded ASCII + ellipsis fast-path table:
+/// indices `0..95` are printable ASCII (`0x20..=0x7E`), index `95` is `'…'` (U+2026).
+const ASCII_FAST_COUNT: usize = 96;
+const ELLIPSIS_FAST_IDX: usize = 95;
+
+/// Precomputed glyph IDs, unscaled font-unit advances, and pair kerning for
+/// printable ASCII + `'…'` in one of the six embedded Liberation faces.
+struct EmbeddedAsciiFace {
+    glyph_ids: [u16; ASCII_FAST_COUNT],
+    advances_fu: [u16; ASCII_FAST_COUNT],
+    upem: f32,
+    /// Flat 96x96 pair kerning table in font units (`None` when the face has no
+    /// ASCII kerning, e.g. Liberation Mono).
+    kern_fu: Option<Box<[i16; ASCII_FAST_COUNT * ASCII_FAST_COUNT]>>,
+}
+
+/// Cache key for single-line ASCII metrics derived from Parley once per
+/// `(face, size_px, line_height)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AsciiMetricsKey {
+    face: u8,
+    size_bits: u32,
+    line_height_bits: Option<u32>,
+}
+
+/// Parley-matched line metrics for one `(face, size_px, line_height)`.
+#[derive(Clone, Copy)]
+struct AsciiMetrics {
+    baseline: f32,
+    top: f32,
+    height: f32,
+    scale: f32,
+    /// True if Parley rounds each glyph's scaled advance to the nearest integer.
+    round_advance: bool,
+    /// False if Parley's advance for the probe character matched neither raw
+    /// nor rounded scaling (disables fast path for this key).
+    supported: bool,
+}
+
+/// Cached swash coverage bitmap for an embedded static face.
+struct CachedBitmap {
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    pixels: Box<[u8]>,
+}
+
+fn place_coverage_bitmap(
+    atlas: &mut GlyphAtlas,
+    left: i32,
+    top: i32,
+    w: u32,
+    h: u32,
+    data: &[u8],
+) -> (RasterGlyph, bool) {
+    if w == 0 || h == 0 || data.is_empty() {
+        return (
+            RasterGlyph {
+                rect: AtlasRect::default(),
+                left,
+                top,
+                width: 0,
+                height: 0,
+                color: false,
+            },
+            true,
+        );
+    }
+    // Growing keeps placed texels in place, so retrying is sound.
+    let mut slot = atlas.allocate(w, h);
+    while slot.is_none() && atlas.can_ever_fit(w, h) && atlas.grow() {
+        slot = atlas.allocate(w, h);
+    }
+    let Some(rect) = slot else {
+        return (
+            RasterGlyph {
+                rect: AtlasRect::default(),
+                left,
+                top,
+                width: w,
+                height: h,
+                color: false,
+            },
+            false,
+        );
+    };
+    atlas.write_coverage(rect, data);
+    (
+        RasterGlyph {
+            rect,
+            left,
+            top,
+            width: w,
+            height: h,
+            color: false,
+        },
+        true,
+    )
+}
+
+fn embedded_bitmaps() -> &'static RwLock<FxHashMap<(u32, u16, u32), CachedBitmap>> {
+    static BITMAPS: OnceLock<RwLock<FxHashMap<(u32, u16, u32), CachedBitmap>>> = OnceLock::new();
+    BITMAPS.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+fn ascii_metrics_cache() -> &'static RwLock<FxHashMap<AsciiMetricsKey, AsciiMetrics>> {
+    static METRICS: OnceLock<RwLock<FxHashMap<AsciiMetricsKey, AsciiMetrics>>> = OnceLock::new();
+    METRICS.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+/// Finds a raw SFNT table slice inside a single-font TrueType/OpenType buffer.
+fn sfnt_table<'a>(bytes: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        if rec + 16 > bytes.len() {
+            return None;
+        }
+        if &bytes[rec..rec + 4] == tag {
+            let offset = u32::from_be_bytes([
+                bytes[rec + 8],
+                bytes[rec + 9],
+                bytes[rec + 10],
+                bytes[rec + 11],
+            ]) as usize;
+            let len = u32::from_be_bytes([
+                bytes[rec + 12],
+                bytes[rec + 13],
+                bytes[rec + 14],
+                bytes[rec + 15],
+            ]) as usize;
+            return bytes.get(offset..offset.checked_add(len)?);
+        }
+    }
+    None
+}
+
+/// Builds the fast-path ASCII + `'…'` table for an embedded Liberation face.
+fn build_embedded_ascii_face(bytes: &[u8]) -> Option<EmbeddedAsciiFace> {
+    let font = FontRef::from_index(bytes, 0)?;
+    let upem = font.metrics(&[]).units_per_em as f32;
+    if upem <= 0.0 {
+        return None;
+    }
+    let charmap = font.charmap();
+    let gm = font.glyph_metrics(&[]);
+    let mut glyph_ids = [0u16; ASCII_FAST_COUNT];
+    let mut advances_fu = [0u16; ASCII_FAST_COUNT];
+    let mut gid_to_idx = FxHashMap::default();
+    for i in 0..95usize {
+        let gid = charmap.map((0x20 + i as u8) as char);
+        if gid == 0 {
+            return None;
+        }
+        glyph_ids[i] = gid;
+        advances_fu[i] = gm.advance_width(gid).round() as u16;
+        gid_to_idx.insert(gid, i as u8);
+    }
+    let ellipsis_gid = charmap.map('…');
+    if ellipsis_gid == 0 {
+        return None;
+    }
+    glyph_ids[ELLIPSIS_FAST_IDX] = ellipsis_gid;
+    advances_fu[ELLIPSIS_FAST_IDX] = gm.advance_width(ellipsis_gid).round() as u16;
+    gid_to_idx.insert(ellipsis_gid, ELLIPSIS_FAST_IDX as u8);
+
+    // Parse classic format-0 horizontal `kern` table if present (verified to
+    // match GPOS `kern` 100% for printable ASCII + '…' on all embedded faces).
+    let mut kern_fu: Option<Box<[i16; ASCII_FAST_COUNT * ASCII_FAST_COUNT]>> = None;
+    if let Some(kern) = sfnt_table(bytes, b"kern") {
+        if kern.len() >= 4 && u16::from_be_bytes([kern[0], kern[1]]) == 0 {
+            let n_tables = u16::from_be_bytes([kern[2], kern[3]]) as usize;
+            let mut off = 4usize;
+            for _ in 0..n_tables {
+                if off + 6 > kern.len() {
+                    break;
+                }
+                let sub_len = u16::from_be_bytes([kern[off + 2], kern[off + 3]]) as usize;
+                let coverage = u16::from_be_bytes([kern[off + 4], kern[off + 5]]);
+                if sub_len < 6 || off + sub_len > kern.len() {
+                    break;
+                }
+                let format = coverage >> 8;
+                let horizontal = (coverage & 0x0001) != 0;
+                let minimum = (coverage & 0x0002) != 0;
+                let cross_stream = (coverage & 0x0004) != 0;
+                if format == 0 && horizontal && !minimum && !cross_stream && sub_len >= 14 {
+                    let n_pairs = u16::from_be_bytes([kern[off + 6], kern[off + 7]]) as usize;
+                    let mut p = off + 14;
+                    let end = (off + sub_len).min(p.saturating_add(n_pairs.saturating_mul(6)));
+                    while p + 6 <= end {
+                        let l = u16::from_be_bytes([kern[p], kern[p + 1]]);
+                        let r = u16::from_be_bytes([kern[p + 2], kern[p + 3]]);
+                        let val = i16::from_be_bytes([kern[p + 4], kern[p + 5]]);
+                        if val != 0 {
+                            if let (Some(&li), Some(&ri)) = (gid_to_idx.get(&l), gid_to_idx.get(&r))
+                            {
+                                let table = kern_fu.get_or_insert_with(|| {
+                                    Box::new([0i16; ASCII_FAST_COUNT * ASCII_FAST_COUNT])
+                                });
+                                table[li as usize * ASCII_FAST_COUNT + ri as usize] = val;
+                            }
+                        }
+                        p += 6;
+                    }
+                }
+                off += sub_len;
+            }
+        }
+    }
+
+    Some(EmbeddedAsciiFace {
+        glyph_ids,
+        advances_fu,
+        upem,
+        kern_fu,
+    })
+}
+
+/// True when `bytes` consists solely of printable ASCII (`0x20..=0x7E`) and
+/// optional `'…'` (U+2026) characters.
+#[inline]
+fn is_ascii_or_ellipsis(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x20..=0x7E).contains(&b) {
+            i += 1;
+        } else if b == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 && bytes[i + 2] == 0xA6 {
+            i += 3;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 /// The embedded part of the process-wide font setup every [`TextShaper`]
 /// starts from. It reads no files, so building it takes microseconds.
 struct BaseFonts {
@@ -516,6 +811,8 @@ struct BaseFonts {
     blobs: Vec<Blob<u8>>,
     font_resources: Vec<FontData>,
     font_ids: FxHashMap<(u64, u32), FontId>,
+    /// Fast-path ASCII + `'…'` shaping tables for the six embedded [`FontFace`]s.
+    ascii_faces: [Option<EmbeddedAsciiFace>; FACE_COUNT],
 }
 
 impl BaseFonts {
@@ -544,11 +841,13 @@ impl BaseFonts {
             system_fonts: false,
         });
         register_embedded(&mut embedded, &blobs);
+        let ascii_faces = std::array::from_fn(|i| build_embedded_ascii_face(EMBEDDED_FACES[i]));
         BaseFonts {
             embedded,
             blobs,
             font_resources,
             font_ids,
+            ascii_faces,
         }
     }
 }
@@ -746,6 +1045,186 @@ pub(super) fn next_emoji_range(text: &str, from: usize) -> Option<std::ops::Rang
     start.map(|start| from + start..text.len())
 }
 
+/// Cache key for a shaped Parley `Layout` whose lines can be re-broken at
+/// different wrap widths without repeating BiDi, font resolution or shaping.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutKey {
+    size_bits: u32,
+    wrap: WrapMode,
+    face: FontFace,
+    line_height_bits: Option<u32>,
+    has_max_width: bool,
+    full_stack_only: bool,
+}
+
+/// A retained Parley `Layout` cached per wrapping text node so width-only
+/// resizes only run line breaking instead of re-shaping.
+#[derive(Default)]
+pub(crate) struct ShapedLayout {
+    layout: Layout<Brush>,
+    key: Option<LayoutKey>,
+    /// In parley 0.11, `Justify` mutates cluster advances in place and
+    /// `unjustify` can drift by 1 ULP; mark stale after justifying.
+    #[cfg(not(feature = "parley-0-13"))]
+    mutated_by_justify: bool,
+}
+
+impl ShapedLayout {
+    pub(crate) fn invalidate(&mut self) {
+        self.key = None;
+    }
+}
+
+/// Cached full-line width and sorted cluster cut offsets for an ellipsis label
+/// so resizing only shapes the chosen `prefix + "…"`.
+#[derive(Default)]
+pub(crate) struct EllipsisCuts {
+    size_bits: u32,
+    face: FontFace,
+    full_stack_only: bool,
+    full_width: f32,
+    ellipsis_width: Option<f32>,
+    cuts: Vec<(u32, f32)>,
+    valid: bool,
+}
+
+impl EllipsisCuts {
+    pub(crate) fn invalidate(&mut self) {
+        self.valid = false;
+    }
+}
+
+fn to_parley_alignment(align: TextAlign) -> Alignment {
+    match align {
+        TextAlign::Start => Alignment::Start,
+        TextAlign::Center => Alignment::Center,
+        TextAlign::End => Alignment::End,
+        TextAlign::Justify => Alignment::Justify,
+    }
+}
+
+fn break_and_align(layout: &mut Layout<Brush>, max_width: Option<f32>, align: TextAlign) {
+    let alignment = to_parley_alignment(align);
+    // parley 0.13 aligns while it breaks lines, so the alignment goes in first.
+    // A reused layout keeps the last one unless `build_into` ran, so set it
+    // every time.
+    #[cfg(feature = "parley-0-13")]
+    layout.set_alignment(alignment, AlignmentOptions::default());
+
+    layout.break_all_lines(max_width);
+
+    // parley 0.11 aligns in a pass after breaking. `Start` leaves offsets at 0
+    // (its post-break default), so that pass is skipped, which also keeps
+    // `shape()` byte-identical to the pre-wrap behavior. Other alignments
+    // shift each line's `metrics.offset`.
+    #[cfg(not(feature = "parley-0-13"))]
+    if alignment != Alignment::Start {
+        layout.align(alignment, AlignmentOptions::default());
+    }
+}
+
+fn extract_shaped_layout(
+    layout: &Layout<Brush>,
+    default_font: FontId,
+    has_named_family: bool,
+    need_clusters: bool,
+    font_ids: &mut FxHashMap<(u64, u32), FontId>,
+    font_resources: &mut Vec<FontData>,
+    out: &mut ShapedText,
+) {
+    out.clear();
+    out.width = layout.width();
+    out.height = layout.height();
+    out.font = default_font;
+    let mut first_baseline: Option<f32> = None;
+    for line in layout.lines() {
+        let m = line.metrics();
+        let glyph_start = out.glyphs.len() as u32;
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            let run = glyph_run.run();
+            let font = font_id_for_data(run.font(), font_ids, font_resources);
+            if need_clusters {
+                // Single uniform style ⇒ each GlyphRun spans its whole (line-
+                // scoped) Run, so walking the run's clusters (visual order) is
+                // exact — and because the Run is scoped to this line, wrapping
+                // never double-counts glyphs across lines. Cluster text ranges
+                // attach the source byte index to every glyph.
+                for cluster in run.visual_clusters() {
+                    let cluster_byte = cluster.text_range().start as u32;
+                    for g in cluster.glyphs() {
+                        out.glyphs.push(ShapedGlyph {
+                            glyph_id: g.id as u16,
+                            font,
+                            x_advance: g.advance,
+                            x_offset: g.x,
+                            y_offset: g.y,
+                            cluster: cluster_byte,
+                        });
+                    }
+                }
+            } else {
+                // Paint-only callers (wrapping labels) never read cluster byte
+                // indices; walking `glyph_run.glyphs()` directly skips Parley's
+                // per-cluster grapheme iterator.
+                for g in glyph_run.glyphs() {
+                    out.glyphs.push(ShapedGlyph {
+                        glyph_id: g.id as u16,
+                        font,
+                        x_advance: g.advance,
+                        x_offset: g.x,
+                        y_offset: g.y,
+                        cluster: 0,
+                    });
+                }
+            }
+        }
+        if first_baseline.is_none() {
+            first_baseline = Some(m.baseline);
+        }
+        out.lines.push(ShapedLine {
+            x: m.offset,
+            baseline: m.baseline,
+            top: m.block_min_coord,
+            height: m.line_height,
+            glyph_start,
+            glyph_count: out.glyphs.len() as u32 - glyph_start,
+        });
+    }
+    out.baseline = first_baseline.unwrap_or(0.0);
+    if has_named_family {
+        if let Some(glyph) = out.glyphs.first() {
+            out.font = glyph.font;
+        }
+    }
+}
+
+fn extract_ellipsis_cuts(shaped: &ShapedText, cuts: &mut Vec<(u32, f32)>) {
+    // Cluster start offsets in logical order with the width of the text
+    // before each. Glyphs come out in visual order, which runs backwards
+    // through RTL runs, so sum advances per cluster byte offset and sort.
+    cuts.clear();
+    cuts.extend(shaped.glyphs.iter().map(|g| (g.cluster, g.x_advance)));
+    cuts.sort_unstable_by_key(|c| c.0);
+    let (mut pen, mut w, mut r) = (0.0f32, 0usize, 0usize);
+    while r < cuts.len() {
+        let c = cuts[r].0;
+        let mut adv = 0.0f32;
+        while r < cuts.len() && cuts[r].0 == c {
+            adv += cuts[r].1;
+            r += 1;
+        }
+        cuts[w] = (c, pen);
+        w += 1;
+        pen += adv;
+    }
+    cuts.truncate(w);
+    // A cut at byte 0 would be the ellipsis alone, handled below.
+    cuts.retain(|c| c.0 != 0);
+}
+
 impl TextShaper {
     /// Builds a shaper over a Fontique collection holding the embedded faces
     /// (deterministic, SOUL §7.3), mapped as every generic family so UI text
@@ -775,12 +1254,15 @@ impl TextShaper {
             rasterized: 0,
             scratch_text: String::new(),
             scratch_cuts: Vec::new(),
+            scratch_shaped: ShapedText::default(),
+            last_ascii: None,
             font_resources: base.font_resources.clone(),
             font_ids: base.font_ids.clone(),
             coverage: Default::default(),
             masks: Default::default(),
             narrowed: 0,
             full_stack_only: false,
+            line_paint_cache: SingleLinePaintCache::default(),
         }
     }
 
@@ -790,13 +1272,7 @@ impl TextShaper {
     #[doc(hidden)]
     pub fn detached() -> TextShaper {
         TextShaper {
-            font_cx: Some(FontContext {
-                collection: Collection::new(CollectionOptions {
-                    shared: false,
-                    system_fonts: false,
-                }),
-                source_cache: SourceCache::default(),
-            }),
+            font_cx: None,
             embedded_cx: FontContext {
                 collection: Collection::new(CollectionOptions {
                     shared: false,
@@ -812,12 +1288,15 @@ impl TextShaper {
             rasterized: 0,
             scratch_text: String::new(),
             scratch_cuts: Vec::new(),
+            scratch_shaped: ShapedText::default(),
+            last_ascii: None,
             font_resources: Vec::new(),
             font_ids: FxHashMap::default(),
             coverage: Default::default(),
             masks: Default::default(),
             narrowed: 0,
             full_stack_only: false,
+            line_paint_cache: SingleLinePaintCache::default(),
         }
     }
 
@@ -1088,13 +1567,13 @@ impl TextShaper {
         ROW_SCANS.with(|c| c.get())
     }
 
-    /// Builds, breaks and aligns the pooled layout for `text`. `style` adds the
-    /// font family and per-span properties; the size, wrap mode and alignment
-    /// from `opts` are applied here, once, for every shaping entry point.
-    /// `embedded` resolves fonts against the embedded faces alone; pass it only
-    /// for text they cover ([`TextShaper::covered`]).
-    fn layout_text(
+    /// Builds `layout` for `text` without breaking lines. `style` adds the font
+    /// family and per-span properties; size, wrap mode and line height from
+    /// `opts` are applied here. `embedded` resolves fonts against the embedded
+    /// faces alone; pass it only for text they cover ([`TextShaper::covered`]).
+    fn build_layout_into(
         &mut self,
+        layout: &mut Layout<Brush>,
         text: &str,
         opts: &ShapeOptions,
         embedded: bool,
@@ -1109,93 +1588,84 @@ impl TextShaper {
             FontFamilyName::Generic(base),
         ];
         // Split-borrow the pooled fields so the builder can hold `layout_cx` +
-        // `font_cx` while `build_into` fills `scratch_layout` (§4.1 pooling).
+        // `font_cx` while `build_into` fills `layout` (§4.1 pooling).
         let font_cx = if embedded && !has_emoji {
             &mut self.embedded_cx
         } else {
             self.font_cx.get_or_insert_with(SystemFonts::context)
         };
         let layout_cx = &mut self.layout_cx;
-        let layout = &mut self.scratch_layout;
 
-        {
-            // scale = 1.0 (logical == physical for deterministic shots, §7.3);
-            // quantize = true rounds advances for stable, diffable output.
-            let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
-            builder.push_default(StyleProperty::FontSize(opts.size_px));
-            // `Word` is `overflow-wrap: break-word`: a word wider than the line
-            // breaks inside the word instead of running past the edge, the way
-            // a browser textarea does. `Anywhere` is the same break rule that
-            // also counts for min-content sizing.
-            match opts.wrap {
-                WrapMode::NoWrap => {
-                    builder.push_default(StyleProperty::TextWrapMode(TextWrapMode::NoWrap));
-                }
-                WrapMode::Word => {
-                    builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
-                }
-                WrapMode::Anywhere => {
-                    builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
-                }
+        // scale = 1.0 (logical == physical for deterministic shots, §7.3);
+        // quantize = true rounds advances for stable, diffable output.
+        let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
+        builder.push_default(StyleProperty::FontSize(opts.size_px));
+        // `Word` is `overflow-wrap: break-word`: a word wider than the line
+        // breaks inside the word instead of running past the edge, the way
+        // a browser textarea does. `Anywhere` is the same break rule that
+        // also counts for min-content sizing.
+        match opts.wrap {
+            WrapMode::NoWrap => {
+                builder.push_default(StyleProperty::TextWrapMode(TextWrapMode::NoWrap));
             }
-            // Text that can flow onto several lines gets reading leading, so a
-            // paragraph is not set as tight as a one-line label.
-            if let Some(line_height) = opts.line_height {
-                builder.push_default(StyleProperty::LineHeight(
-                    parley::LineHeight::FontSizeRelative(line_height),
-                ));
-            } else if opts.max_width.is_some() && opts.wrap != WrapMode::NoWrap {
-                builder.push_default(StyleProperty::LineHeight(
-                    parley::LineHeight::FontSizeRelative(PARAGRAPH_LINE_HEIGHT),
-                ));
+            WrapMode::Word => {
+                builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
             }
-            style(&mut builder);
-            if has_emoji {
-                let mut at = 0;
-                while let Some(range) = next_emoji_range(text, at) {
-                    at = range.end;
-                    builder.push(
-                        StyleProperty::FontFamily(FontFamily::List(Cow::Borrowed(&emoji_stack))),
-                        range,
-                    );
-                }
+            WrapMode::Anywhere => {
+                builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
             }
-            builder.build_into(layout, text);
         }
-
-        let alignment = match opts.align {
-            TextAlign::Start => Alignment::Start,
-            TextAlign::Center => Alignment::Center,
-            TextAlign::End => Alignment::End,
-            TextAlign::Justify => Alignment::Justify,
-        };
-        // parley 0.13 aligns while it breaks lines, so the alignment goes in first.
-        // A reused layout keeps the last one unless `build_into` ran, so set it
-        // every time.
-        #[cfg(feature = "parley-0-13")]
-        layout.set_alignment(alignment, AlignmentOptions::default());
-
-        layout.break_all_lines(opts.max_width);
-
-        // parley 0.11 aligns in a pass after breaking. `Start` leaves offsets at 0
-        // (its post-break default), so that pass is skipped, which also keeps
-        // `shape()` byte-identical to the pre-wrap behavior. Other alignments
-        // shift each line's `metrics.offset`.
-        #[cfg(not(feature = "parley-0-13"))]
-        if alignment != Alignment::Start {
-            layout.align(alignment, AlignmentOptions::default());
+        // Text that can flow onto several lines gets reading leading, so a
+        // paragraph is not set as tight as a one-line label.
+        if let Some(line_height) = opts.line_height {
+            builder.push_default(StyleProperty::LineHeight(
+                parley::LineHeight::FontSizeRelative(line_height),
+            ));
+        } else if opts.max_width.is_some() && opts.wrap != WrapMode::NoWrap {
+            builder.push_default(StyleProperty::LineHeight(
+                parley::LineHeight::FontSizeRelative(PARAGRAPH_LINE_HEIGHT),
+            ));
         }
+        style(&mut builder);
+        if has_emoji {
+            let mut at = 0;
+            while let Some(range) = next_emoji_range(text, at) {
+                at = range.end;
+                builder.push(
+                    StyleProperty::FontFamily(FontFamily::List(Cow::Borrowed(&emoji_stack))),
+                    range,
+                );
+            }
+        }
+        builder.build_into(layout, text);
     }
 
-    /// The shared shaping core (SOUL §8.1). All wrap/align config flows through
-    /// here; [`shape`](Self::shape)/[`shape_with`](Self::shape_with)/
-    /// [`truncate_to_width`](Self::truncate_to_width) are thin callers.
-    fn shape_core(
+    /// Builds, breaks and aligns the pooled layout for `text`. `style` adds the
+    /// font family and per-span properties; the size, wrap mode and alignment
+    /// from `opts` are applied here, once, for every shaping entry point.
+    /// `embedded` resolves fonts against the embedded faces alone; pass it only
+    /// for text they cover ([`TextShaper::covered`]).
+    fn layout_text(
         &mut self,
         text: &str,
         opts: &ShapeOptions,
+        embedded: bool,
+        base: GenericFamily,
+        style: impl FnOnce(&mut RangedBuilder<'_, Brush>),
+    ) {
+        let mut layout = std::mem::take(&mut self.scratch_layout);
+        self.build_layout_into(&mut layout, text, opts, embedded, base, style);
+        break_and_align(&mut layout, opts.max_width, opts.align);
+        self.scratch_layout = layout;
+    }
+
+    /// Resolves font stacks and builds a uniform-face `Layout<Brush>` for `text`.
+    fn build_uniform_layout(
+        &mut self,
+        layout: &mut Layout<Brush>,
+        text: &str,
+        opts: &ShapeOptions,
         font_family: Option<&str>,
-        out: &mut ShapedText,
     ) {
         let face = opts.face;
         let embedded = font_family.is_none() && self.covered(face, text);
@@ -1208,7 +1678,7 @@ impl TextShaper {
             (false, true) => SANS_SLOT,
             (false, false) => GenericFamily::SansSerif,
         };
-        self.layout_text(text, opts, embedded, base, |builder| {
+        self.build_layout_into(layout, text, opts, embedded, base, |builder| {
             // Borrowed names: no per-call Vec/String for a named family.
             let named;
             let family = if let Some(family) = font_family {
@@ -1232,60 +1702,273 @@ impl TextShaper {
                 builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
             }
         });
-        let layout = &self.scratch_layout;
+    }
 
+    /// Takes the shaper's reusable [`ShapedText`] scratch buffer for one-shot
+    /// shape-and-rasterize callers (return via [`Self::return_scratch_shaped`]).
+    #[inline]
+    pub(crate) fn take_scratch_shaped(&mut self) -> ShapedText {
+        std::mem::take(&mut self.scratch_shaped)
+    }
+
+    /// Returns a [`ShapedText`] buffer taken with [`Self::take_scratch_shaped`].
+    #[inline]
+    pub(crate) fn return_scratch_shaped(&mut self, shaped: ShapedText) {
+        self.scratch_shaped = shaped;
+    }
+
+    /// Shapes `text` into `out` while retaining its built Parley `Layout` in
+    /// `cache`, so subsequent width-only reflows skip shaping and only re-break
+    /// lines.
+    pub(crate) fn shape_cached_into(
+        &mut self,
+        text: &str,
+        opts: &ShapeOptions,
+        cache: &mut ShapedLayout,
+        out: &mut ShapedText,
+    ) {
+        let key = LayoutKey {
+            size_bits: opts.size_px.to_bits(),
+            wrap: opts.wrap,
+            face: opts.face,
+            line_height_bits: opts.line_height.map(f32::to_bits),
+            has_max_width: opts.max_width.is_some(),
+            full_stack_only: self.full_stack_only,
+        };
+        #[cfg(not(feature = "parley-0-13"))]
+        if cache.mutated_by_justify {
+            cache.key = None;
+            cache.mutated_by_justify = false;
+        }
+        if cache.key != Some(key) {
+            self.build_uniform_layout(&mut cache.layout, text, opts, None);
+            cache.key = Some(key);
+        }
+        break_and_align(&mut cache.layout, opts.max_width, opts.align);
+        #[cfg(not(feature = "parley-0-13"))]
+        if opts.align == TextAlign::Justify {
+            cache.mutated_by_justify = true;
+        }
+        extract_shaped_layout(
+            &cache.layout,
+            opts.face.font_id(),
+            false,
+            false,
+            &mut self.font_ids,
+            &mut self.font_resources,
+            out,
+        );
+    }
+
+    /// Resolves Parley-matched single-line metrics for `(face, size_px, line_height)`.
+    fn ascii_metrics(
+        &mut self,
+        face: FontFace,
+        size_px: f32,
+        line_height: Option<f32>,
+        table: &EmbeddedAsciiFace,
+    ) -> AsciiMetrics {
+        let key = AsciiMetricsKey {
+            face: face as u8,
+            size_bits: size_px.to_bits(),
+            line_height_bits: line_height.map(f32::to_bits),
+        };
+        if let Some((k, m)) = self.last_ascii {
+            if k == key {
+                return m;
+            }
+        }
+        if let Some(&m) = ascii_metrics_cache().read().get(&key) {
+            self.last_ascii = Some((key, m));
+            return m;
+        }
+        // Seed once per process per (face, size, line_height) by probing `"A"`
+        // through Parley so line metrics and advance quantization match the
+        // active Parley version bit-for-bit.
+        let probe_opts = ShapeOptions::new(size_px)
+            .wrap(WrapMode::NoWrap)
+            .face(face)
+            .line_height(line_height);
+        let mut layout = std::mem::take(&mut self.scratch_layout);
+        self.build_uniform_layout(&mut layout, "A", &probe_opts, None);
+        break_and_align(&mut layout, None, TextAlign::Start);
+        let mut probe = ShapedText::default();
+        extract_shaped_layout(
+            &layout,
+            face.font_id(),
+            false,
+            false,
+            &mut self.font_ids,
+            &mut self.font_resources,
+            &mut probe,
+        );
+        self.scratch_layout = layout;
+
+        let scale = size_px / table.upem;
+        let a_idx = (b'A' - 0x20) as usize;
+        let raw_adv = table.advances_fu[a_idx] as f32 * scale;
+        let (round_advance, supported) = match (probe.lines.first(), probe.glyphs.first()) {
+            (Some(_), Some(g))
+                if g.glyph_id == table.glyph_ids[a_idx]
+                    && g.x_offset == 0.0
+                    && g.y_offset == 0.0 =>
+            {
+                if g.x_advance.to_bits() == raw_adv.to_bits() {
+                    (false, true)
+                } else if g.x_advance.to_bits() == raw_adv.round().to_bits() {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+            _ => (false, false),
+        };
+        let line = probe.lines.first().copied().unwrap_or_default();
+        let metrics = AsciiMetrics {
+            baseline: line.baseline,
+            top: line.top,
+            height: line.height,
+            scale,
+            round_advance,
+            supported,
+        };
+        ascii_metrics_cache().write().insert(key, metrics);
+        self.last_ascii = Some((key, metrics));
+        metrics
+    }
+
+    /// Fast path for single-line printable ASCII + `'…'` shaped in an embedded
+    /// Liberation face. Avoids Parley's BiDi/itemization/HarfRust/line-breaker
+    /// overhead and allocates nothing once `out` is warm.
+    fn try_shape_ascii(&mut self, text: &str, opts: &ShapeOptions, out: &mut ShapedText) -> bool {
+        if self.full_stack_only
+            || text.is_empty()
+            || opts.align != TextAlign::Start
+            || (opts.max_width.is_some() && opts.wrap != WrapMode::NoWrap)
+            || !opts.size_px.is_finite()
+            || opts.size_px <= 0.0
+            || self.font_resources.len() <= opts.face as usize
+        {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        if !is_ascii_or_ellipsis(bytes) {
+            return false;
+        }
+        let Some(table) = BaseFonts::get().ascii_faces[opts.face as usize].as_ref() else {
+            return false;
+        };
+        let lm = self.ascii_metrics(opts.face, opts.size_px, opts.line_height, table);
+        if !lm.supported {
+            return false;
+        }
+
+        let font = opts.face.font_id();
         out.clear();
-        out.width = layout.width();
-        out.height = layout.height();
-        out.font = opts.face.font_id();
-        let mut first_baseline: Option<f32> = None;
-        for line in layout.lines() {
-            let m = line.metrics();
-            let glyph_start = out.glyphs.len() as u32;
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    continue;
-                };
-                // Single uniform style ⇒ each GlyphRun spans its whole (line-
-                // scoped) Run, so walking the run's clusters (visual order) is
-                // exact — and because the Run is scoped to this line, wrapping
-                // never double-counts glyphs across lines. Cluster text ranges
-                // attach the source byte index to every glyph.
-                let run = glyph_run.run();
-                let font =
-                    font_id_for_data(run.font(), &mut self.font_ids, &mut self.font_resources);
-                for cluster in run.visual_clusters() {
-                    let cluster_byte = cluster.text_range().start as u32;
-                    for g in cluster.glyphs() {
-                        out.glyphs.push(ShapedGlyph {
-                            glyph_id: g.id as u16,
-                            font,
-                            x_advance: g.advance,
-                            x_offset: g.x,
-                            y_offset: g.y,
-                            cluster: cluster_byte,
-                        });
+        out.font = font;
+        let kern = table.kern_fu.as_deref();
+        let scale = lm.scale;
+        let round_adv = lm.round_advance;
+
+        let mut i = 0usize;
+        let mut pen = 0.0f32;
+        #[cfg(not(feature = "parley-0-13"))]
+        let mut trimmed_width = 0.0f32;
+        let mut prev_idx: Option<usize> = None;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            let (cur_idx, next_i) = if b < 0x80 {
+                ((b - 0x20) as usize, i + 1)
+            } else {
+                (ELLIPSIS_FAST_IDX, i + 3)
+            };
+
+            if let Some(p_idx) = prev_idx {
+                if let Some(kt) = kern {
+                    let k = kt[p_idx * ASCII_FAST_COUNT + cur_idx];
+                    if k != 0 {
+                        let base_fu = table.advances_fu[p_idx] as i32;
+                        let adj_raw = (base_fu + k as i32) as f32 * scale;
+                        let adj = if round_adv { adj_raw.round() } else { adj_raw };
+                        let last = out.glyphs.last_mut().unwrap();
+                        pen += adj - last.x_advance;
+                        last.x_advance = adj;
+                        #[cfg(not(feature = "parley-0-13"))]
+                        if p_idx != 0 {
+                            trimmed_width = pen;
+                        }
                     }
                 }
             }
-            if first_baseline.is_none() {
-                first_baseline = Some(m.baseline);
-            }
-            out.lines.push(ShapedLine {
-                x: m.offset,
-                baseline: m.baseline,
-                top: m.block_min_coord,
-                height: m.line_height,
-                glyph_start,
-                glyph_count: out.glyphs.len() as u32 - glyph_start,
+
+            let adv_raw = table.advances_fu[cur_idx] as f32 * scale;
+            let adv = if round_adv { adv_raw.round() } else { adv_raw };
+            out.glyphs.push(ShapedGlyph {
+                glyph_id: table.glyph_ids[cur_idx],
+                font,
+                x_advance: adv,
+                x_offset: 0.0,
+                y_offset: 0.0,
+                cluster: i as u32,
             });
-        }
-        out.baseline = first_baseline.unwrap_or(0.0);
-        if font_family.is_some() {
-            if let Some(glyph) = out.glyphs.first() {
-                out.font = glyph.font;
+            pen += adv;
+            #[cfg(not(feature = "parley-0-13"))]
+            if cur_idx != 0 {
+                trimmed_width = pen;
             }
+            prev_idx = Some(cur_idx);
+            i = next_i;
         }
+
+        let glyph_count = out.glyphs.len() as u32;
+        out.lines.push(ShapedLine {
+            x: 0.0,
+            baseline: lm.baseline,
+            top: lm.top,
+            height: lm.height,
+            glyph_start: 0,
+            glyph_count,
+        });
+        #[cfg(feature = "parley-0-13")]
+        {
+            out.width = pen;
+        }
+        #[cfg(not(feature = "parley-0-13"))]
+        {
+            out.width = trimmed_width;
+        }
+        out.height = lm.height;
+        out.baseline = lm.baseline;
+        true
+    }
+
+    /// The shared shaping core (SOUL §8.1). All wrap/align config flows through
+    /// here; [`shape`](Self::shape)/[`shape_with`](Self::shape_with)/
+    /// [`truncate_to_width`](Self::truncate_to_width) are thin callers.
+    fn shape_core(
+        &mut self,
+        text: &str,
+        opts: &ShapeOptions,
+        font_family: Option<&str>,
+        out: &mut ShapedText,
+    ) {
+        if font_family.is_none() && self.try_shape_ascii(text, opts, out) {
+            return;
+        }
+        let mut layout = std::mem::take(&mut self.scratch_layout);
+        self.build_uniform_layout(&mut layout, text, opts, font_family);
+        break_and_align(&mut layout, opts.max_width, opts.align);
+        extract_shaped_layout(
+            &layout,
+            opts.face.font_id(),
+            font_family.is_some(),
+            true,
+            &mut self.font_ids,
+            &mut self.font_resources,
+            out,
+        );
+        self.scratch_layout = layout;
     }
 
     /// Shapes `text` with **per-span styles** — the rich-text path (SOUL §8.1).
@@ -1495,33 +2178,77 @@ impl TextShaper {
             return false;
         }
 
-        // Cluster start offsets in logical order with the width of the text
-        // before each. Glyphs come out in visual order, which runs backwards
-        // through RTL runs, so sum advances per cluster byte offset and sort.
         let mut cuts = std::mem::take(&mut self.scratch_cuts);
-        cuts.clear();
-        cuts.extend(out.glyphs.iter().map(|g| (g.cluster, g.x_advance)));
-        cuts.sort_unstable_by_key(|c| c.0);
-        let (mut pen, mut w, mut r) = (0.0f32, 0usize, 0usize);
-        while r < cuts.len() {
-            let c = cuts[r].0;
-            let mut adv = 0.0f32;
-            while r < cuts.len() && cuts[r].0 == c {
-                adv += cuts[r].1;
-                r += 1;
-            }
-            cuts[w] = (c, pen);
-            w += 1;
-            pen += adv;
-        }
-        cuts.truncate(w);
-        // A cut at byte 0 would be the ellipsis alone, handled below.
-        cuts.retain(|c| c.0 != 0);
-
+        extract_ellipsis_cuts(out, &mut cuts);
         // The ellipsis alone: its width is reserved, and it is the answer when
         // not even one character fits beside it.
         self.shape_core(ELLIPSIS, &opts, None, out);
-        let budget = max_width - out.width;
+        let ellipsis_width = out.width;
+        self.truncate_from_cuts(text, &opts, max_width, ellipsis_width, &cuts, out);
+        self.scratch_cuts = cuts;
+        true
+    }
+
+    /// [`truncate_to_width_face_into`](Self::truncate_to_width_face_into) using
+    /// a retained [`EllipsisCuts`] cache so width-only resizes skip shaping the
+    /// full string and only shape the chosen `prefix + "…"`.
+    pub(crate) fn truncate_cached_into(
+        &mut self,
+        text: &str,
+        size_px: f32,
+        max_width: f32,
+        face: FontFace,
+        cache: &mut EllipsisCuts,
+        out: &mut ShapedText,
+    ) -> bool {
+        const ELLIPSIS: &str = "…";
+        let opts = ShapeOptions::new(size_px).wrap(WrapMode::NoWrap).face(face);
+        let size_bits = size_px.to_bits();
+        let hit = cache.valid
+            && cache.size_bits == size_bits
+            && cache.face == face
+            && cache.full_stack_only == self.full_stack_only;
+        if !hit {
+            self.shape_core(text, &opts, None, out);
+            cache.size_bits = size_bits;
+            cache.face = face;
+            cache.full_stack_only = self.full_stack_only;
+            cache.full_width = out.width;
+            cache.ellipsis_width = None;
+            cache.valid = true;
+            if text.is_empty() || cache.full_width <= max_width {
+                extract_ellipsis_cuts(out, &mut cache.cuts);
+                return false;
+            }
+            extract_ellipsis_cuts(out, &mut cache.cuts);
+        } else if text.is_empty() || cache.full_width <= max_width {
+            self.shape_core(text, &opts, None, out);
+            return false;
+        }
+
+        let ellipsis_width = match cache.ellipsis_width {
+            Some(w) => w,
+            None => {
+                self.shape_core(ELLIPSIS, &opts, None, out);
+                cache.ellipsis_width = Some(out.width);
+                out.width
+            }
+        };
+        self.truncate_from_cuts(text, &opts, max_width, ellipsis_width, &cache.cuts, out);
+        true
+    }
+
+    fn truncate_from_cuts(
+        &mut self,
+        text: &str,
+        opts: &ShapeOptions,
+        max_width: f32,
+        ellipsis_width: f32,
+        cuts: &[(u32, f32)],
+        out: &mut ShapedText,
+    ) {
+        const ELLIPSIS: &str = "…";
+        let budget = max_width - ellipsis_width;
         let mut fit = cuts.partition_point(|&(_, pen)| pen <= budget);
 
         // Verify with a real shape of `prefix + "…"`, backing off on a miss.
@@ -1532,7 +2259,7 @@ impl TextShaper {
             buf.clear();
             buf.push_str(&text[..cut]);
             buf.push_str(ELLIPSIS);
-            self.shape_core(&buf, &opts, None, out);
+            self.shape_core(&buf, opts, None, out);
             if out.width <= max_width {
                 result_fits = true;
                 break;
@@ -1540,11 +2267,9 @@ impl TextShaper {
             fit -= 1;
         }
         if !result_fits {
-            self.shape_core(ELLIPSIS, &opts, None, out);
+            self.shape_core(ELLIPSIS, opts, None, out);
         }
         self.scratch_text = buf;
-        self.scratch_cuts = cuts;
-        true
     }
 
     /// Measures `text` at `size_px` under an optional width constraint, returning
@@ -1563,8 +2288,16 @@ impl TextShaper {
     /// the atlas cannot grow, the glyph comes back with an empty rect and is *not*
     /// cached, so it draws as soon as an atlas with room is used.
     pub fn rasterize_glyph(&mut self, key: GlyphKey, atlas: &mut GlyphAtlas) -> RasterGlyph {
+        self.rasterize_glyph_checked(key, atlas).0
+    }
+
+    fn rasterize_glyph_checked(
+        &mut self,
+        key: GlyphKey,
+        atlas: &mut GlyphAtlas,
+    ) -> (RasterGlyph, bool) {
         if let Some(g) = self.glyph_cache.get(&key) {
-            return *g;
+            return (*g, true);
         }
         let (g, placed) = self.raster_glyph_into(key, atlas, true);
         // An atlas at its cap reports the placement but caches nothing, so
@@ -1573,7 +2306,134 @@ impl TextShaper {
             self.rasterized += 1;
             self.glyph_cache.insert(key, g);
         }
-        g
+        (g, placed)
+    }
+
+    /// Shapes and rasterizes a single-line run, emitting pre-scaled `(rect, atlas_uv)`
+    /// quads relative to `(0, 0)` and returning its logical `(width, height)`.
+    ///
+    /// Checks `line_paint_cache` first (zero allocations). On a miss, shapes into
+    /// `scratch_shaped`; when `cache_on_miss` is true (static build/remount paths)
+    /// and every glyph landed in `atlas`, stores the placed quads so subsequent
+    /// mounts or theme transitions skip Parley shaping and per-glyph cache lookups.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_single_line_quads<O>(
+        &mut self,
+        atlas: &mut GlyphAtlas,
+        text: &str,
+        phys_size: f32,
+        scale: f32,
+        face: FontFace,
+        cache_on_miss: bool,
+        out: &mut O,
+        mut reserve: impl FnMut(&mut O, usize),
+        mut push: impl FnMut(&mut O, [f32; 4], [f32; 4]),
+    ) -> (f32, f32) {
+        let atlas_id = atlas.id();
+        if self.line_paint_cache.atlas_id != atlas_id
+            || self.line_paint_cache.full_stack_only != self.full_stack_only
+        {
+            self.line_paint_cache.entries.clear();
+            self.line_paint_cache.atlas_id = atlas_id;
+            self.line_paint_cache.full_stack_only = self.full_stack_only;
+        }
+        let phys_bits = phys_size.to_bits();
+        let scale_bits = scale.to_bits();
+        let hash = single_line_cache_hash(text, phys_bits, scale_bits, face);
+        if let Some(entry) = self.line_paint_cache.entries.get(&hash) {
+            if entry.matches(text, phys_bits, scale_bits, face) {
+                reserve(out, entry.quads.len());
+                for quad in &entry.quads {
+                    push(out, quad.rect, quad.atlas_uv);
+                }
+                return entry.logical;
+            }
+        }
+
+        let inv = 1.0 / scale;
+        let mut shaped = std::mem::take(&mut self.scratch_shaped);
+        self.shape_core(
+            text,
+            &ShapeOptions::new(phys_size).face(face),
+            None,
+            &mut shaped,
+        );
+        let logical = (shaped.width * inv, shaped.height * inv);
+        let phys_u32 = phys_size as u32;
+        reserve(out, shaped.glyphs.len());
+        let mut pen = 0.0f32;
+
+        if cache_on_miss {
+            let mut quads = Vec::with_capacity(shaped.glyphs.len());
+            let mut all_placed = true;
+            for g in &shaped.glyphs {
+                let key = self.glyph_key_in(g.font, g.glyph_id, phys_u32);
+                let (rg, placed) = self.rasterize_glyph_checked(key, atlas);
+                all_placed &= placed;
+                if !rg.rect.is_empty() {
+                    let gx = pen + g.x_offset + rg.left as f32;
+                    let gy = shaped.baseline + g.y_offset - rg.top as f32;
+                    let rect = [
+                        gx * inv,
+                        gy * inv,
+                        rg.width as f32 * inv,
+                        rg.height as f32 * inv,
+                    ];
+                    let atlas_uv = [
+                        rg.uv_x(),
+                        rg.rect.y as f32,
+                        rg.rect.width as f32,
+                        rg.rect.height as f32,
+                    ];
+                    push(out, rect, atlas_uv);
+                    quads.push(CachedLineGlyph { rect, atlas_uv });
+                }
+                pen += g.x_advance;
+            }
+            if all_placed {
+                if self.line_paint_cache.entries.len() >= SINGLE_LINE_CACHE_LIMIT {
+                    self.line_paint_cache.entries.clear();
+                }
+                self.line_paint_cache.entries.insert(
+                    hash,
+                    CachedLinePaint {
+                        text: text.to_owned(),
+                        phys_bits,
+                        scale_bits,
+                        face,
+                        logical,
+                        quads,
+                    },
+                );
+            }
+        } else {
+            for g in &shaped.glyphs {
+                let key = self.glyph_key_in(g.font, g.glyph_id, phys_u32);
+                let rg = self.rasterize_glyph(key, atlas);
+                if !rg.rect.is_empty() {
+                    let gx = pen + g.x_offset + rg.left as f32;
+                    let gy = shaped.baseline + g.y_offset - rg.top as f32;
+                    push(
+                        out,
+                        [
+                            gx * inv,
+                            gy * inv,
+                            rg.width as f32 * inv,
+                            rg.height as f32 * inv,
+                        ],
+                        [
+                            rg.uv_x(),
+                            rg.rect.y as f32,
+                            rg.rect.width as f32,
+                            rg.rect.height as f32,
+                        ],
+                    );
+                }
+                pen += g.x_advance;
+            }
+        }
+        self.scratch_shaped = shaped;
+        logical
     }
 
     /// Rasterizes one glyph into `atlas` without reading or filling the glyph
@@ -1603,6 +2463,23 @@ impl TextShaper {
         atlas: &mut GlyphAtlas,
         allow_color: bool,
     ) -> (RasterGlyph, bool) {
+        let is_embedded = (key.font.0 as usize) < EMBEDDED_FACES.len()
+            && self.font_resources.len() > key.font.0 as usize;
+        if is_embedded {
+            let cache_key = (key.font.0, key.glyph_id, key.size_px);
+            let cache = embedded_bitmaps().read();
+            if let Some(entry) = cache.get(&cache_key) {
+                return place_coverage_bitmap(
+                    atlas,
+                    entry.left,
+                    entry.top,
+                    entry.width,
+                    entry.height,
+                    &entry.pixels,
+                );
+            }
+        }
+
         // The key's FontId selects the embedded face's bytes (index 0 — each
         // Liberation face is a single-font file). If a face ever fails to parse
         // we cache an empty glyph so we don't retry every frame.
@@ -1661,48 +2538,30 @@ impl TextShaper {
             return (RasterGlyph { rect, ..unplaced }, true);
         }
 
-        let g = if ok && !img.data.is_empty() {
-            let w = img.placement.width;
-            let h = img.placement.height;
-            // Growing keeps placed texels in place, so retrying is sound.
-            let mut slot = atlas.allocate(w, h);
-            while slot.is_none() && atlas.can_ever_fit(w, h) && atlas.grow() {
-                slot = atlas.allocate(w, h);
-            }
-            let Some(rect) = slot else {
-                return (
-                    RasterGlyph {
-                        rect: AtlasRect::default(),
-                        left: img.placement.left,
-                        top: img.placement.top,
-                        width: w,
-                        height: h,
-                        color: false,
-                    },
-                    false,
-                );
-            };
-            atlas.write_coverage(rect, &img.data);
-            RasterGlyph {
-                rect,
-                left: img.placement.left,
-                top: img.placement.top,
-                width: w,
-                height: h,
-                color: false,
-            }
+        let (left, top, w, h, data): (i32, i32, u32, u32, &[u8]) = if ok && !img.data.is_empty() {
+            (
+                img.placement.left,
+                img.placement.top,
+                img.placement.width,
+                img.placement.height,
+                &img.data,
+            )
         } else {
-            // Empty glyph (e.g. space): no coverage, zero-size rect, no atlas write.
-            RasterGlyph {
-                rect: AtlasRect::default(),
-                left: img.placement.left,
-                top: img.placement.top,
-                width: 0,
-                height: 0,
-                color: false,
-            }
+            (img.placement.left, img.placement.top, 0, 0, &[])
         };
-        (g, true)
+        if is_embedded {
+            embedded_bitmaps().write().insert(
+                (key.font.0, key.glyph_id, key.size_px),
+                CachedBitmap {
+                    left,
+                    top,
+                    width: w,
+                    height: h,
+                    pixels: data.into(),
+                },
+            );
+        }
+        place_coverage_bitmap(atlas, left, top, w, h, data)
     }
 
     /// A new shaper sharing the font setup with a copy of this one's glyph

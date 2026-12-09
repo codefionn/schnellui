@@ -617,7 +617,7 @@ pub struct App {
     hot_reload: Option<app_hot_reload::HotReloadState>,
     /// name → setter, populated by widgets/scenarios so an agent can drive state
     /// by name (SOUL §7, `--assert`/`--scenario`).
-    test_registry: HashMap<String, TestSetter>,
+    test_registry: rustc_hash::FxHashMap<String, TestSetter>,
     /// Application commands keyed by a platform-independent chord. The native
     /// host resolves winit modifiers before dispatch; headless tests can drive
     /// the same path directly.
@@ -871,6 +871,8 @@ mod tests_dropdown_placement;
 #[cfg(test)]
 mod tests_dropdown_wheel;
 #[cfg(test)]
+mod tests_explainer;
+#[cfg(test)]
 mod tests_list_row_focus;
 #[cfg(test)]
 mod tests_modal_return;
@@ -890,8 +892,6 @@ mod tests_reveal;
 mod tests_rich_links;
 #[cfg(test)]
 mod tests_spotlight;
-#[cfg(test)]
-mod tests_explainer;
 #[cfg(test)]
 mod tests_template_adapter;
 #[cfg(test)]

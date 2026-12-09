@@ -49,11 +49,18 @@ impl RetainedReactivity {
         self.subscriptions.get(id).cloned()
     }
 
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.subscriptions.is_empty()
+    }
+
     /// Takes only signal-ready widget ids.  The caller must return this vector
     /// with [`Self::return_ready`] after running user producers.
     pub(crate) fn take_ready(&mut self) -> Vec<u64> {
         let mut ready = std::mem::take(&mut self.ready);
-        self.group.drain_ready_into(&mut ready);
+        if !self.subscriptions.is_empty() {
+            self.group.drain_ready_into(&mut ready);
+        }
         ready
     }
 

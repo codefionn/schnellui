@@ -17,7 +17,7 @@ use std::hash::{Hash, Hasher};
 
 /// The authored value of a text, small enough to keep per control.
 pub(crate) fn text_bits(text: &str) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = rustc_hash::FxHasher::default();
     text.hash(&mut hasher);
     hasher.finish()
 }

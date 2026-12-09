@@ -1310,3 +1310,128 @@ fn emoji_ranges_cover_sequences_and_leave_text_alone() {
         ["\u{1F44D}\u{1F3FD}\u{1F1E9}\u{1F1EA}", "\u{2705}"]
     );
 }
+
+#[test]
+fn ascii_fast_path_matches_parley_bit_for_bit() {
+    let mut fast = TextShaper::new();
+    let mut reference = TextShaper::new();
+    reference.set_full_stack_only(true);
+
+    let all_ascii: String = (0x20u8..=0x7Eu8).map(|b| b as char).collect();
+    let samples = [
+        all_ascii.as_str(),
+        "The quick brown fox jumps over the lazy dog again",
+        "AV To We 11 F. F, LT Yo Va P. A  A A ",
+        "leading and trailing spaces   ",
+        "   ",
+        "truncated prefix…",
+        "…",
+        "Paris, Tokyo & Berlin: 60fps on battery (allegedly!)",
+    ];
+    let faces = [
+        FontFace::Sans,
+        FontFace::SansBold,
+        FontFace::SansItalic,
+        FontFace::SansBoldItalic,
+        FontFace::Mono,
+        FontFace::MonoBold,
+    ];
+    for face in faces {
+        for size_px in [12.0f32, 14.0, 16.0, 20.0] {
+            for line_height in [None, Some(1.4)] {
+                let opts = ShapeOptions::new(size_px)
+                    .wrap(WrapMode::NoWrap)
+                    .face(face)
+                    .line_height(line_height);
+                for text in samples {
+                    let a = fast.shape_with(text, &opts);
+                    let b = reference.shape_with(text, &opts);
+                    assert_eq!(
+                        a.glyphs.as_slice(),
+                        b.glyphs.as_slice(),
+                        "glyph mismatch for face={face:?} size={size_px} lh={line_height:?} text={text:?}"
+                    );
+                    assert_eq!(
+                        a.lines.as_slice(),
+                        b.lines.as_slice(),
+                        "line mismatch for face={face:?} size={size_px} lh={line_height:?} text={text:?}"
+                    );
+                    assert_eq!(
+                        a.width.to_bits(),
+                        b.width.to_bits(),
+                        "width mismatch for face={face:?} size={size_px} lh={line_height:?} text={text:?}: {} vs {}",
+                        a.width,
+                        b.width
+                    );
+                    assert_eq!(a.height.to_bits(), b.height.to_bits());
+                    assert_eq!(a.baseline.to_bits(), b.baseline.to_bits());
+                    assert_eq!(a.font, b.font);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_reflow_and_ellipsis_match_uncached_shapes() {
+    let mut shaper = TextShaper::new();
+    let paragraph = "The quick brown fox jumps over the lazy dog again. ".repeat(4);
+
+    // Cached reflow across widths and alignments matches uncached shape_with
+    // (glyph_id, font, x_advance, x_offset, y_offset, lines, width, height, baseline).
+    let mut cache = ShapedLayout::default();
+    let mut cached = ShapedText::default();
+    for align in [
+        TextAlign::Start,
+        TextAlign::Center,
+        TextAlign::End,
+        TextAlign::Justify,
+    ] {
+        for width in [120.0f32, 240.0, 180.0, 320.0] {
+            let opts = ShapeOptions::new(16.0)
+                .max_width(Some(width))
+                .wrap(WrapMode::Word)
+                .align(align);
+            shaper.shape_cached_into(&paragraph, &opts, &mut cache, &mut cached);
+            let fresh = shaper.shape_with(&paragraph, &opts);
+            assert_eq!(cached.width.to_bits(), fresh.width.to_bits());
+            assert_eq!(cached.height.to_bits(), fresh.height.to_bits());
+            assert_eq!(cached.baseline.to_bits(), fresh.baseline.to_bits());
+            assert_eq!(cached.lines.as_slice(), fresh.lines.as_slice());
+            assert_eq!(cached.glyphs.len(), fresh.glyphs.len());
+            for (g1, g2) in cached.glyphs.iter().zip(fresh.glyphs.iter()) {
+                assert_eq!(g1.glyph_id, g2.glyph_id);
+                assert_eq!(g1.font, g2.font);
+                assert_eq!(g1.x_advance.to_bits(), g2.x_advance.to_bits());
+                assert_eq!(g1.x_offset.to_bits(), g2.x_offset.to_bits());
+                assert_eq!(g1.y_offset.to_bits(), g2.y_offset.to_bits());
+            }
+        }
+    }
+
+    // Cached ellipsis truncation matches uncached truncate_to_width_face_into.
+    let mut cuts = EllipsisCuts::default();
+    let mut cut_cached = ShapedText::default();
+    let mut cut_fresh = ShapedText::default();
+    for width in [120.0f32, 260.0, 40.0, 2000.0, 180.0] {
+        let t1 = shaper.truncate_cached_into(
+            &paragraph,
+            16.0,
+            width,
+            FontFace::Sans,
+            &mut cuts,
+            &mut cut_cached,
+        );
+        let t2 = shaper.truncate_to_width_face_into(
+            &paragraph,
+            16.0,
+            width,
+            FontFace::Sans,
+            &mut cut_fresh,
+        );
+        assert_eq!(t1, t2);
+        assert_eq!(cut_cached.glyphs.as_slice(), cut_fresh.glyphs.as_slice());
+        assert_eq!(cut_cached.lines.as_slice(), cut_fresh.lines.as_slice());
+        assert_eq!(cut_cached.width.to_bits(), cut_fresh.width.to_bits());
+    }
+}

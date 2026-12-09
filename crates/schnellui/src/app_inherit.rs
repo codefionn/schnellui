@@ -180,18 +180,31 @@ impl App {
         });
 
         let previous_menu = schnellui::widgets::open_context_menu_anchor(&previous.widgets);
-        let mut stateful_nodes: Vec<_> = previous
-            .scene
-            .preorder()
-            .filter(|id| {
-                previous.scene.node(*id).is_some_and(|node| {
-                    matches!(
-                        node.kind,
-                        WidgetKind::TextInput | WidgetKind::TextArea | WidgetKind::LoadingSpinner
-                    )
-                })
-            })
-            .collect();
+        let mut stateful_nodes = Vec::new();
+        let mut authored_candidates: Vec<WidgetId> = Vec::new();
+        let mut has_dialogs = false;
+        let mut has_scrolls = false;
+        let any_authored = previous.widgets.any_authored();
+        for id in previous.scene.preorder() {
+            let Some(node) = previous.scene.node(id) else {
+                continue;
+            };
+            match node.kind {
+                WidgetKind::TextInput | WidgetKind::TextArea | WidgetKind::LoadingSpinner => {
+                    stateful_nodes.push(id);
+                }
+                WidgetKind::Dialog => {
+                    has_dialogs = true;
+                }
+                WidgetKind::Scroll => {
+                    has_scrolls = true;
+                }
+                _ if any_authored && previous.widgets.has_authored(id) => {
+                    authored_candidates.push(id);
+                }
+                _ => {}
+            }
+        }
         if let Some((focused, _)) = previous_focus {
             stateful_nodes.push(focused);
         }
@@ -204,14 +217,11 @@ impl App {
         // Controls the user changed away from their authored value, such as a
         // ticked checkbox or a moved slider, need a counterpart too. Text
         // editors are listed above already.
-        let changed_controls: Vec<_> = previous
-            .scene
-            .preorder()
-            .filter(|id| {
-                schnellui::widgets::control_changed_by_user(&previous.widgets, &previous.scene, *id)
-            })
-            .collect();
-        stateful_nodes.extend(changed_controls.iter().copied());
+        for id in authored_candidates {
+            if schnellui::widgets::control_changed_by_user(&previous.widgets, &previous.scene, id) {
+                stateful_nodes.push(id);
+            }
+        }
         let previous_drag = schnellui::widgets::content_drag_source(&previous.widgets);
         stateful_nodes.extend(previous_drag);
         let previous_scrollbar = schnellui::widgets::scrollbar_pointer_target(&previous.widgets);
@@ -238,35 +248,30 @@ impl App {
                 .chain(previous_reveal),
         );
 
-        self.inherit_dialog_geometry(previous);
-        self.inherit_scroll_offsets(previous);
+        if has_dialogs {
+            self.inherit_dialog_geometry(previous);
+        }
+        if has_scrolls {
+            self.inherit_scroll_offsets(previous);
+        } else {
+            self.laid_out = false;
+        }
 
         // An editor can temporarily lose focus to a popup or another field and
         // still regain it later. Carry every surviving retained counterpart, not
         // only the one that happened to be focused at the instant of the remount.
-        for previous_id in stateful_nodes.iter().copied() {
-            if let Some(target) = counterparts.get(previous_id) {
-                // The value first: the caret and history below ride along
-                // only when the replacement holds the same text.
-                schnellui::widgets::inherit_control_value(
-                    &self.widgets,
-                    &mut self.scene,
-                    &mut self.text,
-                    &mut self.atlas,
-                    target,
-                    &previous.widgets,
-                    &previous.scene,
-                    previous_id,
-                );
-                schnellui::widgets::inherit_remount_state(
-                    &self.widgets,
-                    &mut self.scene,
-                    target,
-                    &previous.widgets,
-                    previous_id,
-                );
-            }
-        }
+        schnellui::widgets::inherit_remount_nodes(
+            &self.widgets,
+            &mut self.scene,
+            &mut self.text,
+            &mut self.atlas,
+            &previous.widgets,
+            &previous.scene,
+            stateful_nodes
+                .iter()
+                .copied()
+                .filter_map(|previous_id| Some((previous_id, counterparts.get(previous_id)?))),
+        );
 
         // A press on a window's body took focus off its controls. When that
         // window is gone now, focus counts as having been in it.
@@ -559,6 +564,9 @@ impl App {
     /// are copied; the replacement view remains authoritative for every other
     /// layout property.
     pub(crate) fn inherit_dialog_geometry(&mut self, previous: &App) {
+        if !previous.widgets.has_dialogs() {
+            return;
+        }
         fn layer_for_panel(scene: &Scene, panel: WidgetId) -> Option<WidgetId> {
             let mut current = Some(panel);
             while let Some(id) = current {
@@ -597,6 +605,9 @@ impl App {
                 })
             })
             .collect();
+        if previous_geometry.is_empty() {
+            return;
+        }
 
         let panels: Vec<_> = self
             .scene
@@ -660,6 +671,10 @@ impl App {
     /// when they were already at the end. Final layout clamps restored values against
     /// replacement content geometry.
     pub(crate) fn inherit_scroll_offsets(&mut self, previous: &App) {
+        if !previous.widgets.has_scrolls() && !previous.scene.has_scroll_offsets() {
+            self.laid_out = false;
+            return;
+        }
         let previous_scrolls: Vec<_> = previous
             .scene
             .preorder()
@@ -670,6 +685,10 @@ impl App {
                     .is_some_and(|node| node.kind == WidgetKind::Scroll)
             })
             .collect();
+        if previous_scrolls.is_empty() {
+            self.laid_out = false;
+            return;
+        }
         let counterparts = remount::CounterpartMap::new(
             &previous.scene,
             &self.scene,

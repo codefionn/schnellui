@@ -427,19 +427,21 @@ impl AreaCache {
             }
             let (s, e) = (self.starts[i], self.line_end(i, value.len()));
             let line = &value[s..e];
-            let shaped = if wrapping {
-                shape_area_line_wrapped(shaper, line, key.phys, key.wrap, key.max_w)
-            } else {
-                shape_area_line(shaper, line, key.phys)
-            };
             let info = &mut self.lines[i];
+            let shaped = info
+                .shape
+                .get_or_insert_with(|| Box::new(ShapedText::default()));
+            if wrapping {
+                shape_area_line_wrapped_into(shaper, line, key.phys, key.wrap, key.max_w, shaped);
+            } else {
+                shape_area_line_into(shaper, line, key.phys, shaped);
+            }
             info.rows = if wrapping {
                 shaped.lines.len().max(1) as u32
             } else {
                 1
             };
             info.width = shaped.width * inv;
-            info.shape = Some(Box::new(shaped));
             info.epoch = epoch;
         }
         self.shape_dirty = false;
@@ -1077,6 +1079,37 @@ pub(crate) fn inherit_area_selection(
     previous_runtime: &crate::widgets::Runtime,
     previous_id: WidgetId,
 ) -> bool {
+    if !runtime.same_instance(previous_runtime) {
+        return previous_runtime.with(|prev_rt| {
+            let mut prev_rt = prev_rt.borrow_mut();
+            let Some(prev) = prev_rt.areas.get_mut(previous_id) else {
+                return false;
+            };
+            prev.clear_preedit();
+            runtime.with(|rt| {
+                let mut rt = rt.borrow_mut();
+                let Some(curr) = rt.areas.get_mut(id) else {
+                    return false;
+                };
+                if curr.value != prev.value {
+                    return false;
+                }
+                curr.caret = prev.caret;
+                curr.anchor = prev.anchor;
+                if !prev.secondary.is_empty() || !curr.secondary.is_empty() {
+                    curr.secondary.clone_from(&prev.secondary);
+                }
+                curr.goal_x = (curr.size_px == prev.size_px && curr.scale == prev.scale)
+                    .then_some(prev.goal_x)
+                    .flatten();
+                curr.pointer_origin = None;
+                if !prev.history.is_empty() {
+                    curr.history = std::mem::take(&mut prev.history);
+                }
+                true
+            })
+        });
+    }
     let previous = previous_runtime.with(|rt| {
         rt.borrow_mut().areas.get_mut(previous_id).map(|state| {
             // The replacement tree starts without a composition.
@@ -1144,20 +1177,52 @@ pub(crate) fn area_face() -> FontFace {
 /// Shapes one raw source line in the regular mono face — the caret/pointer
 /// mapping shape (the mono family's uniform advances make it metric-identical
 /// to the highlighted paint shape).
-fn shape_area_line(shaper: &mut TextShaper, line: &str, phys: f32) -> schnellui::text::ShapedText {
+fn shape_area_line_into(
+    shaper: &mut TextShaper,
+    line: &str,
+    phys: f32,
+    out: &mut schnellui::text::ShapedText,
+) {
     note_shape();
-    shaper.shape_with(
+    shaper.shape_into(
         line,
         &ShapeOptions::new(phys)
             .wrap(WrapMode::NoWrap)
             .face(area_face())
             .line_height(Some(AREA_LINE_HEIGHT)),
-    )
+        out,
+    );
+}
+
+fn shape_area_line(shaper: &mut TextShaper, line: &str, phys: f32) -> schnellui::text::ShapedText {
+    let mut out = schnellui::text::ShapedText::default();
+    shape_area_line_into(shaper, line, phys, &mut out);
+    out
 }
 
 /// Every source line, wrapped or not and plain or highlighted, is set at this
 /// multiple of the font size, so rows keep one stride down the whole area.
 pub(crate) const AREA_LINE_HEIGHT: f32 = 1.4;
+
+fn shape_area_line_wrapped_into(
+    shaper: &mut TextShaper,
+    line: &str,
+    phys: f32,
+    wrap: WrapMode,
+    max_width: Option<f32>,
+    out: &mut schnellui::text::ShapedText,
+) {
+    note_shape();
+    shaper.shape_into(
+        line,
+        &ShapeOptions::new(phys)
+            .max_width(max_width)
+            .wrap(wrap)
+            .face(area_face())
+            .line_height(Some(AREA_LINE_HEIGHT)),
+        out,
+    );
+}
 
 fn shape_area_line_wrapped(
     shaper: &mut TextShaper,
@@ -1166,15 +1231,9 @@ fn shape_area_line_wrapped(
     wrap: WrapMode,
     max_width: Option<f32>,
 ) -> schnellui::text::ShapedText {
-    note_shape();
-    shaper.shape_with(
-        line,
-        &ShapeOptions::new(phys)
-            .max_width(max_width)
-            .wrap(wrap)
-            .face(area_face())
-            .line_height(Some(AREA_LINE_HEIGHT)),
-    )
+    let mut out = schnellui::text::ShapedText::default();
+    shape_area_line_wrapped_into(shaper, line, phys, wrap, max_width, &mut out);
+    out
 }
 
 /// The logical inline space reserved for a line-number gutter. The widest

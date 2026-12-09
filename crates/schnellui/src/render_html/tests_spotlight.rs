@@ -563,9 +563,15 @@ fn an_explainer_dialog_is_a_spotlight_with_a_dialog_callout() {
     // Not modal by default: no pointer capture in the hole.
     assert!(!body.contains("sui-spotlight-modal"));
 
-    let modal = HtmlRenderer::new(640, 480).render_page(column().child(
-        Button::new("T").with_ref(target),
-    ).child(dialog().label("Tip").explains(target).explain_modal(true).child(Text::new("x"))));
+    let modal = HtmlRenderer::new(640, 480).render_page(
+        column().child(Button::new("T").with_ref(target)).child(
+            dialog()
+                .label("Tip")
+                .explains(target)
+                .explain_modal(true)
+                .child(Text::new("x")),
+        ),
+    );
     assert!(modal.body().contains("sui-spotlight-modal"));
     // Modal with no dim still has panes and a clear hole that take input.
     assert!(modal.body().contains("sui-spotlight-undimmed"));
@@ -610,7 +616,10 @@ fn theme_tokens_become_custom_properties_a_page_can_override() {
     ] {
         assert!(defaults.contains(token), "{token}");
     }
-    assert!(!defaults.contains("--sui-spot-hole-radius:"), "derived from --sui-radius");
+    assert!(
+        !defaults.contains("--sui-spot-hole-radius:"),
+        "derived from --sui-radius"
+    );
     let themed = Theme {
         spotlight: SpotlightStyle {
             scrim: Some(Color::rgb(200, 0, 0)),
@@ -626,16 +635,26 @@ fn theme_tokens_become_custom_properties_a_page_can_override() {
         .with_theme(themed)
         .render(column().child(Button::new("T")))
         .into_string();
-    assert!(html.contains("--sui-spot-scrim: rgb(200, 0, 0);") || html.contains("--sui-spot-scrim: #c80000;") || html.contains("--sui-spot-scrim: rgba(200,0,0,1);"), "{}", html.lines().find(|l| l.contains("--sui-spot-scrim")).unwrap_or(""));
+    assert!(
+        html.contains("--sui-spot-scrim: rgb(200, 0, 0);")
+            || html.contains("--sui-spot-scrim: #c80000;")
+            || html.contains("--sui-spot-scrim: rgba(200,0,0,1);"),
+        "{}",
+        html.lines()
+            .find(|l| l.contains("--sui-spot-scrim"))
+            .unwrap_or("")
+    );
     assert!(html.contains("--sui-spot-ring-width: 4px;"));
     assert!(html.contains("--sui-spot-hole-radius: 11px;"));
     assert!(html.contains("--sui-spot-shadow: none;"));
     // An instance override sits on the layer, over the page's.
     let target = ComponentRef::new();
     let page = HtmlRenderer::new(320, 200).render_page(
-        column()
-            .child(Button::new("T").with_ref(target))
-            .child(spotlight(target).scrim(Color::rgb(1, 2, 3)).ring_color(Color::rgb(4, 5, 6))),
+        column().child(Button::new("T").with_ref(target)).child(
+            spotlight(target)
+                .scrim(Color::rgb(1, 2, 3))
+                .ring_color(Color::rgb(4, 5, 6)),
+        ),
     );
     assert!(page.body().contains("--sui-spot-scrim:"));
     assert!(page.body().contains("--sui-spot-ring:"));
@@ -682,7 +701,10 @@ fn chromium_exempt_elements_stay_clickable_and_undimmed_over_the_dim() {
             return;
         };
         assert!(m["exempt"].as_str().unwrap().contains("Exempt"), "{m}");
-        assert!(m["plain"].as_str().unwrap().contains("sui-spotlight-pane"), "{m}");
+        assert!(
+            m["plain"].as_str().unwrap().contains("sui-spotlight-pane"),
+            "{m}"
+        );
         assert!(m["target"].as_str().unwrap().contains("Target"), "{m}");
     }
 }
@@ -716,7 +738,10 @@ fn chromium_theme_tokens_reach_the_painted_dim_and_ring() {
     let Some(m) = run_browser(&html, script) else {
         return;
     };
-    assert!(m["shadow"].as_str().unwrap().contains("rgb(200, 0, 0)"), "{m}");
+    assert!(
+        m["shadow"].as_str().unwrap().contains("rgb(200, 0, 0)"),
+        "{m}"
+    );
     assert_eq!(m["ring"], "rgb(0, 200, 0)", "{m}");
     assert_eq!(m["width"], "4px", "{m}");
     // The page's own CSS wins by setting the token.
@@ -727,5 +752,8 @@ fn chromium_theme_tokens_reach_the_painted_dim_and_ring() {
     let Some(m) = run_browser(&overridden, script) else {
         return;
     };
-    assert!(m["shadow"].as_str().unwrap().contains("rgb(0, 0, 250)"), "{m}");
+    assert!(
+        m["shadow"].as_str().unwrap().contains("rgb(0, 0, 250)"),
+        "{m}"
+    );
 }

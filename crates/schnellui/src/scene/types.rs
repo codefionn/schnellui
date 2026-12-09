@@ -16,9 +16,12 @@
 // dependency cycle (layout → scene, never the reverse).
 
 use std::borrow::Cow;
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::{HashMap, VecDeque};
+use std::mem::ManuallyDrop;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, ThreadId};
 
 use smallvec::SmallVec;
 
@@ -469,12 +472,72 @@ impl ImageCacheKey {
 /// the union of changed texels is retained for a sub-rectangle GPU upload. The
 /// renderer therefore moves bytes proportional to changed image regions rather
 /// than re-uploading the whole atlas.
-#[derive(Clone, Debug)]
+/// Holds a `!Send` value inside a `Send` container by enforcing that it is only
+/// accessed or dropped on the thread that created it (SOUL §3.1).
+struct ThreadBound<T> {
+    thread: ThreadId,
+    value: ManuallyDrop<T>,
+}
+
+// SAFETY: `value` is only dereferenced or dropped on `self.thread`.
+unsafe impl<T> Send for ThreadBound<T> {}
+
+impl<T> ThreadBound<T> {
+    #[inline]
+    fn new(value: T) -> Self {
+        Self {
+            thread: thread::current().id(),
+            value: ManuallyDrop::new(value),
+        }
+    }
+
+    #[inline]
+    fn get(&self) -> &T {
+        assert_eq!(
+            thread::current().id(),
+            self.thread,
+            "deferred shared image frame accessed from a thread other than its creator"
+        );
+        &self.value
+    }
+}
+
+impl<T> Drop for ThreadBound<T> {
+    fn drop(&mut self) {
+        if thread::current().id() == self.thread {
+            // SAFETY: running on the creating thread and `drop` executes once.
+            unsafe {
+                ManuallyDrop::drop(&mut self.value);
+            }
+        }
+    }
+}
+
+struct PendingImageWrite {
+    rect: TexelRect,
+    pixels: ThreadBound<Rc<[u8]>>,
+    src_width: u32,
+}
+
+#[inline]
+fn texel_contains(outer: TexelRect, inner: TexelRect) -> bool {
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && outer.x.saturating_add(outer.width) >= inner.x.saturating_add(inner.width)
+        && outer.y.saturating_add(outer.height) >= inner.y.saturating_add(inner.height)
+}
+
 pub struct ImageAtlas {
     width: u32,
     height: u32,
-    /// RGBA8, row-major, `width * height * 4` bytes.
-    pixels: Vec<u8>,
+    /// RGBA8, row-major, `width * height * 4` bytes. Wrapped in `UnsafeCell`
+    /// only so [`ImageAtlas::pixels`] can lazily materialize a deferred
+    /// [`PendingImageWrite`] in place without reallocating or aliasing.
+    pixels: UnsafeCell<Vec<u8>>,
+    /// Deferred shared-buffer write (e.g. a streamed browser frame). Kept out
+    /// of `pixels` until a caller reads `pixels()` or another write needs the
+    /// CPU mirror synchronized; GPU sub-rect uploads can read straight from it.
+    pending: RefCell<Option<PendingImageWrite>>,
     /// bumped on every pixel write; the renderer's staleness check (SOUL §3.2).
     revision: u64,
     /// Union of pixel writes since the renderer last synchronized this atlas.
@@ -486,7 +549,7 @@ pub struct ImageAtlas {
     id: u64,
     /// Recent `(revision, rect)` writes for per-renderer deltas, bounded to
     /// [`Self::WRITE_LOG_CAP`]. Unlike `dirty` it is never consumed.
-    write_log: Vec<(u64, TexelRect)>,
+    write_log: VecDeque<(u64, TexelRect)>,
     /// Revisions at or below this are not covered by `write_log` (a grow or an
     /// evicted entry): a consumer that old needs a full upload.
     log_floor: u64,
@@ -501,6 +564,40 @@ pub struct ImageAtlas {
     /// Allocation takes from here before it opens new shelf space, so a widget
     /// that remounts with an image of the same size reuses its old region.
     free: Vec<TexelRect>,
+}
+
+impl Clone for ImageAtlas {
+    fn clone(&self) -> Self {
+        let pixels = self.pixels().to_vec();
+        Self {
+            width: self.width,
+            height: self.height,
+            pixels: UnsafeCell::new(pixels),
+            pending: RefCell::new(None),
+            revision: self.revision,
+            dirty: Cell::new(self.dirty.get()),
+            id: self.id,
+            write_log: self.write_log.clone(),
+            log_floor: self.log_floor,
+            shelf_x: self.shelf_x,
+            shelf_y: self.shelf_y,
+            shelf_h: self.shelf_h,
+            cached: self.cached.clone(),
+            free: self.free.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ImageAtlas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageAtlas")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("revision", &self.revision)
+            .field("id", &self.id)
+            .field("has_pending", &self.pending.borrow().is_some())
+            .finish()
+    }
 }
 
 static NEXT_IMAGE_ATLAS_ID: AtomicU64 = AtomicU64::new(1);
@@ -549,11 +646,12 @@ impl ImageAtlas {
         ImageAtlas {
             width: 0,
             height: 0,
-            pixels: Vec::new(),
+            pixels: UnsafeCell::new(Vec::new()),
+            pending: RefCell::new(None),
             revision: 0,
             dirty: Cell::new(None),
             id: NEXT_IMAGE_ATLAS_ID.fetch_add(1, Ordering::Relaxed),
-            write_log: Vec::new(),
+            write_log: VecDeque::new(),
             log_floor: 0,
             shelf_x: 0,
             shelf_y: 0,
@@ -573,9 +671,54 @@ impl ImageAtlas {
     pub fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
     }
+
+    /// Applies any deferred shared write into the CPU backing buffer in place.
+    /// Once drained, `pending` is `None`, so repeated `&self` reads never mutate.
+    fn materialize_pending(&self) {
+        let Some(pending) = self.pending.borrow_mut().take() else {
+            return;
+        };
+        let rgba: &[u8] = pending.pixels.get();
+        let rect = pending.rect;
+        let src_stride = pending.src_width as usize * 4;
+        let row_bytes = rect.width as usize * 4;
+        let stride = self.width as usize * 4;
+        // SAFETY: `ImageAtlas` is `!Sync`; no `&[u8]` from `pixels()` can exist
+        // while `pending` is `Some` because `pending` is only set via `&mut self`
+        // and cleared here before returning any slice. We overwrite existing
+        // bytes in place without reallocating.
+        let dst_buf = unsafe { &mut *self.pixels.get() };
+        for row in 0..rect.height as usize {
+            let dst = (rect.y as usize + row) * stride + rect.x as usize * 4;
+            let src = row * src_stride;
+            dst_buf[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
+        }
+    }
+
+    /// Calls `f` with the tightly-packed RGBA bytes of a pending deferred write
+    /// when it matches `rect` exactly, letting GPU uploaders skip materializing
+    /// into the strided CPU atlas mirror. Returns `false` if no matching pending
+    /// write exists.
+    pub(crate) fn with_pending_write(&self, rect: TexelRect, f: impl FnOnce(&[u8])) -> bool {
+        let borrow = self.pending.borrow();
+        let Some(pending) = borrow.as_ref() else {
+            return false;
+        };
+        if pending.rect != rect || pending.src_width != rect.width {
+            return false;
+        }
+        let byte_len = rect.width as usize * rect.height as usize * 4;
+        let rgba = &pending.pixels.get()[..byte_len];
+        f(rgba);
+        true
+    }
+
     /// The raw RGBA8 buffer (row-major, `width * height * 4` bytes).
     pub fn pixels(&self) -> &[u8] {
-        &self.pixels
+        self.materialize_pending();
+        // SAFETY: `pending` is now `None`, so no further interior mutation can
+        // happen until the next `&mut self` method.
+        unsafe { &*self.pixels.get() }
     }
     /// The write revision — bumped on every insert (including the grow-copy). The
     /// renderer re-uploads when this differs from its GPU copy's revision.
@@ -615,9 +758,11 @@ impl ImageAtlas {
                 .reserve_exact(Self::WRITE_LOG_CAP - self.write_log.len());
         }
         if self.write_log.len() == Self::WRITE_LOG_CAP {
-            self.log_floor = self.write_log.remove(0).0;
+            if let Some((rev, _)) = self.write_log.pop_front() {
+                self.log_floor = rev;
+            }
         }
-        self.write_log.push((self.revision, rect));
+        self.write_log.push_back((self.revision, rect));
     }
 
     /// Consumes the union of changed texels since the prior GPU synchronization.
@@ -714,12 +859,14 @@ impl ImageAtlas {
             }
         };
         // copy rows into the strided backing store
+        self.materialize_pending();
         let stride = self.width as usize * 4;
         let row_bytes = w as usize * 4;
+        let pixels = self.pixels.get_mut();
         for row in 0..h as usize {
             let dst = (rect.y as usize + row) * stride + rect.x as usize * 4;
             let src = row * row_bytes;
-            self.pixels[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
+            pixels[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
         }
         self.revision += 1;
         self.mark_dirty(rect);
@@ -773,12 +920,56 @@ impl ImageAtlas {
         if rgba.len() < (rect.height as usize - 1) * src_stride + row_bytes {
             return false;
         }
+        self.materialize_pending();
         let stride = self.width as usize * 4;
+        let pixels = self.pixels.get_mut();
         for row in 0..rect.height as usize {
             let dst = (rect.y as usize + row) * stride + rect.x as usize * 4;
             let src = row * src_stride;
-            self.pixels[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
+            pixels[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
         }
+        self.revision += 1;
+        self.mark_dirty(rect);
+        self.log_write(rect);
+        true
+    }
+
+    /// Deferred counterpart of [`ImageAtlas::write_rect_strided`] for shared
+    /// immutable RGBA frames (e.g. streamed browser frames). Retains `rgba`
+    /// without copying into the strided CPU mirror until a CPU consumer reads
+    /// [`ImageAtlas::pixels`] or another atlas write needs synchronization.
+    pub(crate) fn write_rect_shared(
+        &mut self,
+        rect: TexelRect,
+        rgba: Rc<[u8]>,
+        src_width: u32,
+    ) -> bool {
+        if rect.width == 0 || rect.height == 0 || src_width < rect.width {
+            return false;
+        }
+        if rect.x.saturating_add(rect.width) > self.width
+            || rect.y.saturating_add(rect.height) > self.height
+        {
+            return false;
+        }
+        let src_stride = src_width as usize * 4;
+        let row_bytes = rect.width as usize * 4;
+        if rgba.len() < (rect.height as usize - 1) * src_stride + row_bytes {
+            return false;
+        }
+        let needs_flush = self
+            .pending
+            .get_mut()
+            .as_ref()
+            .is_some_and(|old| !texel_contains(rect, old.rect));
+        if needs_flush {
+            self.materialize_pending();
+        }
+        *self.pending.get_mut() = Some(PendingImageWrite {
+            rect,
+            pixels: ThreadBound::new(rgba),
+            src_width,
+        });
         self.revision += 1;
         self.mark_dirty(rect);
         self.log_write(rect);
@@ -798,11 +989,22 @@ impl ImageAtlas {
         {
             return;
         }
+        if self
+            .pending
+            .get_mut()
+            .as_ref()
+            .is_some_and(|pending| texel_contains(rect, pending.rect))
+        {
+            *self.pending.get_mut() = None;
+        } else {
+            self.materialize_pending();
+        }
         let stride = self.width as usize * 4;
         let row_bytes = rect.width as usize * 4;
+        let pixels = self.pixels.get_mut();
         for row in 0..rect.height as usize {
             let at = (rect.y as usize + row) * stride + rect.x as usize * 4;
-            self.pixels[at..at + row_bytes].fill(0);
+            pixels[at..at + row_bytes].fill(0);
         }
         self.revision += 1;
         self.mark_dirty(rect);
@@ -924,16 +1126,18 @@ impl ImageAtlas {
                 return false;
             }
         }
+        self.materialize_pending();
         let mut pixels = vec![0u8; (nw as usize) * (nh as usize) * 4];
         // re-stride the old content (top-left anchored, so texel rects stay valid)
         let old_stride = self.width as usize * 4;
         let new_stride = nw as usize * 4;
+        let old_pixels = self.pixels.get_mut();
         for row in 0..self.height as usize {
             let src = row * old_stride;
             let dst = row * new_stride;
-            pixels[dst..dst + old_stride].copy_from_slice(&self.pixels[src..src + old_stride]);
+            pixels[dst..dst + old_stride].copy_from_slice(&old_pixels[src..src + old_stride]);
         }
-        self.pixels = pixels;
+        *old_pixels = pixels;
         self.width = nw;
         self.height = nh;
         self.revision += 1;

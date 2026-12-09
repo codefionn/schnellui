@@ -174,7 +174,7 @@ impl App {
         let (width, height) = (self.size.width as u32, self.size.height as u32);
         let mut replacement = if self.atlas.has_headroom() {
             let text = std::mem::replace(&mut self.text, TextShaper::detached());
-            let atlas = std::mem::replace(&mut self.atlas, GlyphAtlas::new(1, 1));
+            let atlas = std::mem::replace(&mut self.atlas, GlyphAtlas::detached());
             App::new_with_engine(width, height, Context::new(), text, atlas)
         } else {
             App::new(width, height)

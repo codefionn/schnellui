@@ -10,8 +10,8 @@ use schnellui::scene::Size;
 use schnellui::template::{
     Align, ButtonAppearance, ButtonProps, CheckboxProps, ComponentKind, ComponentProps,
     ComponentRef, ContainerKind, ContainerProps, EdgeInsets, FlexChild, Justify, ResponsiveQuery,
-    ResponsiveTarget, Role, SliderProps, SpotlightPlacement, SpotlightProps, SpotlightStyle, TemplateRenderer,
-    TextAlign, TextContent, TextInputProps, TextProps, WrapMode,
+    ResponsiveTarget, Role, SliderProps, SpotlightPlacement, SpotlightProps, SpotlightStyle,
+    TemplateRenderer, TextAlign, TextContent, TextInputProps, TextProps, WrapMode,
 };
 
 use super::ops::{kind, prop, THEME_DARK, THEME_LIGHT};

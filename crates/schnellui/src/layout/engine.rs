@@ -25,6 +25,13 @@ struct Placed {
     inset: [f32; 4],
 }
 
+/// Intrinsic-size provider for a content leaf: either a fixed `Copy` size
+/// (no heap closure) or a boxed closure for dynamic/stateful leaves.
+enum Measure {
+    Fixed(Size),
+    Fn(MeasureFn),
+}
+
 pub struct LayoutEngine {
     taffy: taffy::TaffyTree<WidgetId>,
     /// The window box offered to the last whole-tree pass. Anchored popups
@@ -35,7 +42,7 @@ pub struct LayoutEngine {
     /// Per-child flex factors (SOUL §8.1) — folded into the node's Taffy style
     /// after its container/leaf base, so only explicitly-set fields override.
     flexes: SecondaryMap<WidgetId, FlexChild>,
-    measures: SecondaryMap<WidgetId, MeasureFn>,
+    measures: SecondaryMap<WidgetId, Measure>,
     /// Content leaves whose width should fill the parent's content box (SOUL §8.1) —
     /// set for *wrapping* text so Taffy hands the leaf a **definite** available width
     /// and it wraps to the line box instead of sizing to its unwrapped max-content.
@@ -209,6 +216,116 @@ impl LayoutEngine {
         self.flexes.get(id).copied().unwrap_or_default()
     }
 
+    /// Updates the height of a virtual list's trailing spacer in place without
+    /// running Taffy when the enclosing scroll viewport already has a fixed
+    /// height and stays strictly overflowing on both sides of the change.
+    ///
+    /// Returns `true` when updated in place (so the caller can skip a full
+    /// layout pass); returns `false` without mutating when any precondition
+    /// fails and a normal Taffy pass is required.
+    pub(crate) fn try_resize_tail_spacer_in_place(
+        &mut self,
+        scene: &mut Scene,
+        scroll: WidgetId,
+        content: WidgetId,
+        after: WidgetId,
+        new_height: f32,
+    ) -> bool {
+        let new_height = new_height.max(0.0);
+        let Some(scroll_style) = self.styles.get(scroll).copied() else {
+            return false;
+        };
+        if scroll_style.height.is_none() && scroll_style.fixed_size.is_none() {
+            return false;
+        }
+        let Some(content_style) = self.styles.get(content).copied() else {
+            return false;
+        };
+        if content_style.height.is_some()
+            || content_style.fixed_size.is_some()
+            || content_style.min_height.is_some()
+        {
+            return false;
+        }
+        let Some(scroll_node) = scene.node(scroll) else {
+            return false;
+        };
+        if scroll_node.children.as_slice() != [content] {
+            return false;
+        }
+        let Some(content_node) = scene.node(content) else {
+            return false;
+        };
+        if content_node.children.last().copied() != Some(after) {
+            return false;
+        }
+        let (Some(scroll_box), Some(content_box), Some(after_box)) = (
+            scene.layout(scroll).copied(),
+            scene.layout(content).copied(),
+            scene.layout(after).copied(),
+        ) else {
+            return false;
+        };
+        if (content_box.rect.bottom() - after_box.rect.bottom()).abs() > 0.01 {
+            return false;
+        }
+        let delta = new_height - after_box.rect.height;
+        let old_content_h = content_box.rect.height;
+        let new_content_h = old_content_h + delta;
+        // Both before and after must strictly overflow the viewport so the
+        // scrollbar gutter never toggles and the viewport box never moves.
+        if old_content_h - scroll_box.rect.height < SUB_PIXEL_OVERFLOW
+            || new_content_h - scroll_box.rect.height < SUB_PIXEL_OVERFLOW
+        {
+            return false;
+        }
+        let Some(&t_after) = self.map.get(after) else {
+            return false;
+        };
+        if !self.placed.contains_key(after) || !self.placed.contains_key(content) {
+            return false;
+        }
+
+        // Keep ContainerStyle, Taffy style, and Placed caches in sync so any
+        // subsequent full layout produces the exact same geometry.
+        let mut after_style = self
+            .styles
+            .get(after)
+            .copied()
+            .unwrap_or_else(|| ContainerStyle::new(Container::Column));
+        after_style.height = Some(new_height);
+        self.styles.insert(after, after_style);
+        let taffy_style = self.build_style(scene, after);
+        let _ = self.taffy.set_style(t_after, taffy_style);
+        if !self.touched.contains(&after) {
+            self.touched.push(after);
+        }
+
+        if delta.abs() <= f32::EPSILON {
+            return true;
+        }
+
+        if let Some(p) = self.placed.get_mut(after) {
+            p.size[1] = new_height;
+        }
+        if let Some(p) = self.placed.get_mut(content) {
+            p.size[1] = new_content_h;
+        }
+        let mut next_after = after_box;
+        next_after.rect.height = new_height;
+        next_after.content.height = (after_box.content.height + delta).max(0.0);
+        let mut next_content = content_box;
+        next_content.rect.height = new_content_h;
+        next_content.content.height = (content_box.content.height + delta).max(0.0);
+        let geom_was_empty = scene.geometry_changed().is_empty();
+        scene.set_layout(after, next_after);
+        scene.set_layout(content, next_content);
+        if geom_was_empty {
+            scene.clear_geometry_changed();
+        }
+        true
+    }
+
     /// Registers/overwrites a node's per-child flex factors (SOUL §8.1) — its
     /// responsive share of the flex parent's main axis. Applies to containers and
     /// content leaves alike; only the [`FlexChild`] fields that are `Some` override
@@ -228,7 +345,14 @@ impl LayoutEngine {
     /// only needs a Taffy cache invalidation (this node + its ancestors) — the
     /// *layout-dirty* channel: the next `compute` re-measures the minimal region.
     pub fn set_measure(&mut self, id: WidgetId, measure: MeasureFn) {
-        self.measures.insert(id, measure);
+        self.measures.insert(id, Measure::Fn(measure));
+        self.invalidate(id);
+    }
+
+    /// Registers an invariant intrinsic size for a content leaf without boxing a
+    /// closure (SOUL §8.1).
+    pub fn set_fixed_measure(&mut self, id: WidgetId, size: Size) {
+        self.measures.insert(id, Measure::Fixed(size));
         self.invalidate(id);
     }
 
@@ -251,20 +375,50 @@ impl LayoutEngine {
         // Parent-first: Taffy detaches a removed node's children in one step, so
         // removing their entries afterwards never searches a parent's child list.
         // Only the branch root is unlinked from a surviving parent.
+        let has_styles = !self.styles.is_empty();
+        let has_gutters = !self.gutters.is_empty();
+        let has_flexes = !self.flexes.is_empty();
+        let has_measures = !self.measures.is_empty();
+        let has_fills = !self.fills.is_empty();
+        let has_width_aware = !self.width_aware.is_empty();
+        let has_placed = !self.placed.is_empty();
+        let has_path = !self.path.is_empty();
+        let has_responsive = !self.responsive.is_empty();
+        let has_responsive_visible = !self.responsive_visible.is_empty();
         for &id in nodes {
             if let Some(node) = self.map.remove(id) {
                 let _ = self.taffy.remove(node);
             }
-            self.styles.remove(id);
-            self.gutters.remove(id);
-            self.flexes.remove(id);
-            self.measures.remove(id);
-            self.fills.remove(id);
-            self.width_aware.remove(id);
-            self.placed.remove(id);
-            self.path.remove(id);
-            self.responsive.remove(id);
-            self.responsive_visible.remove(id);
+            if has_styles {
+                self.styles.remove(id);
+            }
+            if has_gutters {
+                self.gutters.remove(id);
+            }
+            if has_flexes {
+                self.flexes.remove(id);
+            }
+            if has_measures {
+                self.measures.remove(id);
+            }
+            if has_fills {
+                self.fills.remove(id);
+            }
+            if has_width_aware {
+                self.width_aware.remove(id);
+            }
+            if has_placed {
+                self.placed.remove(id);
+            }
+            if has_path {
+                self.path.remove(id);
+            }
+            if has_responsive {
+                self.responsive.remove(id);
+            }
+            if has_responsive_visible {
+                self.responsive_visible.remove(id);
+            }
         }
         // `scratch` and `responsive_scratch` are cleared before every use, so only
         // `touched` can hold removed ids; a removed node has no map entry left.
@@ -411,8 +565,9 @@ impl LayoutEngine {
         }
         for &id in &order {
             let node = scene.node(id).expect("sync_node: id must be live");
-            kids.clear();
-            if node.kind != WidgetKind::RichText {
+            let t = self.map[id];
+            if !node.children.is_empty() && node.kind != WidgetKind::RichText {
+                kids.clear();
                 // A node placed by hand never got a Taffy node.
                 kids.extend(
                     node.children
@@ -420,8 +575,10 @@ impl LayoutEngine {
                         .filter(|c| !scene.is_placed_by_hand(**c))
                         .map(|c| self.map[*c]),
                 );
+                let _ = self.taffy.set_children(t, &kids);
+            } else if taffy::TraversePartialTree::child_count(&self.taffy, t) > 0 {
+                let _ = self.taffy.set_children(t, &[]);
             }
-            let _ = self.taffy.set_children(self.map[id], &kids);
             self.touched.push(id);
         }
         let t = self.map[root];
@@ -463,7 +620,7 @@ impl LayoutEngine {
         // intrinsic size during compute. A *width-filling* leaf (wrapping text,
         // SOUL §8.1) instead takes 100% of the parent content width so the measure
         // pass is offered a definite width to wrap against; its height stays auto.
-        if !kind.is_container() && self.fills.contains_key(id) {
+        if !kind.is_container() && !self.fills.is_empty() && self.fills.contains_key(id) {
             s.size.width = percent(1.0_f32);
         }
 
@@ -476,8 +633,9 @@ impl LayoutEngine {
         // top-left corner however the stack aligns. Unpinned, Taffy places the
         // child at its own size by the stack's `justify` (horizontal) and `align`
         // (vertical).
-        let anchored = self.styles.get(id).is_some_and(|st| st.anchor.is_some());
-        if parent_kind == Some(WidgetKind::Stack) && !anchored {
+        if parent_kind == Some(WidgetKind::Stack)
+            && !self.styles.get(id).is_some_and(|st| st.anchor.is_some())
+        {
             let (justify, align) = node
                 .parent
                 .and_then(|p| self.styles.get(p))
@@ -505,11 +663,15 @@ impl LayoutEngine {
         // Per-child flex factors last (SOUL §8.1): only set fields override the
         // base style above, so e.g. a Spacer's built-in grow survives an empty
         // FlexChild while an explicit `grow` re-weights it.
-        if let Some(flex) = self.flexes.get(id) {
-            apply_flex(&mut s, flex);
+        if !self.flexes.is_empty() {
+            if let Some(flex) = self.flexes.get(id) {
+                apply_flex(&mut s, flex);
+            }
         }
 
-        if self.responsive_visible.get(id).copied() == Some(false) {
+        if !self.responsive_visible.is_empty()
+            && self.responsive_visible.get(id).copied() == Some(false)
+        {
             s.display = taffy::Display::None;
         }
 
@@ -727,9 +889,16 @@ impl LayoutEngine {
                                 };
                                 let out = measurer
                                     .as_mut()
-                                    .filter(|_| width_aware.contains_key(wid))
+                                    .filter(|_| {
+                                        !width_aware.is_empty() && width_aware.contains_key(wid)
+                                    })
                                     .and_then(|m| m(wid, avail))
-                                    .or_else(|| measures.get_mut(wid).map(|m| m(avail)));
+                                    .or_else(|| {
+                                        measures.get_mut(wid).map(|m| match m {
+                                            Measure::Fixed(sz) => *sz,
+                                            Measure::Fn(f) => f(avail),
+                                        })
+                                    });
                                 match out {
                                     Some(s) => taffy::Size {
                                         width: on_grid(s.width),

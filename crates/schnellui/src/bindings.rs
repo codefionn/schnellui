@@ -7,7 +7,7 @@
 //! number registered (SOUL §1, the same mechanism as the widgets' dynamic slots).
 
 use schnellui::scene::{Color, Scene, WidgetId};
-use schnellui::signal::{Subscription, SubscriptionGroup};
+use schnellui::signal::{Subscription, SubscriptionGroup, TrackBatch};
 use slotmap::{Key, KeyData, SecondaryMap, SlotMap};
 
 slotmap::new_key_type! {
@@ -110,14 +110,22 @@ impl PaintBindings {
     /// colour. `set_color` compares before writing, so an unchanged colour stays
     /// clean. Must run after the signal graph has been flushed.
     pub(crate) fn run(&mut self, scene: &mut Scene) {
+        if self.entries.is_empty() {
+            return;
+        }
         self.group.drain_ready_into(&mut self.ready);
         self.ready.append(&mut self.forced);
+        if self.ready.is_empty() {
+            return;
+        }
+        let mut batch = TrackBatch::new();
         for i in 0..self.ready.len() {
             let key = PaintKey::from(KeyData::from_ffi(self.ready[i]));
             let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
             if scene.node(entry.node).is_none() {
+                batch.finish();
                 if let Some(entry) = self.entries.remove(key) {
                     if self.by_node.get(entry.node) == Some(&key) {
                         self.by_node.remove(entry.node);
@@ -127,10 +135,11 @@ impl PaintBindings {
                 continue;
             }
             // Re-tracking also re-arms the subscription for the next change.
-            let color = entry.subscription.track(|| (entry.eval)());
+            let color = batch.track(&entry.subscription, || (entry.eval)());
             entry.last = Some(color);
             scene.set_color(entry.node, color);
         }
+        batch.finish();
         self.ready.clear();
     }
 

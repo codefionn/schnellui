@@ -636,5 +636,8 @@ fn the_derived_scrim_is_black_on_a_dark_theme_and_the_text_colour_on_a_light_one
     assert_eq!(dark, Color::rgba(0, 0, 0, 150));
     let light = crate::theme::LIGHT;
     let scrim = SpotlightStyle::AUTO.resolve(light).scrim;
-    assert_eq!(scrim, Color::rgba(light.text.r, light.text.g, light.text.b, 150));
+    assert_eq!(
+        scrim,
+        Color::rgba(light.text.r, light.text.g, light.text.b, 150)
+    );
 }

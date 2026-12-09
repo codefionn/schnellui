@@ -91,57 +91,137 @@ pub fn emit_wrapped_paint(
         };
         // Resolve the scoped theme before mutably borrowing the widget runtime
         // below; `theme_for` reads the same registry.
-        let text_color = theme_for(runtime, id).text;
-        // `Some(scale)` when the paint was emitted again; `label` then holds
-        // the whole text when the ellipsis cut it.
+        let theme = theme_for(runtime, id);
+        let text_color = theme.text;
+        let tip_ink = tooltip_ink(&theme);
+        // `Some((scale, preserved_tooltip))` when the paint was emitted again;
+        // `label` holds the whole text when the ellipsis cut it and its tooltip
+        // still needs to be created.
         let mut label = std::mem::take(&mut label_scratch);
         label.clear();
         let emitted = runtime.with(|rt| {
             let mut rt = rt.borrow_mut();
-            let tl = rt.text_layouts.get_mut(id)?;
-            if !tl.dirty && tl.last_emit == Some(rect) {
+            let was_dirty = rt.text_layouts.get(id)?.dirty;
+            let skip = {
+                let tl = rt.text_layouts.get(id)?;
+                !tl.dirty && tl.last_emit == Some(rect)
+            };
+            if skip {
                 return None; // box and text unchanged ⇒ nothing to re-emit
             }
-            let phys = phys_size_px(tl.size_px, tl.scale) as u32;
-            let scale = tl.scale;
-            // Shape at the laid-out box width (the wrap width the measure pass used).
-            // The measure pass usually left this width's shape in the layout.
-            let shaped = tl.shape(shaper, rect.width);
-            let pd = scene.paint_mut(id);
-            pd.primitives.clear();
-            rasterize_lines_and_push(
-                pd,
-                shaper,
-                atlas,
-                shaped,
-                phys,
-                text_color,
-                scale,
-                Point {
-                    x: rect.x,
-                    y: rect.y,
-                },
-            );
+            let (phys, scale, keep_tooltip) = {
+                let tl = rt.text_layouts.get_mut(id)?;
+                let phys = phys_size_px(tl.size_px, tl.scale) as u32;
+                let scale = tl.scale;
+                // Shape at the laid-out box width (the wrap width the measure pass used).
+                // The measure pass usually left this width's shape in the layout.
+                let _ = tl.shape(shaper, rect.width);
+                let keep = tl.ellipsis && tl.truncated && !was_dirty;
+                (phys, scale, keep)
+            };
+            let existing_tooltip = keep_tooltip
+                .then(|| {
+                    let tooltip = rt.hover_tooltips.get(id).copied()?;
+                    let same_label = rt
+                        .tooltip_labels
+                        .get(id)
+                        .is_some_and(|l| l == &rt.text_layouts[id].text);
+                    if !same_label
+                        || tooltip.background_color != theme.text
+                        || tooltip.text_color != tip_ink
+                    {
+                        return None;
+                    }
+                    let len = scene.paint(id)?.primitives.len();
+                    let valid = tooltip.base_primitive_end <= len
+                        && tooltip.background >= tooltip.base_primitive_end
+                        && tooltip.background < len
+                        && tooltip.glyph_start > tooltip.background
+                        && tooltip.glyph_start <= tooltip.glyph_end
+                        && tooltip.glyph_end <= len;
+                    valid.then_some(tooltip)
+                })
+                .flatten();
+
+            let preserved_tooltip = if let Some(mut tooltip) = existing_tooltip {
+                // Keep the already-shaped, already-rasterized hover tooltip in
+                // place and splice only the truncated label's base glyphs.
+                let mut scratch = std::mem::take(&mut rt.wrapped_paint_scratch);
+                scratch.primitives.clear();
+                let shaped = &rt.text_layouts[id].shaped;
+                rasterize_lines_and_push(
+                    &mut scratch,
+                    shaper,
+                    atlas,
+                    shaped,
+                    phys,
+                    text_color,
+                    scale,
+                    Point {
+                        x: rect.x,
+                        y: rect.y,
+                    },
+                );
+                let new_base_end = scratch.primitives.len();
+                let old_base_end = tooltip.base_primitive_end;
+                let pd = scene.paint_mut(id);
+                pd.primitives
+                    .splice(..old_base_end, scratch.primitives.drain(..));
+                rt.wrapped_paint_scratch = scratch;
+                let remap = |index: usize| index - old_base_end + new_base_end;
+                tooltip.base_primitive_end = new_base_end;
+                tooltip.background = remap(tooltip.background);
+                tooltip.glyph_start = remap(tooltip.glyph_start);
+                tooltip.glyph_end = remap(tooltip.glyph_end);
+                rt.hover_tooltips.insert(id, tooltip);
+                true
+            } else {
+                let shaped = &rt.text_layouts[id].shaped;
+                let pd = scene.paint_mut(id);
+                pd.primitives.clear();
+                pd.primitives.reserve(shaped.glyphs.len());
+                rasterize_lines_and_push(
+                    pd,
+                    shaper,
+                    atlas,
+                    shaped,
+                    phys,
+                    text_color,
+                    scale,
+                    Point {
+                        x: rect.x,
+                        y: rect.y,
+                    },
+                );
+                false
+            };
+
+            let tl = rt.text_layouts.get_mut(id)?;
             tl.last_emit = Some(rect);
             tl.dirty = false;
-            if tl.ellipsis && tl.truncated {
+            if !preserved_tooltip && tl.ellipsis && tl.truncated {
                 label.push_str(&tl.text);
             }
             scene.mark_dirty(id, DirtyFlags::PAINT);
-            Some(scale)
+            Some((scale, preserved_tooltip))
         });
         // The paint was cleared, and the tooltip's primitives with it. A cut
-        // label offers its whole text on hover again.
-        if let Some(scale) = emitted {
-            forget_hover_tooltip(runtime, id);
-            if !label.is_empty() {
-                let size = Size {
-                    width: rect.width,
-                    height: rect.height,
-                };
-                register_hover_tooltip(runtime, scene, shaper, atlas, id, &label, size, scale);
-                elevate_tooltip_host(scene, id);
+        // label offers its whole text on hover again (or repositions the
+        // preserved tooltip).
+        if let Some((scale, preserved_tooltip)) = emitted {
+            if preserved_tooltip {
                 position_hover_tooltip(runtime, scene, id);
+            } else {
+                forget_hover_tooltip(runtime, id);
+                if !label.is_empty() {
+                    let size = Size {
+                        width: rect.width,
+                        height: rect.height,
+                    };
+                    register_hover_tooltip(runtime, scene, shaper, atlas, id, &label, size, scale);
+                    elevate_tooltip_host(scene, id);
+                    position_hover_tooltip(runtime, scene, id);
+                }
             }
         }
         label_scratch = label;
@@ -215,7 +295,6 @@ pub fn run_dynamic_slots(
                     (
                         f,
                         std::mem::take(&mut s.buf),
-                        s.shared.clone(),
                         s.size_px,
                         s.role,
                         s.scale,
@@ -224,11 +303,13 @@ pub fn run_dynamic_slots(
                 })
             })
         });
-        let Some((mut f, mut cur, shared, size_px, role, scale, wrapped)) = taken else {
+        let Some((mut f, mut cur, size_px, role, scale, wrapped)) = taken else {
             if rich::poll_dynamic_source(runtime, scene, id) {
                 continue;
             }
-            let _ = terminal_grid::poll_dynamic_source(runtime, scene, id);
+            if runtime.terminal_grid.has_any() {
+                let _ = terminal_grid::poll_dynamic_source(runtime, scene, id);
+            }
             continue;
         };
         // Run and re-track with no registry borrow held (§3.1).
@@ -237,6 +318,7 @@ pub fn run_dynamic_slots(
         cur.clear();
         runtime.track_dynamic(id, || f(&mut cur));
         let changed = runtime.with(|rt| rt.borrow().slots.get(id).is_none_or(|s| s.last != cur));
+        let mut new_size = None;
         if changed && wrapped {
             // A wrapping/aligned text slot (SOUL §8.1): its paint is owned by
             // `emit_wrapped_paint` and its height depends on the wrap width, so we
@@ -265,12 +347,12 @@ pub fn run_dynamic_slots(
                 }
             });
             scene.mark_dirty(id, DirtyFlags::PAINT);
-            scene.mark_dirty(id, DirtyFlags::A11Y);
             // Wrapped text height depends on content, so always re-measure (LAYOUT).
             scene.mark_dirty(id, DirtyFlags::LAYOUT);
         } else if changed {
             {
-                // Reuse the node's existing a11y string capacity.
+                // Reuse the node's existing a11y string capacity (`a11y_text_mut`
+                // marks A11Y dirty).
                 let a = scene.a11y_text_mut(id);
                 let slot = if role == Role::Status {
                     &mut a.value
@@ -281,17 +363,14 @@ pub fn run_dynamic_slots(
                 dst.clear();
                 dst.push_str(&cur);
             }
-            // Re-shape + re-emit real glyph quads for the new text (SOUL §8.1). The
-            // re-emit places glyphs at a provisional local origin, so anchor THIS one
-            // node onto its laid-out origin immediately — the frame's `reposition_paint`
-            // pass only runs when the frame is layout-dirty, and a value-only change of
-            // the *same shaped width* is not (no relayout). Without this the fresh
-            // glyphs stay stranded at the origin and paint over the title at the
-            // top-left (the reported windowed corruption). Proportional to this one
-            // changed slot (Directive #3), zero-alloc (slides rects in place). If the
-            // width *did* change, LAYOUT is flagged below and the frame's relayout +
-            // `reposition_paint` re-anchor from here — idempotent, never double-applied.
-            let new_sz = emit_text_paint(
+            // Emit directly at the node's laid-out origin so we skip the separate
+            // `reposition_node` slide pass (`paint_mut` marks PAINT dirty).
+            let origin = scene
+                .layout(id)
+                .map(|b| b.rect)
+                .filter(|r| r.width > 0.0 || r.height > 0.0)
+                .map_or(Point { x: 0.0, y: 0.0 }, |r| Point { x: r.x, y: r.y });
+            let new_sz = emit_text_paint_face_at(
                 scene,
                 shaper,
                 atlas,
@@ -300,18 +379,16 @@ pub fn run_dynamic_slots(
                 size_px,
                 theme_for(runtime, id).text,
                 scale,
+                FontFace::default(),
+                origin,
             );
-            reposition_node(runtime, scene, id);
-            let old_sz = *shared.borrow();
-            *shared.borrow_mut() = new_sz;
-            scene.mark_dirty(id, DirtyFlags::PAINT);
-            scene.mark_dirty(id, DirtyFlags::A11Y);
-            // Only a *measured-width* change touches the layout channel (§8.1).
-            if (old_sz.width - new_sz.width).abs() > 0.001 {
-                scene.mark_dirty(id, DirtyFlags::LAYOUT);
+            if runtime.with(|rt| rt.borrow().hover_tooltips.contains_key(id)) {
+                position_hover_tooltip(runtime, scene, id);
             }
+            new_size = Some(new_sz);
         }
-        // return the producer, advance last on change
+        // Return the producer, advance last on change, and update shared intrinsic size.
+        let mut width_changed = false;
         runtime.with(|rt| {
             let mut rt = rt.borrow_mut();
             if let Some(s) = rt.slots.get_mut(id) {
@@ -321,13 +398,26 @@ pub fn run_dynamic_slots(
                     std::mem::swap(&mut s.last, &mut cur);
                 }
                 s.buf = cur;
+                if let Some(new_sz) = new_size {
+                    let old_sz = *s.shared.borrow();
+                    *s.shared.borrow_mut() = new_sz;
+                    if (old_sz.width - new_sz.width).abs() > 0.001 {
+                        width_changed = true;
+                    }
+                }
             }
         });
+        // Only a *measured-width* change touches the layout channel (§8.1).
+        if width_changed {
+            scene.mark_dirty(id, DirtyFlags::LAYOUT);
+        }
     }
     runtime.return_ready_dynamic_ids(ids);
     // Versioned terminal grids are externally clocked (for example by a PTY),
     // so they retain their independent revision polling path.
-    terminal_grid::poll_dynamic_sources(runtime, scene);
+    if runtime.terminal_grid.has_any() {
+        terminal_grid::poll_dynamic_sources(runtime, scene);
+    }
 }
 
 /// Refreshes versioned image sources directly in their retained atlas regions.
@@ -363,7 +453,7 @@ pub fn poll_dynamic_images(runtime: &Runtime, scene: &mut Scene) {
         };
         let frame = frame_source();
         let mut next_texels = previous_texels;
-        let updated = frame.as_ref().is_some_and(|frame| {
+        let updated = frame.is_some_and(|frame| {
             if frame.width == 0
                 || frame.height == 0
                 || frame.pixels.len() < frame.width as usize * frame.height as usize * 4
@@ -414,11 +504,28 @@ pub fn poll_dynamic_images(runtime: &Runtime, scene: &mut Scene) {
             };
             if !scene
                 .images_mut()
-                .write_rect_strided(used, &frame.pixels, frame.width)
+                .write_rect_shared(used, frame.pixels, frame.width)
             {
                 return false;
             }
-            replace_dynamic_image_quad(runtime, scene, id, used, display);
+            let rect = node_rect(scene, id, display);
+            let expected = Primitive::ImageQuad {
+                rect,
+                atlas_uv: Rect::new(
+                    used.x as f32,
+                    used.y as f32,
+                    used.width as f32,
+                    used.height as f32,
+                ),
+                tint: Color::WHITE,
+            };
+            let quad_matches = scene
+                .paint(id)
+                .and_then(|paint| paint.primitives.first())
+                .is_some_and(|first| *first == expected);
+            if !quad_matches {
+                replace_dynamic_image_quad(runtime, scene, id, used, display);
+            }
             if let Some(previous) = previous_texels.filter(|previous| *previous != allocation) {
                 scene.images_mut().free(previous);
             }
@@ -534,11 +641,26 @@ pub fn reposition_paint(runtime: &Runtime, scene: &mut Scene) {
         | scene
             .root()
             .is_some_and(|root| scene.geometry_changed().contains(&root));
+    let (has_panels, has_text_layouts, has_tooltips) = runtime.with(|rt| {
+        let rt = rt.borrow();
+        (
+            !rt.panels.is_empty(),
+            !rt.text_layouts.is_empty(),
+            !rt.hover_tooltips.is_empty(),
+        )
+    });
     let mut i = 0;
     while i < scene.geometry_changed().len() {
         let id = scene.geometry_changed()[i];
         i += 1;
-        reposition_node(runtime, scene, id);
+        reposition_node_with(
+            runtime,
+            scene,
+            id,
+            has_panels,
+            has_text_layouts,
+            has_tooltips,
+        );
         // A scroll viewport's scrollbar is derived from its children's extent, so a
         // moved or resized child re-anchors the viewport once per pass.
         let Some(parent) = scene.node(id).and_then(|node| node.parent) else {
@@ -552,7 +674,14 @@ pub fn reposition_paint(runtime: &Runtime, scene: &mut Scene) {
             if scroll_parents.len() < scroll_parents.inline_size() {
                 scroll_parents.push(parent);
             }
-            reposition_node(runtime, scene, parent);
+            reposition_node_with(
+                runtime,
+                scene,
+                parent,
+                has_panels,
+                has_text_layouts,
+                has_tooltips,
+            );
         }
     }
     if viewport_changed {
@@ -623,51 +752,84 @@ pub fn fit_text_fields(
 /// re-emit (which does not flag the layout channel, hence skips the frame's full
 /// `reposition_paint`) can still anchor exactly the one node it touched.
 pub fn reposition_node(runtime: &Runtime, scene: &mut Scene, id: WidgetId) {
-    // Scrollbar geometry depends on both the final viewport and content extent.
-    if scene
-        .node(id)
-        .is_some_and(|node| node.kind == WidgetKind::Scroll)
-        && emit_scrollbar_paint(runtime, scene, id)
-    {
+    let (has_panels, has_text_layouts, has_tooltips) = runtime.with(|rt| {
+        let rt = rt.borrow();
+        (
+            !rt.panels.is_empty(),
+            !rt.text_layouts.is_empty(),
+            !rt.hover_tooltips.is_empty(),
+        )
+    });
+    reposition_node_with(
+        runtime,
+        scene,
+        id,
+        has_panels,
+        has_text_layouts,
+        has_tooltips,
+    );
+}
+
+fn reposition_node_with(
+    runtime: &Runtime,
+    scene: &mut Scene,
+    id: WidgetId,
+    has_panels: bool,
+    has_text_layouts: bool,
+    has_tooltips: bool,
+) {
+    let Some(kind) = scene.node(id).map(|node| node.kind) else {
         return;
-    }
-    // A text area re-emits its paint into its final box after layout
-    // (`reemit_moved_areas`), so the paint is already anchored. A slide by the
-    // min-origin would also drag a frame pinned to a scrolled viewport back
-    // to the area's top.
-    if scene
-        .node(id)
-        .is_some_and(|node| node.kind == WidgetKind::TextArea)
-    {
-        return;
+    };
+    match kind {
+        // Scrollbar geometry depends on both the final viewport and content extent.
+        WidgetKind::Scroll => {
+            if emit_scrollbar_paint(runtime, scene, id) {
+                return;
+            }
+        }
+        // A text area re-emits its paint into its final box after layout
+        // (`reemit_moved_areas`), so the paint is already anchored. A slide by the
+        // min-origin would also drag a frame pinned to a scrolled viewport back
+        // to the area's top.
+        // A spotlight layer paints in window space and is rewritten by
+        // `update_spotlights`; sliding it to its layout origin would break it.
+        WidgetKind::TextArea | WidgetKind::SpotlightLayer => return,
+        // Dialog scrims and surfaces derive both origin and size from their final
+        // layout boxes, so they own a post-layout re-emit rather than a translation.
+        WidgetKind::DialogLayer | WidgetKind::Dialog => {
+            if dialog::reposition(runtime, scene, id) {
+                return;
+            }
+        }
+        WidgetKind::RichText => {
+            if runtime.with(|rt| rt.borrow().rich.contains_key(id)) {
+                return;
+            }
+        }
+        WidgetKind::Link => {
+            if runtime.with(|rt| rt.borrow().rich_links.contains_key(id)) {
+                return;
+            }
+        }
+        WidgetKind::TerminalGrid => {
+            if terminal_grid::contains(runtime, id) {
+                return;
+            }
+        }
+        _ => {}
     }
     // Content-sized panels derive their paint from their final child-driven box.
-    if panel::reposition(runtime, scene, id) {
-        return;
-    }
-    // Dialog scrims and surfaces derive both origin and size from their final
-    // layout boxes, so they own a post-layout re-emit rather than a translation.
-    if dialog::reposition(runtime, scene, id) {
-        return;
-    }
-    // A spotlight layer paints in window space and is rewritten by
-    // `update_spotlights`; sliding it to its layout origin would break it.
-    if spotlight::reposition(scene, id) {
+    if has_panels && panel::reposition(runtime, scene, id) {
         return;
     }
     // Wrapping/aligned text owns its own absolute positioning (SOUL §8.1):
     // `emit_wrapped_paint` emits its glyphs at final aligned coordinates, so a
     // min-origin slide here would collapse the per-line alignment offset. Skip it.
-    if runtime.with(|rt| {
-        let rt = rt.borrow();
-        // Rich text views likewise emit at absolute laid-out positions
-        // (post-layout, SOUL §8.1) — a min-origin slide would double-shift.
-        rt.text_layouts.contains_key(id)
-            || rt.rich.contains_key(id)
-            // a rich text link's paint and box both come from the document flow
-            || rt.rich_links.contains_key(id)
-            || terminal_grid::contains(runtime, id)
-    }) {
+    if has_text_layouts
+        && kind == WidgetKind::Text
+        && runtime.with(|rt| rt.borrow().text_layouts.contains_key(id))
+    {
         return;
     }
     let (target, lay_rect) = match scene.layout(id) {
@@ -684,7 +846,9 @@ pub fn reposition_node(runtime: &Runtime, scene: &mut Scene, id: WidgetId) {
         _ => return,
     };
     // A filling slider learns its width from layout: it paints again at the laid-out box.
-    if crate::widgets::resize_slider_paint(runtime, scene, id, lay_rect) {
+    if kind == WidgetKind::Slider
+        && crate::widgets::resize_slider_paint(runtime, scene, id, lay_rect)
+    {
         return;
     }
     // A Divider is a *width-spanning* hairline (SOUL §8.1): its build-time paint
@@ -693,10 +857,7 @@ pub fn reposition_node(runtime: &Runtime, scene: &mut Scene, id: WidgetId) {
     // overwriting its rect with the laid-out box instead, keeping the emitted
     // thickness as the height — idempotent, in-place, no heap touch (Directive #1).
     // v0 special case until paint can subscribe to geometry (§3.2 property tree).
-    if scene
-        .node(id)
-        .is_some_and(|n| n.kind == WidgetKind::Divider)
-    {
+    if kind == WidgetKind::Divider {
         // Read first: `paint_mut` marks the node paint-dirty, so take it only when
         // the hairline actually needs to change.
         let new = match scene.paint(id).and_then(|pd| pd.primitives.first()) {
@@ -730,8 +891,12 @@ pub fn reposition_node(runtime: &Runtime, scene: &mut Scene, id: WidgetId) {
             translate_primitives(&mut pd.primitives, dx, dy);
             pd.origin = Some(target);
         }
-        position_hover_tooltip(runtime, scene, id);
-        selection::resize_tab_surface(runtime, scene, id);
+        if has_tooltips {
+            position_hover_tooltip(runtime, scene, id);
+        }
+        if matches!(kind, WidgetKind::Tab | WidgetKind::ListItem) {
+            selection::resize_tab_surface(runtime, scene, id);
+        }
         return;
     }
     // Current min-origin of this node's ordinary primitives. A tooltip may sit

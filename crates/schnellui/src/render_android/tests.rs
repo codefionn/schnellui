@@ -2780,8 +2780,14 @@ fn instance_tokens_are_sent_as_packed_argb_and_dp() {
     let spot = h.host.ids_of_kind(kind::SPOTLIGHT)[0];
     let props = props_of(&h.host, spot);
     assert_eq!(props.get(&prop::SPOT_SCRIM), Some(&Val::I(0x04010203)));
-    assert_eq!(props.get(&prop::SPOT_SURFACE), Some(&Val::I(0xff102030u32 as i32)));
-    assert_eq!(props.get(&prop::SPOT_ARROW), Some(&Val::F(9.0f32.to_bits())));
+    assert_eq!(
+        props.get(&prop::SPOT_SURFACE),
+        Some(&Val::I(0xff102030u32 as i32))
+    );
+    assert_eq!(
+        props.get(&prop::SPOT_ARROW),
+        Some(&Val::F(9.0f32.to_bits()))
+    );
     assert_eq!(props.get(&prop::SPOT_SHADOW), Some(&Val::I(0)));
     assert!(!props.contains_key(&prop::SPOT_RING_COLOR));
 }
@@ -2797,13 +2803,16 @@ fn the_renderers_theme_tokens_sit_under_the_instance_ones() {
         ring: Some(Color::rgba(1, 1, 1, 255)),
         ..schnellui::widgets::SpotlightStyle::AUTO
     };
-    let mut app = AndroidRenderer::new(vp(), move || ExplainerHost { target, style })
-        .with_theme(&theme);
+    let mut app =
+        AndroidRenderer::new(vp(), move || ExplainerHost { target, style }).with_theme(&theme);
     let mut host = Host::default();
     host.apply(&ops_of(&app.render()));
     let spot = host.ids_of_kind(kind::SPOTLIGHT)[0];
     let props = props_of(&host, spot);
     assert_eq!(props.get(&prop::SPOT_SCRIM), Some(&Val::I(0x09090909)));
     // The instance wins.
-    assert_eq!(props.get(&prop::SPOT_RING_COLOR), Some(&Val::I(0xff010101u32 as i32)));
+    assert_eq!(
+        props.get(&prop::SPOT_RING_COLOR),
+        Some(&Val::I(0xff010101u32 as i32))
+    );
 }

@@ -7,13 +7,15 @@ use super::*;
 pub(crate) const NOT_READY: u32 = u32::MAX;
 
 pub(crate) struct SubscriptionGroupState {
-    /// member nodes; each node records its index here (`Node::group_index`) so
+    /// member nodes; each node records its index here (`NodeKind::Subscription::group_index`) so
     /// removal is an O(1) `swap_remove`.
     pub(crate) subscriptions: SmallVec<[NodeId; 4]>,
     pub(crate) ready: Vec<u64>,
     /// `ready_nodes[i]` is the subscription whose key is `ready[i]`, so a
     /// retrack or removal can `swap_remove` its queued key in O(1).
     pub(crate) ready_nodes: Vec<NodeId>,
+    /// Fast-path mirror of `!ready.is_empty()`, read lock-free by `drain_ready_into`.
+    pub(crate) has_ready: Arc<AtomicBool>,
 }
 
 /// A callback-free owner for UI-local reactive producers.
@@ -23,6 +25,7 @@ pub(crate) struct SubscriptionGroupState {
 /// never the producer closures or other UI-local data.
 pub struct SubscriptionGroup {
     pub(crate) id: SubscriptionGroupId,
+    pub(crate) has_ready: Arc<AtomicBool>,
     pub(crate) _not_send: PhantomData<Rc<()>>,
 }
 
@@ -35,6 +38,7 @@ impl Default for SubscriptionGroup {
 impl SubscriptionGroup {
     /// Creates an empty group with a reusable ready-key queue.
     pub fn new() -> Self {
+        let has_ready = Arc::new(AtomicBool::new(false));
         let id = RUNTIME
             .lock()
             .subscription_groups
@@ -42,9 +46,11 @@ impl SubscriptionGroup {
                 subscriptions: SmallVec::new(),
                 ready: Vec::new(),
                 ready_nodes: Vec::new(),
+                has_ready: Arc::clone(&has_ready),
             });
         Self {
             id,
+            has_ready,
             _not_send: PhantomData,
         }
     }
@@ -62,7 +68,9 @@ impl SubscriptionGroup {
             .expect("subscription group disappeared");
         let index = group.subscriptions.len() as u32;
         group.subscriptions.push(id);
-        rt.nodes[id].group_index = index;
+        if let NodeKind::Subscription { group_index, .. } = &mut rt.nodes[id].kind {
+            *group_index = index;
+        }
         Subscription {
             handle: Arc::new(SubscriptionHandle { id, key }),
             _not_send: PhantomData,
@@ -72,16 +80,26 @@ impl SubscriptionGroup {
     /// Appends ready keys and clears the group's queue. Keys remain coalesced on
     /// their subscriptions until those subscriptions are tracked again.
     pub fn drain_ready_into(&self, out: &mut Vec<u64>) {
+        if !self.has_ready.load(Ordering::Acquire) {
+            return;
+        }
         let mut rt = RUNTIME.lock();
         let Some(group) = rt.subscription_groups.get_mut(self.id) else {
             return;
         };
+        if group.ready.is_empty() {
+            group.has_ready.store(false, Ordering::Release);
+            return;
+        }
         out.extend_from_slice(&group.ready);
         group.ready.clear();
+        group.has_ready.store(false, Ordering::Release);
         let nodes = std::mem::take(&mut group.ready_nodes);
         for &id in &nodes {
             if let Some(node) = rt.nodes.get_mut(id) {
-                node.ready_index = NOT_READY;
+                if let NodeKind::Subscription { ready_index, .. } = &mut node.kind {
+                    *ready_index = NOT_READY;
+                }
             }
         }
         // Hand the emptied buffer back so its allocation is reused.
@@ -108,6 +126,7 @@ impl SubscriptionGroup {
         let subscriptions = std::mem::take(&mut group.subscriptions);
         group.ready.clear();
         group.ready_nodes.clear();
+        group.has_ready.store(false, Ordering::Release);
         for id in subscriptions {
             dispose_node(&mut rt, id, &mut grave);
         }
@@ -154,38 +173,48 @@ impl Subscription {
     /// lock held.
     pub fn track<R>(&self, f: impl FnOnce() -> R) -> R {
         let mut grave = Graveyard::new();
+        let thread = thread_key();
         // A nested track on a subscription that is already running joins the
         // outer run: restarting would reset the cursor and sweep the edges the
         // outer run has read so far.
+        let id = self.handle.id;
         let nested;
         let previous = {
             let mut rt = RUNTIME.lock();
-            let valid = rt
-                .nodes
-                .get(self.handle.id)
-                .is_some_and(|node| node.subscription.is_some());
-            nested = valid && rt.nodes[self.handle.id].flags.contains(NodeFlags::RUNNING);
-            if nested {
-                Some(replace_current_observer(&mut rt, Some(self.handle.id)))
-            } else if valid {
-                clear_subscription_ready(&mut rt, self.handle.id, self.handle.key);
-                // Nodes the previous run created are owned by this subscription;
-                // dispose them so each run starts fresh. Their values drop after
-                // the run, outside the lock and with no observer installed.
-                dispose_children(&mut rt, self.handle.id, &mut grave);
-                // The old edges stay in place: `track_read` confirms the ones this
-                // run reads again and `end_run` sweeps the rest.
-                begin_run(&mut rt, self.handle.id);
-                let node = rt
-                    .nodes
-                    .get_mut(self.handle.id)
-                    .expect("subscription disappeared");
-                node.flags.set_color(NodeFlags::CLEAN);
-                node.flags.insert(NodeFlags::RUNNING);
-                let previous = replace_current_observer(&mut rt, Some(self.handle.id));
-                Some(previous)
-            } else {
-                None
+            let state = rt.nodes.get(id).and_then(|node| {
+                matches!(node.kind, NodeKind::Subscription { .. }).then_some((
+                    node.flags.contains(NodeFlags::RUNNING),
+                    node.flags.contains(NodeFlags::NOTIFIED),
+                    node.flags.contains(NodeFlags::HAS_CHILDREN),
+                ))
+            });
+            match state {
+                Some((true, _, _)) => {
+                    nested = true;
+                    Some(replace_current_observer_for(&mut rt, thread, Some(id)))
+                }
+                Some((false, notified, has_children)) => {
+                    nested = false;
+                    if notified {
+                        clear_subscription_ready(&mut rt, id, self.handle.key);
+                    }
+                    if has_children {
+                        dispose_children(&mut rt, id, &mut grave);
+                    }
+                    rt.run_counter += 1;
+                    let run = rt.run_counter;
+                    if let Some(node) = rt.nodes.get_mut(id) {
+                        node.run = run;
+                        node.cursor = 0;
+                        node.flags.set_color(NodeFlags::CLEAN);
+                        node.flags.insert(NodeFlags::RUNNING);
+                    }
+                    Some(replace_current_observer_for(&mut rt, thread, Some(id)))
+                }
+                None => {
+                    nested = false;
+                    None
+                }
             }
         };
 
@@ -197,18 +226,20 @@ impl Subscription {
         if let Some(previous) = previous {
             let mut rt = RUNTIME.lock();
             if !nested {
-                if let Some(node) = rt.nodes.get_mut(self.handle.id) {
-                    node.flags.remove(NodeFlags::RUNNING);
-                    node.flags.set_color(NodeFlags::CLEAN);
-                }
-                end_run(&mut rt, self.handle.id);
+                finish_subscription_run(&mut rt, id);
             }
-            replace_current_observer(&mut rt, previous);
+            replace_current_observer_for(&mut rt, thread, previous);
         }
-        let dropped = catch_unwind(AssertUnwindSafe(|| drop_graveyard(grave)));
-        match (result, dropped) {
-            (Ok(value), Ok(())) => value,
-            (Err(payload), _) | (_, Err(payload)) => resume_unwind(payload),
+        if !grave.is_empty() {
+            let dropped = catch_unwind(AssertUnwindSafe(|| drop_graveyard(grave)));
+            match (result, dropped) {
+                (Ok(value), Ok(())) => return value,
+                (Err(payload), _) | (_, Err(payload)) => resume_unwind(payload),
+            }
+        }
+        match result {
+            Ok(value) => value,
+            Err(payload) => resume_unwind(payload),
         }
     }
 
@@ -245,6 +276,171 @@ impl Drop for SubscriptionHandle {
     }
 }
 
+/// Ends a subscription tracking run in one lookup when no trailing edges need sweeping.
+pub(crate) fn finish_subscription_run(rt: &mut Runtime, id: NodeId) {
+    let needs_sweep = if let Some(node) = rt.nodes.get_mut(id) {
+        node.flags.remove(NodeFlags::RUNNING);
+        node.flags.set_color(NodeFlags::CLEAN);
+        if node.sources.len() <= node.cursor as usize {
+            node.run = 0;
+            node.cursor = 0;
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    if needs_sweep {
+        end_run(rt, id);
+    }
+}
+
+/// Coalesces runtime lock transitions across a sequence of `Subscription::track`
+/// calls (such as `PaintBindings::run`): finishing subscription `i` and starting
+/// subscription `i + 1` share one lock. No user code or signal read may run
+/// between calls while a subscription is pending finalization; call
+/// [`Self::finish`] before returning to arbitrary code (and `Drop` always
+/// finalizes).
+pub struct TrackBatch {
+    thread: u64,
+    pending_finish: Option<(NodeId, bool)>,
+    saved_observer: Option<Option<NodeId>>,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl Default for TrackBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrackBatch {
+    pub fn new() -> Self {
+        Self {
+            thread: thread_key(),
+            pending_finish: None,
+            saved_observer: None,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Runs `f` under `sub`, finalizing the previous subscription in the same
+    /// lock acquisition that starts `sub`.
+    pub fn track<R>(&mut self, sub: &Subscription, f: impl FnOnce() -> R) -> R {
+        let mut grave = Graveyard::new();
+        let id = sub.handle.id;
+        let nested;
+        let active;
+        {
+            let mut rt = RUNTIME.lock();
+            if let Some((prev_id, prev_nested)) = self.pending_finish.take() {
+                if !prev_nested {
+                    finish_subscription_run(&mut rt, prev_id);
+                }
+            }
+            let state = rt.nodes.get(id).and_then(|node| {
+                matches!(node.kind, NodeKind::Subscription { .. }).then_some((
+                    node.flags.contains(NodeFlags::RUNNING),
+                    node.flags.contains(NodeFlags::NOTIFIED),
+                    node.flags.contains(NodeFlags::HAS_CHILDREN),
+                ))
+            });
+            match state {
+                Some((true, _, _)) => {
+                    nested = true;
+                    active = true;
+                    self.install_observer(&mut rt, id);
+                }
+                Some((false, notified, has_children)) => {
+                    nested = false;
+                    active = true;
+                    if notified {
+                        clear_subscription_ready(&mut rt, id, sub.handle.key);
+                    }
+                    if has_children {
+                        dispose_children(&mut rt, id, &mut grave);
+                    }
+                    rt.run_counter += 1;
+                    let run = rt.run_counter;
+                    if let Some(node) = rt.nodes.get_mut(id) {
+                        node.run = run;
+                        node.cursor = 0;
+                        node.flags.set_color(NodeFlags::CLEAN);
+                        node.flags.insert(NodeFlags::RUNNING);
+                    }
+                    self.install_observer(&mut rt, id);
+                }
+                None => {
+                    nested = false;
+                    active = false;
+                    if let Some(saved) = self.saved_observer.take() {
+                        replace_current_observer_for(&mut rt, self.thread, saved);
+                    }
+                }
+            }
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(f));
+
+        if result.is_err() || !grave.is_empty() {
+            if active {
+                let mut rt = RUNTIME.lock();
+                if !nested {
+                    finish_subscription_run(&mut rt, id);
+                }
+                if let Some(saved) = self.saved_observer.take() {
+                    replace_current_observer_for(&mut rt, self.thread, saved);
+                }
+            }
+            let dropped = if grave.is_empty() {
+                Ok(())
+            } else {
+                catch_unwind(AssertUnwindSafe(|| drop_graveyard(grave)))
+            };
+            match (result, dropped) {
+                (Ok(value), Ok(())) => value,
+                (Err(payload), _) | (_, Err(payload)) => resume_unwind(payload),
+            }
+        } else {
+            if active {
+                self.pending_finish = Some((id, nested));
+            }
+            result.expect("checked ok above")
+        }
+    }
+
+    fn install_observer(&mut self, rt: &mut Runtime, id: NodeId) {
+        if self.saved_observer.is_none() {
+            self.saved_observer = Some(replace_current_observer_for(rt, self.thread, Some(id)));
+        } else {
+            set_current_observer_for(rt, self.thread, id);
+        }
+    }
+
+    /// Finalizes the last tracked subscription and restores the outer observer.
+    pub fn finish(&mut self) {
+        if self.pending_finish.is_none() && self.saved_observer.is_none() {
+            return;
+        }
+        let mut rt = RUNTIME.lock();
+        if let Some((prev_id, prev_nested)) = self.pending_finish.take() {
+            if !prev_nested {
+                finish_subscription_run(&mut rt, prev_id);
+            }
+        }
+        if let Some(saved) = self.saved_observer.take() {
+            replace_current_observer_for(&mut rt, self.thread, saved);
+        }
+    }
+}
+
+impl Drop for TrackBatch {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 /// Clears one subscription's notification bit and removes its key from the
 /// group's undrained queue. [`RetainedReactivity`]-style callers keep exactly one
 /// subscription per key, so no sibling can still represent the key.
@@ -252,14 +448,20 @@ pub(crate) fn clear_subscription_ready(rt: &mut Runtime, id: NodeId, key: u64) {
     let Some(node) = rt.nodes.get_mut(id) else {
         return;
     };
-    let Some(group_id) = node.subscription else {
+    let NodeKind::Subscription {
+        group: group_id,
+        ready_index,
+        ..
+    } = &mut node.kind
+    else {
         return;
     };
+    let group_id = *group_id;
     if !node.flags.contains(NodeFlags::NOTIFIED) {
         return;
     }
     node.flags.remove(NodeFlags::NOTIFIED);
-    let index = std::mem::replace(&mut node.ready_index, NOT_READY);
+    let index = std::mem::replace(ready_index, NOT_READY);
     if index == NOT_READY {
         return; // already drained
     }
@@ -270,9 +472,14 @@ pub(crate) fn clear_subscription_ready(rt: &mut Runtime, id: NodeId, key: u64) {
         test_work::add(1);
         group.ready.swap_remove(index);
         group.ready_nodes.swap_remove(index);
+        if group.ready.is_empty() {
+            group.has_ready.store(false, Ordering::Release);
+        }
         if let Some(&moved) = group.ready_nodes.get(index) {
             if let Some(node) = rt.nodes.get_mut(moved) {
-                node.ready_index = index as u32;
+                if let NodeKind::Subscription { ready_index, .. } = &mut node.kind {
+                    *ready_index = index as u32;
+                }
             }
         }
     }
@@ -282,23 +489,27 @@ pub(crate) fn clear_subscription_ready(rt: &mut Runtime, id: NodeId, key: u64) {
 /// has been drained, which suppresses duplicate work until the producer retracks;
 /// the flag is also what keeps `ready` free of duplicate keys.
 pub(crate) fn queue_subscription_ready(rt: &mut Runtime, id: NodeId) {
-    let Some((group_id, key, already_notified)) = rt.nodes.get(id).and_then(|node| {
-        node.subscription
-            .zip(node.subscription_key)
-            .map(|(group, key)| (group, key, node.flags.contains(NodeFlags::NOTIFIED)))
+    let Some((group_id, key)) = rt.nodes.get(id).and_then(|node| {
+        if node.flags.contains(NodeFlags::NOTIFIED) {
+            return None;
+        }
+        match node.kind {
+            NodeKind::Subscription { group, key, .. } => Some((group, key)),
+            _ => None,
+        }
     }) else {
         return;
     };
-    if already_notified {
-        return;
-    }
     if let Some(group) = rt.subscription_groups.get_mut(group_id) {
         let index = group.ready.len() as u32;
         group.ready.push(key);
         group.ready_nodes.push(id);
+        group.has_ready.store(true, Ordering::Release);
         if let Some(node) = rt.nodes.get_mut(id) {
             node.flags.insert(NodeFlags::NOTIFIED);
-            node.ready_index = index;
+            if let NodeKind::Subscription { ready_index, .. } = &mut node.kind {
+                *ready_index = index;
+            }
         }
     }
 }
@@ -306,11 +517,12 @@ pub(crate) fn queue_subscription_ready(rt: &mut Runtime, id: NodeId) {
 /// Removes a subscription's graph node and ownership entry. This is idempotent
 /// so explicit unsubscribe, dropping, and group teardown compose safely.
 pub(crate) fn remove_subscription(rt: &mut Runtime, id: NodeId, key: u64, grave: &mut Graveyard) {
-    let Some((group_id, index)) = rt
-        .nodes
-        .get(id)
-        .and_then(|node| node.subscription.map(|group| (group, node.group_index)))
-    else {
+    let Some((group_id, index)) = rt.nodes.get(id).and_then(|node| match node.kind {
+        NodeKind::Subscription {
+            group, group_index, ..
+        } => Some((group, group_index)),
+        _ => None,
+    }) else {
         return;
     };
     clear_subscription_ready(rt, id, key);
@@ -322,7 +534,9 @@ pub(crate) fn remove_subscription(rt: &mut Runtime, id: NodeId, key: u64, grave:
             group.subscriptions.swap_remove(index);
             if let Some(&moved) = group.subscriptions.get(index) {
                 if let Some(node) = rt.nodes.get_mut(moved) {
-                    node.group_index = index as u32;
+                    if let NodeKind::Subscription { group_index, .. } = &mut node.kind {
+                        *group_index = index as u32;
+                    }
                 }
             }
         }

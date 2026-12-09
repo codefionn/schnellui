@@ -1158,6 +1158,9 @@ impl App {
         let Some(hit) = hit else {
             return false;
         };
+        if !self.context_menu_is_open() {
+            return false;
+        }
         let Some(focused) = self.focused_context_menu_row() else {
             return false;
         };

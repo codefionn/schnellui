@@ -637,42 +637,16 @@ impl View for Button {
                 .button_appearances
                 .insert(id, this.appearance);
         });
-        let label: String = this.label.into_owned();
-        {
-            // Semantics declared at definition (SOUL §6.1): role + name + supported
-            // actions + disabled state.
-            let a = ctx.scene.a11y_mut(id);
-            a.role = Role::Button.as_u16();
-            a.name = Some(label.clone());
-            let mut acts = ActionFlags::default();
-            acts.insert(ActionFlags::CLICK);
-            acts.insert(ActionFlags::FOCUS);
-            if this.menu.is_some() {
-                acts.insert(ActionFlags::SHOW_CONTEXT_MENU);
-            }
-            a.actions = acts.0;
-            let mut st = StateFlags::default();
-            if this.selected {
-                st.insert(StateFlags::SELECTED);
-            }
-            if this.disabled {
-                st.insert(StateFlags::DISABLED);
-            }
-            a.state = st.0;
-        }
         // Shape the label once → background SolidRect + real glyph quads, and the
         // glyph-exact label size that drives the intrinsic measure (SOUL §8.1).
-        let shown: String = this
-            .display
-            .as_deref()
-            .map_or_else(|| label.clone(), str::to_owned);
+        let shown: &str = this.display.as_deref().unwrap_or(&this.label);
         let ts = emit_button_paint(
             &ctx.runtime,
             ctx.scene,
             ctx.text,
             ctx.atlas,
             id,
-            &shown,
+            shown,
             this.show_label,
             this.disabled,
             this.width,
@@ -702,7 +676,7 @@ impl View for Button {
                 ctx.text,
                 ctx.atlas,
                 id,
-                &shown,
+                shown,
                 this.show_label,
                 this.disabled,
                 width,
@@ -712,6 +686,28 @@ impl View for Button {
                 ctx.scale,
             )
         };
+        {
+            // Semantics declared at definition (SOUL §6.1): role + name + supported
+            // actions + disabled state.
+            let a = ctx.scene.a11y_mut(id);
+            a.role = Role::Button.as_u16();
+            a.name = Some(this.label.into_owned());
+            let mut acts = ActionFlags::default();
+            acts.insert(ActionFlags::CLICK);
+            acts.insert(ActionFlags::FOCUS);
+            if this.menu.is_some() {
+                acts.insert(ActionFlags::SHOW_CONTEXT_MENU);
+            }
+            a.actions = acts.0;
+            let mut st = StateFlags::default();
+            if this.selected {
+                st.insert(StateFlags::SELECTED);
+            }
+            if this.disabled {
+                st.insert(StateFlags::DISABLED);
+            }
+            a.state = st.0;
+        }
         // Shape tokens are baked here (theme reads are build-time, SOUL §8.1);
         // a theme change remounts, so the closure never goes stale.
         // An icon-only button paints no label, so the hidden label's size
@@ -750,8 +746,7 @@ impl View for Button {
             crate::widgets::set_tooltip_gap(&ctx.runtime, id, this.tooltip_gap);
             crate::widgets::elevate_tooltip_host(ctx.scene, id);
         }
-        ctx.layout
-            .set_measure(id, Box::new(move |_avail| intrinsic));
+        ctx.layout.set_fixed_measure(id, intrinsic);
         // Store the handler under this node's id — the same key the ActionRequest
         // router resolves, so pointer and a11y `Click` converge (SOUL §6.3).
         if let Some(cb) = this.on_click {
@@ -839,8 +834,7 @@ impl View for Checkbox {
         note_authored(&ctx.runtime, id, u64::from(this.checked));
         emit_checkbox_paint(&ctx.runtime, ctx.scene, id, this.checked);
         let intrinsic = checkbox_intrinsic(&ctx.runtime, id);
-        ctx.layout
-            .set_measure(id, Box::new(move |_avail| intrinsic));
+        ctx.layout.set_fixed_measure(id, intrinsic);
         if let Some(t) = this.on_toggle {
             with_handlers(&ctx.runtime, id, |h| h.toggle = Some(t));
         }
@@ -1169,8 +1163,7 @@ impl View for TextInput {
         context_menu::register_context_menu(&ctx.runtime, id, context_menu);
         let intrinsic =
             text_edit::emit_text_input_paint(&ctx.runtime, ctx.scene, ctx.text, ctx.atlas, id);
-        ctx.layout
-            .set_measure(id, Box::new(move |_avail| intrinsic));
+        ctx.layout.set_fixed_measure(id, intrinsic);
         if let Some(i) = this.on_input {
             with_handlers(&ctx.runtime, id, |h| h.input = Some(i));
         }

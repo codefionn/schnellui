@@ -115,13 +115,24 @@ impl Text {
 /// Writes a text string into the a11y column as the node's accessible surface
 /// (SOUL §6.1): a live `Status` announces it as *value*, everything else as *name*.
 pub fn write_text_semantics(scene: &mut Scene, id: WidgetId, role: Role, text: &str) {
+    write_text_semantics_owned(scene, id, role, text.to_string());
+}
+
+/// Owned counterpart to [`write_text_semantics`] that moves an already-owned
+/// `String` into the a11y column without cloning.
+pub(crate) fn write_text_semantics_owned(
+    scene: &mut Scene,
+    id: WidgetId,
+    role: Role,
+    text: String,
+) {
     // The role can change here, so this goes through the cache-invalidating writer.
     let a = scene.a11y_mut(id);
     a.role = role.as_u16();
     if role == Role::Status {
-        a.value = Some(text.to_string());
+        a.value = Some(text);
     } else {
-        a.name = Some(text.to_string());
+        a.name = Some(text);
     }
 }
 
@@ -145,8 +156,8 @@ impl View for Text {
         match this.content {
             TextContent::Static(s) => {
                 let text: String = s.into_owned();
-                write_text_semantics(ctx.scene, id, role, &text);
                 if wrapped {
+                    write_text_semantics(ctx.scene, id, role, &text);
                     // Fill the parent width so the measure pass gets a definite wrap
                     // width; register the deferred-paint config. No build-time glyphs
                     // and no fixed measure — both are handled width-aware post-layout.
@@ -165,7 +176,7 @@ impl View for Text {
                     );
                 } else {
                     // Shape once → real glyph quads + the glyph-exact intrinsic size.
-                    let sz = emit_text_paint_face(
+                    let sz = emit_text_paint_face_cached(
                         ctx.scene,
                         ctx.text,
                         ctx.atlas,
@@ -180,8 +191,9 @@ impl View for Text {
                             FontFace::Sans
                         },
                     );
+                    write_text_semantics_owned(ctx.scene, id, role, text);
                     // Intrinsic measure returns the shaped size (SOUL §8.1) — invariant.
-                    ctx.layout.set_measure(id, Box::new(move |_avail| sz));
+                    ctx.layout.set_fixed_measure(id, sz);
                 }
             }
             TextContent::Dynamic(mut f) => {
@@ -298,6 +310,8 @@ pub(crate) fn register_text_layout(
                 last_emit: None,
                 dirty: true,
                 truncated: false,
+                parley_cache: None,
+                ellipsis_cuts: None,
             },
         );
     });

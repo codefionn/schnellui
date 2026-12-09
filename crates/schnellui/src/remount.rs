@@ -6,23 +6,14 @@
 //! then pairs the remaining exact semantic peers in tree order. The resulting
 //! map is bijective: a fallback match can never steal a reference-owned target.
 
-use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
-
+use rustc_hash::FxHashMap;
 use schnellui::scene::{Scene, WidgetId, WidgetKind};
 use slotmap::SecondaryMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct SemanticHash {
-    kind: WidgetKind,
-    role: u16,
-    name_hash: u64,
-}
+type SemanticKey<'a> = (WidgetKind, u16, Option<&'a str>);
 
 #[derive(Default)]
 struct SemanticGroup {
-    name: Option<String>,
     previous: Vec<WidgetId>,
     replacement: Vec<WidgetId>,
 }
@@ -38,47 +29,49 @@ impl CounterpartMap {
         replacement: &Scene,
         candidates: impl IntoIterator<Item = WidgetId>,
     ) -> Self {
-        let mut candidate_ids = SecondaryMap::<WidgetId, ()>::new();
-        let mut groups: HashMap<SemanticHash, Vec<SemanticGroup>> = HashMap::new();
+        let iter = candidates.into_iter();
+        let hint = iter.size_hint().0;
+        let mut candidate_ids = SecondaryMap::<WidgetId, ()>::with_capacity(hint);
+        let mut groups: FxHashMap<SemanticKey<'_>, SemanticGroup> = FxHashMap::default();
+        let mut kind_mask: u64 = 0;
 
-        for id in candidates {
+        for id in iter {
             if candidate_ids.insert(id, ()).is_some() {
                 continue;
             }
-            let Some((key, name)) = semantic_identity(previous, id) else {
+            let Some(key) = semantic_identity(previous, id) else {
                 continue;
             };
-            let bucket = groups.entry(key).or_default();
-            if !bucket.iter().any(|group| group.name.as_deref() == name) {
-                bucket.push(SemanticGroup {
-                    name: name.map(ToOwned::to_owned),
-                    ..SemanticGroup::default()
-                });
-            }
+            kind_mask |= 1u64 << (key.0 as u32);
+            groups.entry(key).or_default();
         }
 
-        let mut counterparts = SecondaryMap::new();
         if candidate_ids.is_empty() {
-            return Self { counterparts };
+            return Self {
+                counterparts: SecondaryMap::new(),
+            };
         }
+        let mut counterparts = SecondaryMap::with_capacity(candidate_ids.capacity());
         let mut reserved_replacements = SecondaryMap::<WidgetId, ()>::new();
 
         // Explicit application identity is authoritative. Reserve those targets
         // before occurrence matching so fallback peers cannot claim them.
-        for previous_id in candidate_ids.keys() {
-            let Some(reference) = previous.component_ref(previous_id) else {
-                continue;
-            };
-            let Some(replacement_id) = replacement.resolve_ref(reference) else {
-                continue;
-            };
-            let same_kind = previous
-                .node(previous_id)
-                .zip(replacement.node(replacement_id))
-                .is_some_and(|(old, new)| old.kind == new.kind);
-            if same_kind {
-                counterparts.insert(previous_id, replacement_id);
-                reserved_replacements.insert(replacement_id, ());
+        if previous.has_component_refs() && replacement.has_component_refs() {
+            for previous_id in candidate_ids.keys() {
+                let Some(reference) = previous.component_ref(previous_id) else {
+                    continue;
+                };
+                let Some(replacement_id) = replacement.resolve_ref(reference) else {
+                    continue;
+                };
+                let same_kind = previous
+                    .node(previous_id)
+                    .zip(replacement.node(replacement_id))
+                    .is_some_and(|(old, new)| old.kind == new.kind);
+                if same_kind {
+                    counterparts.insert(previous_id, replacement_id);
+                    reserved_replacements.insert(replacement_id, ());
+                }
             }
         }
 
@@ -86,11 +79,21 @@ impl CounterpartMap {
             return Self { counterparts };
         }
 
-        collect_semantic_peers(previous, &mut groups, true);
-        collect_semantic_peers(replacement, &mut groups, false);
+        collect_semantic_peers(previous, &mut groups, kind_mask, true);
+        collect_semantic_peers(replacement, &mut groups, kind_mask, false);
 
-        for bucket in groups.values() {
-            for group in bucket {
+        if reserved_replacements.is_empty() {
+            for group in groups.values() {
+                for (&previous_id, &replacement_id) in
+                    group.previous.iter().zip(group.replacement.iter())
+                {
+                    if candidate_ids.contains_key(previous_id) {
+                        counterparts.insert(previous_id, replacement_id);
+                    }
+                }
+            }
+        } else {
+            for group in groups.values() {
                 let mut replacement_index = 0;
                 for &previous_id in &group.previous {
                     // Explicit counterparts and their targets are omitted from
@@ -113,7 +116,6 @@ impl CounterpartMap {
                     replacement_index += 1;
                     if candidate_ids.contains_key(previous_id) {
                         counterparts.insert(previous_id, replacement_id);
-                        reserved_replacements.insert(replacement_id, ());
                     }
                 }
             }
@@ -127,39 +129,56 @@ impl CounterpartMap {
     }
 }
 
-fn semantic_identity(scene: &Scene, id: WidgetId) -> Option<(SemanticHash, Option<&str>)> {
+#[inline]
+fn semantic_identity(scene: &Scene, id: WidgetId) -> Option<SemanticKey<'_>> {
     let kind = scene.node(id)?.kind;
     let semantics = scene.a11y(id)?;
-    let name = semantics.name.as_deref();
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    Some((
-        SemanticHash {
-            kind,
-            role: semantics.role,
-            name_hash: hasher.finish(),
-        },
-        name,
-    ))
+    Some((kind, semantics.role, semantics.name.as_deref()))
 }
 
-fn collect_semantic_peers(
-    scene: &Scene,
-    groups: &mut HashMap<SemanticHash, Vec<SemanticGroup>>,
+fn collect_semantic_peers<'a>(
+    scene: &'a Scene,
+    groups: &mut FxHashMap<SemanticKey<'a>, SemanticGroup>,
+    kind_mask: u64,
     is_previous: bool,
 ) {
+    if groups.len() == 1 {
+        let (&(target_kind, target_role, target_name), group) =
+            groups.iter_mut().next().expect("checked len == 1");
+        let list = if is_previous {
+            &mut group.previous
+        } else {
+            &mut group.replacement
+        };
+        for id in scene.preorder() {
+            let Some(node) = scene.node(id) else {
+                continue;
+            };
+            if node.kind != target_kind {
+                continue;
+            }
+            let Some(semantics) = scene.a11y(id) else {
+                continue;
+            };
+            if semantics.role == target_role && semantics.name.as_deref() == target_name {
+                list.push(id);
+            }
+        }
+        return;
+    }
+
     for id in scene.preorder() {
-        let Some((key, name)) = semantic_identity(scene, id) else {
+        let Some(node) = scene.node(id) else {
             continue;
         };
-        let Some(bucket) = groups.get_mut(&key) else {
+        if kind_mask & (1u64 << (node.kind as u32)) == 0 {
+            continue;
+        }
+        let Some(semantics) = scene.a11y(id) else {
             continue;
         };
-        // The hash selects a tiny bucket; exact comparison keeps collisions safe.
-        let Some(group) = bucket
-            .iter_mut()
-            .find(|group| group.name.as_deref() == name)
-        else {
+        let key = (node.kind, semantics.role, semantics.name.as_deref());
+        let Some(group) = groups.get_mut(&key) else {
             continue;
         };
         if is_previous {

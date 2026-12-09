@@ -122,15 +122,40 @@ pub(crate) fn decoration_washes(runtime: &Runtime, id: WidgetId) -> [usize; 3] {
     })
 }
 
+/// Returns `(ordinary_primitive_end, decoration_washes)` for `id` in a single
+/// widget-runtime borrow.
+fn paint_decoration_bounds(runtime: &Runtime, id: WidgetId, pd: &PaintData) -> (usize, [usize; 3]) {
+    runtime.with(|rt| {
+        let rt = rt.borrow();
+        let mut washes = [usize::MAX; 3];
+        for (slot, decoration) in [&rt.ring, &rt.active, &rt.hover].into_iter().enumerate() {
+            if let Some((owner, position)) = decoration.as_ref().and_then(|d| d.background) {
+                if owner == id {
+                    washes[slot] = position;
+                }
+            }
+        }
+        if let Some(tooltip) = rt.hover_tooltips.get(id) {
+            return (tooltip.base_primitive_end.min(pd.primitives.len()), washes);
+        }
+        let mut end = pd.primitives.len();
+        for decoration in [&rt.ring, &rt.active, &rt.hover].into_iter().flatten() {
+            if decoration.border_owner == Some(id) {
+                if let Some(start) = stroke_start(pd, decoration) {
+                    end = end.min(start);
+                }
+            }
+        }
+        (end, washes)
+    })
+}
+
 /// The bounding box of a node's current paint primitives — the rect the ring
 /// hugs. Primitive bounds (not the layout rect) because a stretched layout box
 /// can be wider than the pixels the widget actually painted.
 pub fn paint_bounds(runtime: &Runtime, scene: &Scene, id: WidgetId) -> Option<Rect> {
     let pd = scene.paint(id)?;
-    let primitive_end = ordinary_primitive_end(runtime, id, pd);
-    // A hover or pressed wash is a decoration, not the widget: a toggle's
-    // halo reaches past the control and must not widen the focus ring.
-    let washes = decoration_washes(runtime, id);
+    let (primitive_end, washes) = paint_decoration_bounds(runtime, id, pd);
     // A text area's ring outlines its frame, the surface painted first. Its
     // lines and carets may reach past the frame (rows above a scrolled
     // viewport, a caret at the edge) and must not stretch the ring.
@@ -780,35 +805,6 @@ fn styled_component(
     Some(component)
 }
 
-/// A background was inserted (`delta` 1) or removed (-1) in `owner` at `at`:
-/// moves the recorded colour restores and washes of the decorations still
-/// applied. Strokes are tracked from the end of the list and are unaffected.
-///
-/// Decorations do not always come off in the order they went on: a key can
-/// take hover away from under a held press. The press wash then sits one
-/// primitive lower, and its record has to follow it.
-fn shift_restores(runtime: &Runtime, owner: WidgetId, at: usize, delta: isize) {
-    runtime.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        let rt = &mut *rt;
-        for decoration in [&mut rt.ring, &mut rt.active, &mut rt.hover]
-            .into_iter()
-            .flatten()
-        {
-            for restore in &mut decoration.foreground {
-                if restore.owner == owner && restore.index >= at {
-                    restore.index = restore.index.saturating_add_signed(delta);
-                }
-            }
-            if let Some((wash_owner, position)) = &mut decoration.background {
-                if *wash_owner == owner && *position >= at {
-                    *position = position.saturating_add_signed(delta);
-                }
-            }
-        }
-    });
-}
-
 /// Adjusts the stroke tails of the decorations still applied to `owner` when a
 /// stroke of `prims` primitives is stacked on the end of it (`removed_tail` is
 /// `None`: every existing stroke gains them after it) or taken out of the middle
@@ -879,29 +875,59 @@ fn strip_applied_interaction(
     mut decoration: AppliedInteraction,
     layer: Layer,
 ) -> bool {
-    for restore in &decoration.foreground {
-        // A key can take hover away from under a held press. The press
-        // recoloured on top of hover, so it keeps showing; it must put back
-        // the colour from before hover when it comes off.
-        if pass_restore_up(runtime, layer, restore) {
-            continue;
-        }
-        if let Some(primitive) = scene
-            .paint_mut(restore.owner)
-            .primitives
-            .get_mut(restore.index)
-        {
-            match primitive {
-                Primitive::GlyphQuad { color, .. }
-                | Primitive::Line { color, .. }
-                | Primitive::StrokeRect { color, .. } => {
-                    *color = restore.color;
+    if !decoration.foreground.is_empty() {
+        let has_upper_fg = runtime.with(|rt| {
+            let rt = rt.borrow();
+            let active_has = layer < Layer::Press
+                && rt.active.as_ref().is_some_and(|d| !d.foreground.is_empty());
+            let ring_has =
+                layer < Layer::Ring && rt.ring.as_ref().is_some_and(|d| !d.foreground.is_empty());
+            active_has || ring_has
+        });
+        let mut i = 0;
+        while i < decoration.foreground.len() {
+            let owner = decoration.foreground[i].owner;
+            if has_upper_fg {
+                let restore = &decoration.foreground[i];
+                i += 1;
+                if pass_restore_up(runtime, layer, restore) {
+                    continue;
                 }
-                Primitive::ImageQuad { tint, .. } => *tint = restore.color,
-                // Only a link's underline is recorded as a rect.
-                Primitive::SolidRect { color, .. } => *color = restore.color,
+                if let Some(primitive) = scene
+                    .paint_mut(restore.owner)
+                    .primitives
+                    .get_mut(restore.index)
+                {
+                    match primitive {
+                        Primitive::GlyphQuad { color, .. }
+                        | Primitive::Line { color, .. }
+                        | Primitive::StrokeRect { color, .. } => {
+                            *color = restore.color;
+                        }
+                        Primitive::ImageQuad { tint, .. } => *tint = restore.color,
+                        Primitive::SolidRect { color, .. } => *color = restore.color,
+                    }
+                }
+            } else {
+                // Fast path: no upper layer has foreground restores, so batch
+                // all contiguous restores belonging to `owner` under one `paint_mut`.
+                let primitives = &mut scene.paint_mut(owner).primitives;
+                while i < decoration.foreground.len() && decoration.foreground[i].owner == owner {
+                    let restore = &decoration.foreground[i];
+                    i += 1;
+                    if let Some(primitive) = primitives.get_mut(restore.index) {
+                        match primitive {
+                            Primitive::GlyphQuad { color, .. }
+                            | Primitive::Line { color, .. }
+                            | Primitive::StrokeRect { color, .. } => {
+                                *color = restore.color;
+                            }
+                            Primitive::ImageQuad { tint, .. } => *tint = restore.color,
+                            Primitive::SolidRect { color, .. } => *color = restore.color,
+                        }
+                    }
+                }
             }
-            scene.mark_dirty(restore.owner, DirtyFlags::PAINT);
         }
     }
     if decoration.foreground.capacity() > 0 {
@@ -920,7 +946,6 @@ fn strip_applied_interaction(
                 .primitives
                 .drain(start..start + prims);
             retail_strokes(runtime, owner, Some(decoration.border_tail), prims);
-            scene.mark_dirty(owner, DirtyFlags::PAINT);
         }
     }
     if let Some((owner, position)) = decoration.background {
@@ -931,9 +956,25 @@ fn strip_applied_interaction(
             )
         }) {
             scene.paint_mut(owner).primitives.remove(position);
-            shift_restores(runtime, owner, position, -1);
             runtime.with(|rt| {
-                if let Some(tooltip) = rt.borrow_mut().hover_tooltips.get_mut(owner) {
+                let mut rt = rt.borrow_mut();
+                let rt = &mut *rt;
+                for decoration in [&mut rt.ring, &mut rt.active, &mut rt.hover]
+                    .into_iter()
+                    .flatten()
+                {
+                    for restore in &mut decoration.foreground {
+                        if restore.owner == owner && restore.index >= position {
+                            restore.index = restore.index.saturating_sub(1);
+                        }
+                    }
+                    if let Some((wash_owner, pos)) = &mut decoration.background {
+                        if *wash_owner == owner && *pos >= position {
+                            *pos = pos.saturating_sub(1);
+                        }
+                    }
+                }
+                if let Some(tooltip) = rt.hover_tooltips.get_mut(owner) {
                     if position < tooltip.background {
                         tooltip.background = tooltip.background.saturating_sub(1);
                         tooltip.glyph_start = tooltip.glyph_start.saturating_sub(1);
@@ -942,7 +983,6 @@ fn strip_applied_interaction(
                     tooltip.base_primitive_end = tooltip.base_primitive_end.saturating_sub(1);
                 }
             });
-            scene.mark_dirty(owner, DirtyFlags::PAINT);
         }
     }
     true
@@ -1131,6 +1171,7 @@ fn apply_interaction_style(
     let (geometry, owner) = decoration_geometry(runtime, scene, id)?;
     let component = interaction_component(scene, id);
     let kind = scene.node(id).map(|node| node.kind);
+    let theme = theme_for(runtime, id);
     // A viewport's decoration belongs to the viewport. Its own paint is
     // composited after its content and does not scroll, where paint put on
     // the last thing the content draws would scroll away with it, or sit
@@ -1143,7 +1184,8 @@ fn apply_interaction_style(
     };
     // A button with a block shadow is washed and ringed around its body. The
     // shadow is the ground it stands on, not part of the face.
-    let mut rect = shadowed_button_body(scene, id).unwrap_or(geometry);
+    let shadowed_body = shadowed_button_body(scene, id);
+    let mut rect = shadowed_body.unwrap_or(geometry);
     // A link's box is its glyphs; its wash and ring get room around them.
     if kind == Some(WidgetKind::Link) {
         rect = Rect::new(
@@ -1178,10 +1220,10 @@ fn apply_interaction_style(
             width + 2.0 * RADIO_ROW_PAD,
             rect.height,
         );
-        (row, theme_for(runtime, id).shape.radius(3.0, row.height))
+        (row, theme.shape.radius(3.0, row.height))
     });
     let background = style.background.map(|color| {
-        let shape = theme_for(runtime, id).shape;
+        let shape = theme.shape;
         // A toggle is too small to tint in place: its wash is a soft halo
         // behind the control, round for the round ones.
         // A radio row is washed like any row, not haloed.
@@ -1214,7 +1256,7 @@ fn apply_interaction_style(
             };
             (wash, radius)
         } else {
-            let radius = shadowed_button_body(scene, id)
+            let radius = shadowed_body
                 .and_then(|_| scene.paint(id))
                 .and_then(|paint| match paint.primitives.first() {
                     Some(Primitive::SolidRect { corner_radius, .. }) => Some(*corner_radius),
@@ -1231,9 +1273,13 @@ fn apply_interaction_style(
             .map_or(0, |paint| ordinary_primitive_end(runtime, id, paint));
         let on_top = !halo && own_end == 0;
         let id = if on_top { owner } else { id };
-        let end = scene
-            .paint(id)
-            .map_or(0, |paint| ordinary_primitive_end(runtime, id, paint));
+        let end = if on_top {
+            scene
+                .paint(id)
+                .map_or(0, |paint| ordinary_primitive_end(runtime, id, paint))
+        } else {
+            own_end
+        };
         let position = if halo {
             0
         } else if on_top {
@@ -1278,7 +1324,7 @@ fn apply_interaction_style(
                         _ => None,
                     })
             })
-            .unwrap_or_else(|| theme_for(runtime, id).page);
+            .unwrap_or(theme.page);
         // A link button has no box to tint. Its state is a rule under its
         // words in the label's own colour, as a link in a page has.
         let (rect, color, corner_radius) = match link_rule(runtime, scene, id) {
@@ -1302,18 +1348,26 @@ fn apply_interaction_style(
             }
         };
         // The new rect shifts the later primitives of this node, including the
-        // colour restores of decorations already applied.
-        shift_restores(runtime, id, position, 1);
-        scene.paint_mut(id).primitives.insert(
-            position,
-            Primitive::SolidRect {
-                rect,
-                color,
-                corner_radius,
-            },
-        );
+        // colour restores of decorations already applied and any hover tooltip.
         runtime.with(|rt| {
-            if let Some(tooltip) = rt.borrow_mut().hover_tooltips.get_mut(id) {
+            let mut rt = rt.borrow_mut();
+            let rt = &mut *rt;
+            for decoration in [&mut rt.ring, &mut rt.active, &mut rt.hover]
+                .into_iter()
+                .flatten()
+            {
+                for restore in &mut decoration.foreground {
+                    if restore.owner == id && restore.index >= position {
+                        restore.index += 1;
+                    }
+                }
+                if let Some((wash_owner, pos)) = &mut decoration.background {
+                    if *wash_owner == id && *pos >= position {
+                        *pos += 1;
+                    }
+                }
+            }
+            if let Some(tooltip) = rt.hover_tooltips.get_mut(id) {
                 tooltip.base_primitive_end += 1;
                 if position <= tooltip.background {
                     tooltip.background += 1;
@@ -1322,7 +1376,14 @@ fn apply_interaction_style(
                 }
             }
         });
-        scene.mark_dirty(id, DirtyFlags::PAINT);
+        scene.paint_mut(id).primitives.insert(
+            position,
+            Primitive::SolidRect {
+                rect,
+                color,
+                corner_radius,
+            },
+        );
         (id, position)
     });
 
@@ -1494,7 +1555,16 @@ pub(crate) fn apply_hover_decoration(runtime: &Runtime, scene: &mut Scene, id: W
     let Some(component) = styled_component(runtime, scene, id) else {
         return false;
     };
-    let mut style = interaction_style_for(runtime, id, component, InteractionState::Hover);
+    let style = interaction_style_for(runtime, id, component, InteractionState::Hover);
+    apply_hover_decoration_resolved(runtime, scene, id, style)
+}
+
+fn apply_hover_decoration_resolved(
+    runtime: &Runtime,
+    scene: &mut Scene,
+    id: WidgetId,
+    mut style: InteractionStyle,
+) -> bool {
     // A menu row's wash is half again as strong as a control's: on the menu's
     // own surface the plain wash is the only mark of the row a click runs.
     if scene
@@ -1693,6 +1763,8 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
         skip_overlays: bool,
         offset: Point,
         clip: Option<Rect>,
+        has_handlers: bool,
+        has_rich_links: bool,
     ) -> Option<WidgetId> {
         let (offset, clip) = property_composite_state(scene, id, offset, clip, false);
         if !scene.is_visible(id) || clip.is_some_and(|clip| !clip.contains(p)) {
@@ -1706,7 +1778,11 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
             return None;
         }
         let node = scene.node(id)?;
-        let (child_offset, child_clip) = child_composite_state(scene, id, offset, clip);
+        let (child_offset, child_clip) = if node.kind == WidgetKind::Scroll {
+            child_composite_state(scene, id, offset, clip)
+        } else {
+            (offset, clip)
+        };
         // A wide parent narrows its children through the scene's spatial index
         // (top-most first) instead of testing each one.
         let mut candidates = SmallVec::<[WidgetId; 8]>::new();
@@ -1724,6 +1800,8 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
                     skip_overlays,
                     child_offset,
                     child_clip,
+                    has_handlers,
+                    has_rich_links,
                 ) {
                     return Some(hit);
                 }
@@ -1738,6 +1816,8 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
                     skip_overlays,
                     child_offset,
                     child_clip,
+                    has_handlers,
+                    has_rich_links,
                 ) {
                     return Some(hit);
                 }
@@ -1747,7 +1827,8 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
         // ordinary descendants still win first (so tabs remain clickable and
         // directly droppable), but otherwise its empty pane surface accepts the
         // pointer instead of requiring a visible target control.
-        if contains(scene, id, p, offset)
+        if has_handlers
+            && contains(scene, id, p, offset)
             && runtime.with(|rt| {
                 rt.borrow()
                     .handlers
@@ -1767,7 +1848,9 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
         }
         if !node.kind.is_container()
             && contains(scene, id, p, offset)
-            && rich_link_hit(runtime, id, p, offset)
+            && (!has_rich_links
+                || node.kind != WidgetKind::Link
+                || rich_link_hit(runtime, id, p, offset))
         {
             return Some(id);
         }
@@ -1796,6 +1879,8 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
         root: WidgetId,
         p: Point,
         min_level: u8,
+        has_handlers: bool,
+        has_rich_links: bool,
     ) -> Option<WidgetId> {
         let mut best: Option<((u8, u64), WidgetId)> = None;
         for id in scene.overlays() {
@@ -1836,8 +1921,20 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
                 continue;
             }
             let Some(node) = scene.node(id) else { continue };
-            let mut hit = nested_hit(runtime, scene, root, id, p)
-                .or_else(|| leaf_hit(runtime, scene, id, p, false, offset, clip));
+            let mut hit = nested_hit(runtime, scene, root, id, p, has_handlers, has_rich_links)
+                .or_else(|| {
+                    leaf_hit(
+                        runtime,
+                        scene,
+                        id,
+                        p,
+                        false,
+                        offset,
+                        clip,
+                        has_handlers,
+                        has_rich_links,
+                    )
+                });
             // A modal dialog's layer is the backdrop target: it captures the
             // whole layer after every child has had first chance to hit.
             if hit.is_none()
@@ -1863,6 +1960,8 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
         root: WidgetId,
         parent: WidgetId,
         p: Point,
+        has_handlers: bool,
+        has_rich_links: bool,
     ) -> Option<WidgetId> {
         let mut best: Option<((u8, u64), WidgetId)> = None;
         for id in scene.overlays() {
@@ -1899,53 +1998,116 @@ pub fn hit_test(runtime: &Runtime, scene: &Scene, p: Point) -> Option<WidgetId> 
                 (offset, clip) = property_composite_state(scene, ancestor, offset, clip, spare);
                 (offset, clip) = child_composite_state(scene, ancestor, offset, clip);
             }
-            let hit = nested_hit(runtime, scene, root, id, p)
-                .or_else(|| leaf_hit(runtime, scene, id, p, false, offset, clip));
+            let hit = nested_hit(runtime, scene, root, id, p, has_handlers, has_rich_links)
+                .or_else(|| {
+                    leaf_hit(
+                        runtime,
+                        scene,
+                        id,
+                        p,
+                        false,
+                        offset,
+                        clip,
+                        has_handlers,
+                        has_rich_links,
+                    )
+                });
             if let Some(hit) = hit {
                 best = Some((key, hit));
             }
         }
         best.map(|(_, hit)| hit)
     }
+    let root = scene.root()?;
+    let (has_spotlights, has_dialogs, has_handlers, has_rich_links) = runtime.with(|rt| {
+        let rt = rt.borrow();
+        (
+            !rt.spotlight_ids.is_empty(),
+            !rt.dialog_layer_ids.is_empty(),
+            !rt.handlers.is_empty(),
+            !rt.rich_links.is_empty(),
+        )
+    });
     // A spotlight sits above everything, modal dialogs included. Its callout
     // takes the pointer first, then its dim takes it everywhere outside the
     // hole. Inside the hole (and with no dim) the pointer goes on to what is
     // under it, so the target stays usable.
     // What is marked to stay above the dims comes before every dim.
-    if spotlight::any_mounted(runtime) {
-        let root = scene.root()?;
-        if let Some(hit) = overlay_hit(runtime, scene, root, p, spotlight::EXEMPT_OVERLAY_LEVEL) {
+    if has_spotlights && spotlight::any_mounted(runtime) {
+        if let Some(hit) = overlay_hit(
+            runtime,
+            scene,
+            root,
+            p,
+            spotlight::EXEMPT_OVERLAY_LEVEL,
+            has_handlers,
+            has_rich_links,
+        ) {
             return Some(hit);
         }
-    }
-    for layer in spotlight::layers_front_first(runtime, scene) {
-        let root = scene.root()?;
-        let hit = nested_hit(runtime, scene, root, layer, p)
-            .or_else(|| leaf_hit(runtime, scene, layer, p, false, Point::default(), None));
-        if hit.is_some() {
-            return hit;
-        }
-        if spotlight::swallows(runtime, layer, p) {
-            return Some(layer);
+        for layer in spotlight::layers_front_first(runtime, scene) {
+            let hit = nested_hit(runtime, scene, root, layer, p, has_handlers, has_rich_links)
+                .or_else(|| {
+                    leaf_hit(
+                        runtime,
+                        scene,
+                        layer,
+                        p,
+                        false,
+                        Point::default(),
+                        None,
+                        has_handlers,
+                        has_rich_links,
+                    )
+                });
+            if hit.is_some() {
+                return hit;
+            }
+            if spotlight::swallows(runtime, layer, p) {
+                return Some(layer);
+            }
         }
     }
 
     // A focus-grabbing modal owns the entire input plane even when a modeless
     // dialog was declared later. Search only its layer; a miss inside the layer
     // is the modal backdrop target. Every sibling and lower dialog is inert.
-    if let Some(layer) = dialog::active_modal_layer(runtime, scene) {
-        let root = scene.root()?;
-        let hit = nested_hit(runtime, scene, root, layer, p)
-            .or_else(|| leaf_hit(runtime, scene, layer, p, false, Point::default(), None));
-        if let Some(hit) = hit {
-            return Some(hit);
+    if has_dialogs {
+        if let Some(layer) = dialog::active_modal_layer(runtime, scene) {
+            let hit = nested_hit(runtime, scene, root, layer, p, has_handlers, has_rich_links)
+                .or_else(|| {
+                    leaf_hit(
+                        runtime,
+                        scene,
+                        layer,
+                        p,
+                        false,
+                        Point::default(),
+                        None,
+                        has_handlers,
+                        has_rich_links,
+                    )
+                });
+            if let Some(hit) = hit {
+                return Some(hit);
+            }
+            return scene.composited_rect(layer).contains(p).then_some(layer);
         }
-        return scene.composited_rect(layer).contains(p).then_some(layer);
     }
 
-    let root = scene.root()?;
-    overlay_hit(runtime, scene, root, p, 0)
-        .or_else(|| leaf_hit(runtime, scene, root, p, true, Point::default(), None))
+    overlay_hit(runtime, scene, root, p, 0, has_handlers, has_rich_links).or_else(|| {
+        leaf_hit(
+            runtime,
+            scene,
+            root,
+            p,
+            true,
+            Point::default(),
+            None,
+            has_handlers,
+            has_rich_links,
+        )
+    })
 }
 
 /// Resolves the native-style pointer cursor at a logical scene position.
@@ -2068,11 +2230,11 @@ pub fn cursor_at_with(
     CursorIcon::Default
 }
 
-pub(crate) fn hover_target_at(
+fn hover_target_styled(
     runtime: &Runtime,
     scene: &Scene,
     hit: Option<WidgetId>,
-) -> Option<WidgetId> {
+) -> Option<(WidgetId, InteractionStyle)> {
     let mut current = hit;
     while let Some(id) = current {
         let semantics = scene.a11y(id);
@@ -2082,12 +2244,11 @@ pub(crate) fn hover_target_at(
         if disabled {
             return None;
         }
-        let paints_hover = styled_component(runtime, scene, id).is_some_and(|component| {
-            interaction_style_for(runtime, id, component, InteractionState::Hover)
-                != InteractionStyle::NONE
-        });
-        let hoverable = paints_hover
-            && semantics
+        let hover_style = styled_component(runtime, scene, id)
+            .map(|component| interaction_style_for(runtime, id, component, InteractionState::Hover))
+            .filter(|style| *style != InteractionStyle::NONE);
+        if let Some(style) = hover_style {
+            let hoverable = semantics
                 .map(|a| {
                     let actions = ActionFlags(a.actions);
                     // A button out of the Tab order, such as a close button
@@ -2098,12 +2259,22 @@ pub(crate) fn hover_target_at(
                             && actions.contains(ActionFlags::CLICK))
                 })
                 .unwrap_or(false);
-        if hoverable {
-            return Some(id);
+            if hoverable {
+                return Some((id, style));
+            }
         }
         current = scene.node(id).and_then(|node| node.parent);
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) fn hover_target_at(
+    runtime: &Runtime,
+    scene: &Scene,
+    hit: Option<WidgetId>,
+) -> Option<WidgetId> {
+    hover_target_styled(runtime, scene, hit).map(|(id, _)| id)
 }
 
 /// Whether two decoration targets can touch the same nodes: a decoration stays
@@ -2128,8 +2299,16 @@ pub(super) fn update_control_hover(
     scene: &mut Scene,
     hit: Option<WidgetId>,
 ) -> bool {
-    let next = hover_target_at(runtime, scene, hit);
-    let current = runtime.with(|rt| rt.borrow().hover.as_ref().map(|hover| hover.target));
+    let next_styled = hover_target_styled(runtime, scene, hit);
+    let next = next_styled.map(|(id, _)| id);
+    let (current, ring, active_raw) = runtime.with(|rt| {
+        let rt = rt.borrow();
+        (
+            rt.hover.as_ref().map(|hover| hover.target),
+            rt.ring.as_ref().map(|ring| ring.target),
+            rt.active.as_ref().map(|active| active.target),
+        )
+    });
     if current == next {
         return false;
     }
@@ -2142,10 +2321,7 @@ pub(super) fn update_control_hover(
         current.is_some_and(|old| shares_nodes(scene, target, old))
             || next.is_some_and(|new| shares_nodes(scene, target, new))
     };
-    let ring = runtime.with(|rt| rt.borrow().ring.as_ref().map(|ring| ring.target));
-    let active = runtime
-        .with(|rt| rt.borrow().active.as_ref().map(|active| active.target))
-        .filter(|&target| overlaps(target));
+    let active = active_raw.filter(|&target| overlaps(target));
     // A press that comes off and goes back on lands above the focus ring, so
     // a ring that shares nodes with that press (a link inside a pressed scroll
     // view) has to come off and go back on above it too.
@@ -2159,8 +2335,8 @@ pub(super) fn update_control_hover(
         strip_active_decoration(runtime, scene);
     }
     let mut changed = strip_hover_decoration(runtime, scene);
-    if let Some(id) = next {
-        changed |= apply_hover_decoration(runtime, scene, id);
+    if let Some((id, style)) = next_styled {
+        changed |= apply_hover_decoration_resolved(runtime, scene, id, style);
     }
     if let Some(id) = active {
         changed |= apply_active_decoration(runtime, scene, id);
@@ -2231,72 +2407,88 @@ fn update_pointer_state(
 ) -> bool {
     // While something is dragged, controls under the pointer neither light
     // up nor show tooltips: only drop targets answer, with their preview.
-    let dragging = runtime.with(|rt| rt.borrow().drag_pointer.is_some_and(|c| c.active));
-    let control_changed = update_control_hover(runtime, scene, hit.filter(|_| !dragging));
-    let proximity_changed = runtime.with(|registry| {
-        let mut registry = registry.borrow_mut();
-        let registry = &mut *registry;
-        let captured_source = registry.drag_pointer.map(|capture| capture.source);
-        let ring = registry.ring.as_ref().map(|ring| ring.target);
-        let mut changed = false;
-        for &id in &registry.proximity_ids {
-            let Some(reveal) = registry.proximity_reveals.get_mut(id) else {
-                continue;
-            };
-            let Some(rect) = scene.layout(id).map(|layout| layout.rect) else {
-                continue;
-            };
-            let distance = reveal.distance;
-            let near = point.x >= rect.x - distance
-                && point.x <= rect.right() + distance
-                && point.y >= rect.y - distance
-                && point.y <= rect.bottom() + distance;
-            let visible = near || captured_source == Some(id);
-            if visible != reveal.visible {
-                reveal.visible = visible;
-                emit_drag_handle(runtime, scene, id, visible);
-                scene.mark_dirty(id, DirtyFlags::PAINT);
-                changed = true;
-            }
-        }
-        for &id in &registry.tooltip_ids {
-            // A drop tip shows only for a drag, which shows and hides it.
-            if registry.drop_tips.contains_key(id) {
-                continue;
-            }
-            let Some(tooltip) = registry.hover_tooltips.get_mut(id) else {
-                continue;
-            };
-            // The rect as drawn: a page scrolled under the pointer moves the
-            // control without moving its layout box.
-            let rect = scene.composited_rect(id);
-            let own_menu_open = crate::widgets::context_menu::context_menu_open_for(runtime, id);
-            let allowed = match (registry.tooltip_when.get(id), registry.window) {
-                (Some(query), Some(window)) => query.matches(window),
-                _ => true,
-            };
-            // A cut label under the keyboard focus ring stays shown wherever
-            // the pointer goes.
-            let focused = tooltip.on_focus && ring == Some(id);
-            changed |= show_tooltip(
-                scene,
-                id,
-                tooltip,
-                allowed
-                    && !dragging
-                    && !own_menu_open
-                    && (focused
-                        || (!held
-                            && (may_show_tooltips || tooltip.visible)
-                            && rect.contains(point)
-                            && uncovered(scene, id, hit))),
-            );
-        }
-        changed
+    let (dragging, has_proximity_or_tooltips, has_hover_within) = runtime.with(|rt| {
+        let rt = rt.borrow();
+        (
+            rt.drag_pointer.is_some_and(|c| c.active),
+            !rt.proximity_ids.is_empty() || !rt.tooltip_ids.is_empty(),
+            !rt.hover_within_ids.is_empty(),
+        )
     });
+    let control_changed = update_control_hover(runtime, scene, hit.filter(|_| !dragging));
+    let proximity_changed = if has_proximity_or_tooltips {
+        runtime.with(|registry| {
+            let mut registry = registry.borrow_mut();
+            let registry = &mut *registry;
+            let captured_source = registry.drag_pointer.map(|capture| capture.source);
+            let ring = registry.ring.as_ref().map(|ring| ring.target);
+            let mut changed = false;
+            for &id in &registry.proximity_ids {
+                let Some(reveal) = registry.proximity_reveals.get_mut(id) else {
+                    continue;
+                };
+                let Some(rect) = scene.layout(id).map(|layout| layout.rect) else {
+                    continue;
+                };
+                let distance = reveal.distance;
+                let near = point.x >= rect.x - distance
+                    && point.x <= rect.right() + distance
+                    && point.y >= rect.y - distance
+                    && point.y <= rect.bottom() + distance;
+                let visible = near || captured_source == Some(id);
+                if visible != reveal.visible {
+                    reveal.visible = visible;
+                    emit_drag_handle(runtime, scene, id, visible);
+                    scene.mark_dirty(id, DirtyFlags::PAINT);
+                    changed = true;
+                }
+            }
+            for &id in &registry.tooltip_ids {
+                // A drop tip shows only for a drag, which shows and hides it.
+                if registry.drop_tips.contains_key(id) {
+                    continue;
+                }
+                let Some(tooltip) = registry.hover_tooltips.get_mut(id) else {
+                    continue;
+                };
+                // The rect as drawn: a page scrolled under the pointer moves the
+                // control without moving its layout box.
+                let rect = scene.composited_rect(id);
+                let own_menu_open =
+                    crate::widgets::context_menu::context_menu_open_for(runtime, id);
+                let allowed = match (registry.tooltip_when.get(id), registry.window) {
+                    (Some(query), Some(window)) => query.matches(window),
+                    _ => true,
+                };
+                // A cut label under the keyboard focus ring stays shown wherever
+                // the pointer goes.
+                let focused = tooltip.on_focus && ring == Some(id);
+                changed |= show_tooltip(
+                    scene,
+                    id,
+                    tooltip,
+                    allowed
+                        && !dragging
+                        && !own_menu_open
+                        && (focused
+                            || (!held
+                                && (may_show_tooltips || tooltip.visible)
+                                && rect.contains(point)
+                                && uncovered(scene, id, hit))),
+                );
+            }
+            changed
+        })
+    } else {
+        false
+    };
     // A handler changes the app's own state, and the app shows that on the
     // next frame: an area the pointer entered or left wants one.
-    let within_changed = report_hover_within(runtime, scene, point, hit);
+    let within_changed = if has_hover_within {
+        report_hover_within(runtime, scene, point, hit)
+    } else {
+        false
+    };
     control_changed | proximity_changed | within_changed
 }
 
