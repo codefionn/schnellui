@@ -5,7 +5,7 @@
 use super::*;
 use schnellui::a11y::Role;
 use schnellui::scene::{Point, Primitive, WidgetId};
-use schnellui::widgets::{Column, ListRow, Text};
+use schnellui::widgets::{Button, Column, ListRow, Stack, Text};
 
 const LONG: &str = "a project name far too long for the narrow row it sits in";
 
@@ -131,6 +131,30 @@ fn an_ellipsized_text_shows_whole_under_the_pointer_when_it_is_cut() {
     app.update_pointer_proximity(centre(&app, text));
     app.frame();
     assert!(glyphs(&app, text) > hidden);
+}
+
+#[test]
+fn a_button_over_a_cut_text_still_takes_the_press() {
+    // A tile's name under the tile's own button, as a call grid lays them out.
+    let mut app = App::mount_with_size(
+        Stack::new()
+            .size(120.0, 40.0)
+            .child(Text::new(LONG).size(14.0).ellipsis())
+            .child(
+                Button::new("Show larger")
+                    .tooltip("Show larger")
+                    .width(120.0)
+                    .height(40.0)
+                    .on_click(|| {}),
+            ),
+        400,
+        200,
+    );
+    app.frame();
+    let text = app.find_widget(Role::Label, Some(LONG)).unwrap();
+    let button = app.find_widget(Role::Button, Some("Show larger")).unwrap();
+    assert_eq!(app.tooltip_label(text).as_deref(), Some(LONG));
+    assert_eq!(app.hit_test(centre(&app, text)), Some(button));
 }
 
 #[test]

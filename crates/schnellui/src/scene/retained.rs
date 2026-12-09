@@ -1337,6 +1337,18 @@ impl Scene {
         true
     }
 
+    /// Puts an existing overlay under every other overlay of its level, such as a
+    /// label that is lifted only for its tooltip: a control of that level over it
+    /// still paints on top and takes the press.
+    pub fn send_overlay_to_back(&mut self, id: WidgetId) -> bool {
+        if !self.is_overlay(id) {
+            return false;
+        }
+        self.overlay_order.insert(id, 0);
+        self.mark_dirty(id, DirtyFlags::PAINT);
+        true
+    }
+
     /// Replaces a node's paint fragments in place — `clear()`-then-`extend()` on
     /// the grow-only primitive `Vec` (§4.4), so re-emitting the same number of
     /// primitives reallocates nothing. Marks **paint-dirty**.

@@ -220,6 +220,10 @@ pub fn emit_wrapped_paint(
                     };
                     register_hover_tooltip(runtime, scene, shaper, atlas, id, &label, size, scale);
                     elevate_tooltip_host(scene, id);
+                    // The label is lifted after the controls round it were, so it
+                    // came out on top of them: a button laid over a cut name lost
+                    // its press to the name. Text stays under the controls.
+                    scene.send_overlay_to_back(id);
                     position_hover_tooltip(runtime, scene, id);
                 }
             }
