@@ -3,6 +3,11 @@ use super::window_renderer::WindowRenderer;
 use super::*;
 
 impl ApplicationHandler<PlatformEvent> for WindowedApp {
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Tray and menu Quit, the debug server and autoclose all end here.
+        self.report_final_geometry();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // `resumed` can fire more than once; only create the window once.
         if self.window.is_some() || self.started {
@@ -1519,11 +1524,19 @@ impl WindowedApp {
 
     /// The window moved: its position is part of the geometry the app saves.
     pub(super) fn on_moved(&mut self, position: winit::dpi::PhysicalPosition<i32>) -> EventTail {
-        let size = match &self.window {
-            Some(window) => window.inner_size(),
-            None => return EventTail::Skip,
+        let Some(window) = &self.window else {
+            return EventTail::Skip;
         };
-        self.note_geometry(size, Some(position));
+        // A move carries only the position. Platforms send it before the
+        // `Resized` of the same change (Windows WM_WINDOWPOSCHANGED, X11
+        // ConfigureNotify), when the inner size is already the maximized one
+        // but the maximized flag is not refreshed yet, so the size stays the
+        // tracked one.
+        let mut seen = self.observed_geometry(window.inner_size(), Some(position));
+        if let Some(current) = self.multi.geometry.current() {
+            seen.size = current.size;
+        }
+        self.multi.geometry.observe(Instant::now(), seen);
         EventTail::Skip
     }
 

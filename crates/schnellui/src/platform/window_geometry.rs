@@ -227,13 +227,23 @@ impl From<Observed> for WindowGeometry {
     }
 }
 
+/// A window's normal inner size and outer position.
+type NormalRect = ((f32, f32), Option<(i32, i32)>);
+
 /// Follows one window's geometry and says when to report it.
 #[derive(Default)]
 pub(crate) struct GeometryTracker {
     /// A geometry to open the window with, taken when it opens.
     pub(crate) pending: Option<WindowGeometry>,
     current: Option<WindowGeometry>,
+    /// The normal (not maximized, not full screen) size and position as of
+    /// the last idle pass. Platforms send `Moved` with the maximized rect
+    /// before the `Resized` that says the window is maximized, so the switch
+    /// to maximized takes its normal geometry from here, not from `current`.
+    settled: Option<NormalRect>,
     due: Option<Instant>,
+    /// Set once the final report went out, so a second quit path reports nothing.
+    finished: bool,
 }
 
 impl GeometryTracker {
@@ -244,8 +254,22 @@ impl GeometryTracker {
 
     /// Sets the starting geometry without scheduling a report.
     pub(crate) fn seed(&mut self, geometry: WindowGeometry) {
+        if !geometry.maximized && !geometry.fullscreen {
+            self.settled = Some((geometry.size, geometry.position));
+        }
         self.current = Some(geometry);
         self.due = None;
+    }
+
+    /// Remembers the current normal geometry. The host calls this in each
+    /// idle pass, after the events of one change have all arrived. Copies two
+    /// small values; never allocates.
+    pub(crate) fn settle(&mut self) {
+        if let Some(current) = &self.current {
+            if !current.maximized && !current.fullscreen {
+                self.settled = Some((current.size, current.position));
+            }
+        }
     }
 
     /// Records what the window looks like now. Schedules a report when it
@@ -262,8 +286,17 @@ impl GeometryTracker {
         };
         if let Some(previous) = &self.current {
             if next.maximized || next.fullscreen {
-                next.size = previous.size;
-                next.position = previous.position;
+                let was_normal = !previous.maximized && !previous.fullscreen;
+                match self.settled {
+                    Some((size, position)) if was_normal => {
+                        next.size = size;
+                        next.position = position;
+                    }
+                    _ => {
+                        next.size = previous.size;
+                        next.position = previous.position;
+                    }
+                }
             } else if next.position.is_none() {
                 next.position = previous.position;
             }
@@ -293,9 +326,14 @@ impl GeometryTracker {
         }
     }
 
-    /// The geometry to report as the window closes.
+    /// The geometry to report as the window closes. `None` after the first
+    /// call, so the several quit paths report a window once.
     pub(crate) fn finish(&mut self) -> Option<WindowGeometry> {
         self.due = None;
+        if self.finished {
+            return None;
+        }
+        self.finished = true;
         self.current.clone()
     }
 }

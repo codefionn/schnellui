@@ -2301,6 +2301,7 @@ impl WindowedApp {
                 let reply = self.route_debug_command(None, request.window, request.command);
                 let _ = request.reply.send(reply);
                 if quit {
+                    self.report_final_geometry();
                     return true;
                 }
             }

@@ -118,6 +118,9 @@ impl WindowedApp {
             }
         }
         self.sweep_children();
+        if quit {
+            self.report_final_geometry();
+        }
         quit
     }
 
@@ -415,6 +418,10 @@ impl WindowedApp {
             return;
         }
         let due = |window: &WindowedApp| window.multi.geometry.deadline().is_some_and(|d| now >= d);
+        self.multi.geometry.settle();
+        for child in &mut self.multi.children {
+            child.multi.geometry.settle();
+        }
         if due(self) {
             if let Some(geometry) = self.multi.geometry.take_due(now) {
                 self.app
@@ -431,7 +438,9 @@ impl WindowedApp {
         }
     }
 
-    /// Reports the geometry of every open window as the app quits.
+    /// Reports the geometry of every open window as the app quits. Every quit
+    /// path calls this (the native loop through `exiting`); a window reports
+    /// once however many of them run.
     pub(super) fn report_final_geometry(&mut self) {
         if self.is_secondary() {
             return;

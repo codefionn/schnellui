@@ -3757,6 +3757,63 @@ mod multi_window {
     }
 
     #[test]
+    fn a_move_before_the_maximize_resize_keeps_the_normal_geometry() {
+        let mut rig = rig();
+        let sink = geometry_sink(&mut rig);
+        rig.host.on_resized(PhysicalSize::new(500, 420));
+        let seen = rig.host.observed_geometry(
+            PhysicalSize::new(500, 420),
+            Some(winit::dpi::PhysicalPosition::new(30, 40)),
+        );
+        rig.host
+            .multi
+            .geometry
+            .observe(std::time::Instant::now(), seen);
+        let now = std::time::Instant::now();
+        rig.host
+            .report_geometry(now + std::time::Duration::from_secs(1));
+        sink.borrow_mut().clear();
+        // Windows and X11 order: Moved with the maximized rect and the stale
+        // maximized flag, then Resized once the window is maximized.
+        let seen = rig.host.observed_geometry(
+            PhysicalSize::new(1920, 1080),
+            Some(winit::dpi::PhysicalPosition::new(-8, -8)),
+        );
+        rig.host
+            .multi
+            .geometry
+            .observe(std::time::Instant::now(), seen);
+        rig.host.frame.maximized = true;
+        rig.host.on_resized(PhysicalSize::new(1920, 1080));
+        rig.host
+            .report_geometry(now + std::time::Duration::from_secs(3));
+        let got = sink.borrow();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1.maximized);
+        assert_eq!(got[0].1.size, (500.0, 420.0));
+        assert_eq!(got[0].1.position, Some((30, 40)));
+    }
+
+    #[test]
+    fn a_controller_quit_reports_the_final_geometry_once() {
+        let mut rig = rig();
+        let sink = geometry_sink(&mut rig);
+        let key = rig.open("Inspector");
+        rig.host.on_resized(PhysicalSize::new(510, 410));
+        rig.child(key).on_resized(PhysicalSize::new(300, 200));
+        rig.windows
+            .request(WindowKey::PRIMARY, crate::WindowRequest::Quit);
+        assert!(rig.pump(), "the run ends");
+        rig.host.report_final_geometry();
+        let got = sink.borrow();
+        assert_eq!(got.len(), 2, "each window reports once: {got:?}");
+        assert_eq!(got[0].0, WindowKey::PRIMARY);
+        assert_eq!(got[0].1.size, (510.0, 410.0));
+        assert_eq!(got[1].0, key);
+        assert_eq!(got[1].1.size, (300.0, 200.0));
+    }
+
+    #[test]
     fn closing_a_secondary_window_reports_its_geometry() {
         let mut rig = rig();
         let sink = geometry_sink(&mut rig);
