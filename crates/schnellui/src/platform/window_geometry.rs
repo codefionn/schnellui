@@ -148,12 +148,22 @@ pub struct RestoredGeometry {
 /// reads nor sets positions) the position is always dropped. An empty monitor
 /// list means the monitors are unknown: the size is kept and the position
 /// dropped. Returns `None` when the saved size is not usable.
+///
+/// `scale` is the host's physical pixels per logical pixel (the app scale),
+/// the unit the saved size is in. Monitor sizes are compared in physical
+/// pixels through it; [`MonitorInfo::scale_factor`] is not used here.
 #[must_use]
 pub fn clamp_geometry(
     saved: &WindowGeometry,
     monitors: &[MonitorInfo],
     can_position: bool,
+    scale: f64,
 ) -> Option<RestoredGeometry> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
     let (mut width, mut height) = saved.size;
     if !(width.is_finite() && height.is_finite() && width >= 1.0 && height >= 1.0) {
         return None;
@@ -162,11 +172,8 @@ pub fn clamp_geometry(
     if monitors.is_empty() {
         position = None;
     } else {
-        // The largest monitor by logical area.
-        let logical = |m: &MonitorInfo| {
-            let scale = m.scale_factor.max(0.01);
-            (m.size.0 as f64 / scale, m.size.1 as f64 / scale)
-        };
+        // The largest monitor by area, in the app's logical px.
+        let logical = |m: &MonitorInfo| (m.size.0 as f64 / scale, m.size.1 as f64 / scale);
         let (max_w, max_h) = monitors
             .iter()
             .map(logical)
@@ -180,7 +187,6 @@ pub fn clamp_geometry(
                 .as_ref()
                 .is_some_and(|name| !monitors.iter().any(|m| m.name.as_ref() == Some(name)));
             let grabbable = monitors.iter().any(|m| {
-                let scale = m.scale_factor.max(0.01);
                 let (mx, my) = (m.position.0 as i64, m.position.1 as i64);
                 let (mw, mh) = (m.size.0 as i64, m.size.1 as i64);
                 if (y as i64) < my || (y as i64) >= my + mh {
@@ -371,7 +377,7 @@ mod tests {
     #[test]
     fn a_geometry_on_a_present_monitor_is_kept() {
         let monitors = [monitor("A", 0, 0, 1920, 1080, 1.0)];
-        let got = clamp_geometry(&saved().maximized(true), &monitors, true).unwrap();
+        let got = clamp_geometry(&saved().maximized(true), &monitors, true, 1.0).unwrap();
         assert_eq!(got.size, (800.0, 600.0));
         assert_eq!(got.position, Some((100, 100)));
         assert!(got.maximized);
@@ -380,7 +386,7 @@ mod tests {
     #[test]
     fn a_missing_monitor_drops_the_position() {
         let monitors = [monitor("B", 0, 0, 1920, 1080, 1.0)];
-        let got = clamp_geometry(&saved(), &monitors, true).unwrap();
+        let got = clamp_geometry(&saved(), &monitors, true, 1.0).unwrap();
         assert_eq!(got.position, None);
         assert_eq!(got.size, (800.0, 600.0));
     }
@@ -389,11 +395,11 @@ mod tests {
     fn a_title_bar_off_screen_drops_the_position() {
         let monitors = [monitor("A", 0, 0, 1920, 1080, 1.0)];
         for (x, y) in [(5000, 100), (100, 2000), (100, -300), (-790, 100)] {
-            let got = clamp_geometry(&saved().position(x, y), &monitors, true).unwrap();
+            let got = clamp_geometry(&saved().position(x, y), &monitors, true, 1.0).unwrap();
             assert_eq!(got.position, None, "{x},{y}");
         }
         // 60 logical px of the top edge are still on the monitor.
-        let got = clamp_geometry(&saved().position(-740, 10), &monitors, true).unwrap();
+        let got = clamp_geometry(&saved().position(-740, 10), &monitors, true, 1.0).unwrap();
         assert_eq!(got.position, Some((-740, 10)));
     }
 
@@ -406,7 +412,7 @@ mod tests {
         let mut g = saved().position(2500, 50);
         g.monitor = Some("B".into());
         assert_eq!(
-            clamp_geometry(&g, &monitors, true).unwrap().position,
+            clamp_geometry(&g, &monitors, true, 1.0).unwrap().position,
             Some((2500, 50))
         );
     }
@@ -415,37 +421,50 @@ mod tests {
     fn an_oversize_window_shrinks_to_the_largest_monitor() {
         let monitors = [
             monitor("A", 0, 0, 1280, 720, 1.0),
-            monitor("B", 1280, 0, 2560, 1440, 2.0),
+            monitor("B", 1280, 0, 2560, 1440, 1.5),
         ];
         let big = WindowGeometry::new(5000.0, 4000.0);
-        let got = clamp_geometry(&big, &monitors, true).unwrap();
-        // The largest monitor is 1280x720 logical (B at scale 2) or A, same area.
-        assert!(
-            got.size.0 <= 1280.0 && got.size.1 <= 720.0,
-            "{:?}",
-            got.size
-        );
+        // App scale 1: B's 2560x1440 physical px are 2560x1440 app px,
+        // whatever the monitor's own scale.
+        let got = clamp_geometry(&big, &monitors, true, 1.0).unwrap();
+        assert_eq!(got.size, (2560.0, 1440.0));
         assert_eq!(got.position, None);
+        // A window the user left at 2000x1200 physical comes back unchanged.
+        let got =
+            clamp_geometry(&WindowGeometry::new(2000.0, 1200.0), &monitors, true, 1.0).unwrap();
+        assert_eq!(got.size, (2000.0, 1200.0));
+        // App scale 2 on the same monitors: at most 1280x720 app px fit.
+        let got = clamp_geometry(&big, &monitors, true, 2.0).unwrap();
+        assert_eq!(got.size, (1280.0, 720.0));
     }
 
     #[test]
     fn a_scale_change_keeps_the_logical_size() {
-        let monitors = [monitor("A", 0, 0, 3840, 2160, 2.0)];
+        // The monitor's own scale (1) differs from the app scale (2).
+        let monitors = [monitor("A", 0, 0, 1920, 1080, 1.0)];
         let mut g = saved().position(100, 100);
         g.scale_factor = 1.0;
-        let got = clamp_geometry(&g, &monitors, true).unwrap();
-        assert_eq!(got.size, (800.0, 600.0));
+        let got = clamp_geometry(&g, &monitors, true, 2.0).unwrap();
+        assert_eq!(got.size, (800.0, 540.0));
         assert_eq!(got.position, Some((100, 100)));
-        // The top edge is 1600 physical px wide at scale 2; only 24 logical
-        // px of it lie left of the monitor's right edge here.
-        let got = clamp_geometry(&g.clone().position(3800, 100), &monitors, true).unwrap();
+        // A saved 1900x1000 would open at 3800x2000 physical: it shrinks to
+        // the monitor's 960x540 app px.
+        let got =
+            clamp_geometry(&WindowGeometry::new(1900.0, 1000.0), &monitors, true, 2.0).unwrap();
+        assert_eq!(got.size, (960.0, 540.0));
+        // The top edge is 1600 physical px wide at app scale 2; at x 1860
+        // only 60 physical px (30 app px) are on the monitor, under 48 * 2.
+        let got = clamp_geometry(&g.clone().position(1860, 100), &monitors, true, 2.0).unwrap();
         assert_eq!(got.position, None);
+        // The same spot keeps its position at app scale 1 (60 >= 48).
+        let got = clamp_geometry(&g.clone().position(1860, 100), &monitors, true, 1.0).unwrap();
+        assert_eq!(got.position, Some((1860, 100)));
     }
 
     #[test]
     fn wayland_has_no_position() {
         let monitors = [monitor("A", 0, 0, 1920, 1080, 1.0)];
-        let got = clamp_geometry(&saved().maximized(true), &monitors, false).unwrap();
+        let got = clamp_geometry(&saved().maximized(true), &monitors, false, 1.0).unwrap();
         assert_eq!(got.position, None);
         assert_eq!(got.size, (800.0, 600.0));
         assert!(got.maximized);
@@ -453,15 +472,15 @@ mod tests {
 
     #[test]
     fn unknown_monitors_keep_the_size_only() {
-        let got = clamp_geometry(&saved(), &[], true).unwrap();
+        let got = clamp_geometry(&saved(), &[], true, 1.0).unwrap();
         assert_eq!(got.position, None);
         assert_eq!(got.size, (800.0, 600.0));
     }
 
     #[test]
     fn an_unusable_size_is_refused() {
-        assert!(clamp_geometry(&WindowGeometry::new(f32::NAN, 10.0), &[], true).is_none());
-        assert!(clamp_geometry(&WindowGeometry::new(0.0, 10.0), &[], true).is_none());
+        assert!(clamp_geometry(&WindowGeometry::new(f32::NAN, 10.0), &[], true, 1.0).is_none());
+        assert!(clamp_geometry(&WindowGeometry::new(0.0, 10.0), &[], true, 1.0).is_none());
     }
 
     fn observed(w: f32, h: f32, maximized: bool) -> Observed {

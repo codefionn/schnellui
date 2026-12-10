@@ -357,8 +357,8 @@ impl WindowedApp {
             None if !self.is_secondary() => self.app.take_window_geometry(),
             None => None,
         }?;
-        let plan = crate::platform::clamp_geometry(&saved, monitors, can_position)?;
         let scale = self.app.scale();
+        let plan = crate::platform::clamp_geometry(&saved, monitors, can_position, scale as f64)?;
         self.init_phys = PhysicalSize::new(
             (plan.size.0 * scale).round().max(1.0) as u32,
             (plan.size.1 * scale).round().max(1.0) as u32,
