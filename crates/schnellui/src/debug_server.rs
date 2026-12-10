@@ -184,12 +184,16 @@ pub(crate) enum DebugCommand {
     GlobalShortcutTrigger(DebugGlobalShortcut),
     GlobalMenu,
     GlobalMenuTrigger(DebugGlobalMenuItem),
+    /// Lists the open windows with their keys, titles and sizes.
+    Windows,
     Quit,
 }
 
 #[derive(Debug)]
 pub(crate) struct DebugRequest {
     pub(crate) command: DebugCommand,
+    /// The window the command targets, by key. `None` is the primary window.
+    pub(crate) window: Option<u64>,
     pub(crate) reply: SyncSender<DebugReply>,
 }
 
@@ -510,9 +514,11 @@ fn handle_connection(
 ) {
     let reply = match read_http_request(&mut stream)
         .and_then(|request| access.check(&request).map(|()| request))
-        .and_then(route_request)
-    {
-        Ok(Some(command)) => dispatch(command, send),
+        .and_then(|request| {
+            let window = request_window(&request);
+            route_request(request).map(|command| command.map(|command| (command, window)))
+        }) {
+        Ok(Some((command, window))) => dispatch(command, window, send),
         Ok(None) => DebugReply::json(
             200,
             json!({
@@ -533,6 +539,7 @@ fn handle_connection(
                     "resize": "POST /v1/resize",
                     "ime": "POST /v1/ime",
                     "key": "POST /v1/key",
+                    "windows": "GET /v1/windows",
                     "quit": "POST /v1/quit"
                 }
             }),
@@ -542,10 +549,15 @@ fn handle_connection(
     let _ = write_http_reply(&mut stream, reply);
 }
 
-fn dispatch(command: DebugCommand, send: &impl Fn(DebugRequest) -> bool) -> DebugReply {
+fn dispatch(
+    command: DebugCommand,
+    window: Option<u64>,
+    send: &impl Fn(DebugRequest) -> bool,
+) -> DebugReply {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     if !send(DebugRequest {
         command,
+        window,
         reply: reply_tx,
     }) {
         return DebugReply::error(503, "UI event loop is not available");
@@ -635,8 +647,32 @@ fn read_http_request(stream: &mut impl Read) -> Result<HttpRequest, DebugReply> 
     })
 }
 
+/// The window a request targets: a `window` query parameter or a `window`
+/// field in a JSON object body, both a window key. `None` is the primary window.
+fn request_window(request: &HttpRequest) -> Option<u64> {
+    let query = request.path.split_once('?').map(|(_, query)| query);
+    let from_query = query
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .find_map(|pair| pair.strip_prefix("window="))
+        .and_then(|value| value.parse().ok());
+    from_query.or_else(|| {
+        if request.body.is_empty() {
+            return None;
+        }
+        serde_json::from_slice::<serde_json::Value>(&request.body)
+            .ok()?
+            .get("window")?
+            .as_u64()
+    })
+}
+
 fn route_request(request: HttpRequest) -> Result<Option<DebugCommand>, DebugReply> {
-    let command = match (request.method.as_str(), request.path.as_str()) {
+    let path = request
+        .path
+        .split_once('?')
+        .map_or(request.path.as_str(), |(path, _)| path);
+    let command = match (request.method.as_str(), path) {
         ("GET", "/") | ("GET", "/v1/health") => return Ok(None),
         ("GET", "/v1/tree") => DebugCommand::Tree,
         ("GET", "/v1/status") => DebugCommand::Status,
@@ -661,6 +697,7 @@ fn route_request(request: HttpRequest) -> Result<Option<DebugCommand>, DebugRepl
         ("POST", "/v1/global-menu/trigger") => {
             DebugCommand::GlobalMenuTrigger(parse_json(&request.body)?)
         }
+        ("GET", "/v1/windows") => DebugCommand::Windows,
         ("POST", "/v1/quit") => DebugCommand::Quit,
         _ => return Err(DebugReply::error(404, "unknown debug endpoint")),
     };
@@ -731,6 +768,36 @@ mod tests {
         };
         assert_eq!(request.id, "toggle");
         assert_eq!(request.phase.as_deref(), Some("press"));
+    }
+
+    #[test]
+    fn routes_the_windows_list_and_the_window_a_request_targets() {
+        let request = |method: &str, path: &str, body: &str| HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        };
+        let list = request("GET", "/v1/windows", "");
+        assert_eq!(request_window(&list), None);
+        assert!(matches!(
+            route_request(list).unwrap().unwrap(),
+            DebugCommand::Windows
+        ));
+        let shot = request("GET", "/v1/screenshot?window=3", "");
+        assert_eq!(request_window(&shot), Some(3));
+        assert!(matches!(
+            route_request(shot).unwrap().unwrap(),
+            DebugCommand::Screenshot
+        ));
+        let click = request("POST", "/v1/pointer/click", r#"{"x":1,"y":2,"window":2}"#);
+        assert_eq!(request_window(&click), Some(2));
+        assert!(matches!(
+            route_request(click).unwrap().unwrap(),
+            DebugCommand::PointerClick(_)
+        ));
+        let plain = request("POST", "/v1/pointer/click", r#"{"x":1,"y":2}"#);
+        assert_eq!(request_window(&plain), None);
     }
 
     #[test]

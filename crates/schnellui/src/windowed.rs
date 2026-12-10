@@ -75,6 +75,8 @@ enum PlatformEvent {
     /// The app's own title bar asked the window to minimize, maximize or close.
     Window(WindowRequest),
     Debug(DebugRequest),
+    /// An event for a secondary window, sent through its own redraw signal.
+    ForWindow(crate::WindowKey, Box<PlatformEvent>),
 }
 
 /// A clonable native-window wake handle suitable for PTY and other worker
@@ -116,6 +118,9 @@ pub enum WindowRequest {
 enum WakeTarget {
     Window(EventLoopProxy<PlatformEvent>),
     Headless(mpsc::Sender<PlatformEvent>),
+    /// A secondary window's wake: the host's own, with the window's key on
+    /// every event.
+    Child(Box<WakeTarget>, crate::WindowKey),
 }
 
 impl WakeTarget {
@@ -123,6 +128,7 @@ impl WakeTarget {
         match self {
             Self::Window(proxy) => proxy.send_event(event).is_ok(),
             Self::Headless(sender) => sender.send(event).is_ok(),
+            Self::Child(host, key) => host.send(PlatformEvent::ForWindow(*key, Box::new(event))),
         }
     }
 }
@@ -672,10 +678,13 @@ struct WindowedApp {
     /// The host's structural update hook. Ordinary input polls it immediately;
     /// scroll input defers it to the native redraw so a wheel burst coalesces.
     remount: Option<Box<dyn FnMut(schnellui::scene::Size) -> Option<WindowUpdate>>>,
+    /// Which window this is, and the secondary windows the primary one hosts.
+    multi: multi::MultiWindow,
 }
 
 mod event_handler;
 mod frame;
+mod multi;
 // Also built for the crate's own tests, which drive the real pointer and key paths.
 #[cfg(any(test, feature = "fuzzing"))]
 #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]

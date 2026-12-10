@@ -461,6 +461,7 @@ impl App {
         self.inherit_global_menu(previous);
         self.inherit_tray(previous);
         self.inherit_jump_list(previous);
+        self.inherit_windows(previous);
         self.navigation_handler = previous.navigation_handler.take();
         self.escape_handler = previous.escape_handler.take();
         self.focused_key_bindings = std::mem::take(&mut previous.focused_key_bindings);
@@ -561,6 +562,9 @@ impl App {
         }
         if self.tray.is_unused() {
             self.inherit_tray(previous);
+        }
+        if self.windows_unused() {
+            self.inherit_windows(previous);
         }
     }
 

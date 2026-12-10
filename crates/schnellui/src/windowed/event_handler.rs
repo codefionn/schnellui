@@ -17,80 +17,29 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
         self.open_window(event_loop);
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        self.remount_trigger = window_event_name(&event);
-        // Only pointer-related events, or a scene whose structure or geometry moved
-        // under the pointer, can change the semantic cursor.
-        let pointer_event = matches!(
-            event,
-            WindowEvent::CursorMoved { .. }
-                | WindowEvent::CursorLeft { .. }
-                | WindowEvent::CursorEntered { .. }
-                | WindowEvent::MouseInput { .. }
-                | WindowEvent::MouseWheel { .. }
-                | WindowEvent::Touch(_)
-                | WindowEvent::Focused(_)
-        );
-        if matches!(
-            event,
-            WindowEvent::KeyboardInput { .. }
-                | WindowEvent::Ime(_)
-                | WindowEvent::CursorMoved { .. }
-                | WindowEvent::MouseInput { .. }
-                | WindowEvent::MouseWheel { .. }
-                | WindowEvent::Touch(_)
-        ) {
-            self.app.note_input();
-        }
-        // AccessKit needs focus, move, and resize notifications before the app
-        // handles them. This ordering is part of the adapter contract.
-        if let (Some(accessibility), Some(window)) =
-            (self.accessibility.as_mut(), self.window.as_ref())
-        {
-            accessibility.process_event(window.as_ref(), &event);
-        }
-        let tail = match event {
-            WindowEvent::CloseRequested => self.on_close_requested(event_loop),
-            WindowEvent::ModifiersChanged(m) => self.on_modifiers_changed(m),
-            WindowEvent::Focused(false) => self.on_focus_lost(),
-            WindowEvent::Focused(true) => self.on_focus_gained(),
-            WindowEvent::ThemeChanged(native) => self.on_theme_changed(native),
-            WindowEvent::KeyboardInput { event, .. } => self.on_keyboard_input(event_loop, event),
-            WindowEvent::Ime(ime) => self.on_ime(ime),
-            WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
-            WindowEvent::CursorLeft { .. } => self.on_cursor_left(),
-            WindowEvent::MouseInput { state, button, .. } => self.on_mouse_input(state, button),
-            WindowEvent::MouseWheel { delta, .. } => self.on_mouse_wheel(delta),
-            WindowEvent::Resized(size) => self.on_resized(size),
-            WindowEvent::RedrawRequested => self.on_redraw_requested(),
-            _ => EventTail::Normal,
-        };
-        if tail == EventTail::Skip {
-            return;
-        }
-        // An input handler above may have asked the host for a different screen
-        // (e.g. a switcher tab's on:select) — swap the new tree in under the live
-        // window before going back to sleep (SOUL §8).
-        if tail == EventTail::Normal {
-            self.poll_remount();
-        }
-        // Scroll offsets and paint marks move content under a still pointer, and
-        // registered cursor providers may depend on arbitrary state.
-        if pointer_event
-            || !self.app.cursor_bindings.is_empty()
-            || self.cursor_synced_key != Some(self.cursor_sync_state())
-        {
-            self.sync_cursor();
-        }
-        if self.autoclose_elapsed() {
-            event_loop.exit();
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // A secondary window's events belong to its own host state. The primary
+        // window also takes events for ids it does not know, as it always has.
+        match self.child_for_window(id) {
+            Some(index) => {
+                self.multi.children[index].handle_window_event(event_loop, event);
+                self.sweep_children();
+            }
+            // A window that is gone (a closed secondary one) may still get its last events.
+            None if self.window.as_ref().is_some_and(|w| w.id() != id) => {}
+            None => self.handle_window_event(event_loop, event),
         }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: PlatformEvent) {
         match event {
+            PlatformEvent::ForWindow(key, event) => self.child_user_event(event_loop, key, *event),
             PlatformEvent::AccessKit(event) => {
                 if self.window.as_ref().map(|window| window.id()) != Some(event.window_id) {
+                    if let Some(index) = self.child_for_window(event.window_id) {
+                        let child = &mut self.multi.children[index];
+                        child.user_event(event_loop, PlatformEvent::AccessKit(event));
+                    }
                     return;
                 }
                 match event.window_event {
@@ -219,7 +168,8 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
             }
             PlatformEvent::Debug(request) => {
                 self.remount_trigger = "debug_instrumentation";
-                let reply = self.handle_debug_command(Some(event_loop), request.command);
+                let reply =
+                    self.route_debug_command(Some(event_loop), request.window, request.command);
                 let _ = request.reply.send(reply);
             }
         }
@@ -234,9 +184,26 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
         self.sync_global_menu();
         self.sync_tray();
         self.sync_jump_list();
+        self.sync_windows(Some(event_loop));
         // Focus moved by any path this turn (keys, pointer, AccessKit, a
         // remount) decides whether the input method is on.
         self.sync_ime();
+        let mut next_wake = self.idle_pass();
+        for child in &mut self.multi.children {
+            child.sync_ime();
+            next_wake = [next_wake, child.idle_pass()].into_iter().flatten().min();
+        }
+        match next_wake {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+}
+
+impl WindowedApp {
+    /// The per-window part of the idle pass: due scroll callbacks, animation
+    /// and paced redraws. Returns when the window next needs the loop.
+    fn idle_pass(&mut self) -> Option<Instant> {
         let now = Instant::now();
         // Trailing scroll callbacks own application state and may request a
         // structural replacement. They are taken out of the widget runtime
@@ -274,13 +241,82 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
             None
         };
         let scroll_wake = schnellui::widgets::next_scroll_callback_deadline(&self.app.widgets);
-        let next_wake = [self.deadline, interval_wake, animation_wake, scroll_wake]
+        [self.deadline, interval_wake, animation_wake, scroll_wake]
             .into_iter()
             .flatten()
-            .min();
-        match next_wake {
-            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            .min()
+    }
+}
+
+impl WindowedApp {
+    /// Handles one event of this window, whether it is the primary or a secondary one.
+    fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        self.remount_trigger = window_event_name(&event);
+        // Only pointer-related events, or a scene whose structure or geometry moved
+        // under the pointer, can change the semantic cursor.
+        let pointer_event = matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::CursorEntered { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Touch(_)
+                | WindowEvent::Focused(_)
+        );
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Touch(_)
+        ) {
+            self.app.note_input();
+        }
+        // AccessKit needs focus, move, and resize notifications before the app
+        // handles them. This ordering is part of the adapter contract.
+        if let (Some(accessibility), Some(window)) =
+            (self.accessibility.as_mut(), self.window.as_ref())
+        {
+            accessibility.process_event(window.as_ref(), &event);
+        }
+        let tail = match event {
+            WindowEvent::CloseRequested => self.on_close_requested(event_loop),
+            WindowEvent::ModifiersChanged(m) => self.on_modifiers_changed(m),
+            WindowEvent::Focused(false) => self.on_focus_lost(),
+            WindowEvent::Focused(true) => self.on_focus_gained(),
+            WindowEvent::ThemeChanged(native) => self.on_theme_changed(native),
+            WindowEvent::KeyboardInput { event, .. } => self.on_keyboard_input(event_loop, event),
+            WindowEvent::Ime(ime) => self.on_ime(ime),
+            WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
+            WindowEvent::CursorLeft { .. } => self.on_cursor_left(),
+            WindowEvent::MouseInput { state, button, .. } => self.on_mouse_input(state, button),
+            WindowEvent::MouseWheel { delta, .. } => self.on_mouse_wheel(delta),
+            WindowEvent::Resized(size) => self.on_resized(size),
+            WindowEvent::RedrawRequested => self.on_redraw_requested(),
+            _ => EventTail::Normal,
+        };
+        if tail == EventTail::Skip {
+            return;
+        }
+        // An input handler above may have asked the host for a different screen
+        // (e.g. a switcher tab's on:select) — swap the new tree in under the live
+        // window before going back to sleep (SOUL §8).
+        if tail == EventTail::Normal {
+            self.poll_remount();
+        }
+        // Scroll offsets and paint marks move content under a still pointer, and
+        // registered cursor providers may depend on arbitrary state.
+        if pointer_event
+            || !self.app.cursor_bindings.is_empty()
+            || self.cursor_synced_key != Some(self.cursor_sync_state())
+        {
+            self.sync_cursor();
+        }
+        if self.autoclose_elapsed() {
+            event_loop.exit();
         }
     }
 }
@@ -384,7 +420,17 @@ impl WindowedApp {
             // AccessKit must attach before the native window is shown. Creating
             // it visible first silently prevents reliable platform registration.
             .with_visible(false)
+            .with_resizable(!self.multi.fixed_size)
             .with_inner_size(self.init_phys);
+        // An owned window stays above its parent. The handle names a live
+        // window of this event loop, which the host keeps open for as long as
+        // its owned windows exist.
+        let attrs = match self.multi.parent {
+            // SAFETY: the parent handle is of a window the host owns and has
+            // not dropped, since a window closes before its parent does.
+            Some(parent) => unsafe { attrs.with_parent_window(Some(parent)) },
+            None => attrs,
+        };
         let attrs = match self.app.min_window_size() {
             Some((width, height)) => {
                 attrs.with_min_inner_size(winit::dpi::LogicalSize::new(width, height))
@@ -419,7 +465,7 @@ impl WindowedApp {
             Ok(w) => Arc::new(w),
             Err(e) => {
                 eprintln!("windowed: could not create window: {e}");
-                event_loop.exit();
+                self.exit_or_close(event_loop);
                 return;
             }
         };
@@ -438,8 +484,14 @@ impl WindowedApp {
             .expect("native event loop proxy");
         // The GPU starts on a worker thread behind the CPU renderer; its wake
         // redraws, which switches the window over.
+        let key = self.multi.key;
         let wake = move || {
-            let _ = proxy.send_event(PlatformEvent::RedrawRequested);
+            let event = if key.is_primary() {
+                PlatformEvent::RedrawRequested
+            } else {
+                PlatformEvent::ForWindow(key, Box::new(PlatformEvent::RedrawRequested))
+            };
+            let _ = proxy.send_event(event);
         };
         match WindowRenderer::new(window.clone(), pw, ph, self.app.backend(), wake) {
             Ok(mut r) => {
@@ -449,7 +501,7 @@ impl WindowedApp {
             }
             Err(e) => {
                 eprintln!("windowed: renderer init failed: {e}");
-                event_loop.exit();
+                self.exit_or_close(event_loop);
                 return;
             }
         }
@@ -521,11 +573,11 @@ impl WindowedApp {
     }
 
     fn on_close_requested(&mut self, event_loop: &ActiveEventLoop) -> EventTail {
-        if self.app.closes_to_tray() {
+        if !self.is_secondary() && self.app.closes_to_tray() {
             self.hide_window();
             return EventTail::Skip;
         }
-        event_loop.exit();
+        self.exit_or_close(event_loop);
         EventTail::Skip
     }
 
@@ -716,7 +768,7 @@ impl WindowedApp {
                         return EventTail::Skip;
                     }
                     EscapeKey::Exit => {
-                        event_loop.exit();
+                        self.exit_or_close(event_loop);
                         return EventTail::Skip;
                     }
                     EscapeKey::Pass => {}

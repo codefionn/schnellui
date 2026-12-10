@@ -102,10 +102,10 @@ impl WindowedApp {
         match request {
             WindowRequest::Quit => event_loop.exit(),
             WindowRequest::Close => {
-                if self.app.closes_to_tray() {
+                if !self.is_secondary() && self.app.closes_to_tray() {
                     self.hide_window();
                 } else {
-                    event_loop.exit();
+                    self.exit_or_close(event_loop);
                 }
             }
             WindowRequest::Show => self.show_window(event_loop),

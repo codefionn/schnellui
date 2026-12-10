@@ -173,6 +173,7 @@ impl HeadlessHost {
                 backdrop_press: None,
                 left_pointer_down: false,
                 remount: None,
+                multi: Default::default(),
             },
         }
     }

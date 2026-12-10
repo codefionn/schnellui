@@ -39,6 +39,10 @@ struct Cli {
     /// Select a discovered application by exact window title.
     #[arg(long, global = true)]
     title: Option<String>,
+    /// Aim the command at a secondary window by key; `windows` lists the keys.
+    /// The primary window, key 0, is the default.
+    #[arg(long, global = true, value_name = "KEY")]
+    window: Option<u64>,
     /// Filter any JSON command result with a jq-compatible expression.
     #[arg(long, global = true, value_name = "FILTER")]
     jq: Option<String>,
@@ -174,7 +178,9 @@ enum Command {
     GlobalMenu,
     /// Choose a global menu action by id, as the system menu would. A disabled item is refused.
     GlobalMenuItem { id: String },
-    /// Ask the application to close cleanly.
+    /// List the open windows with their keys, titles and sizes.
+    Windows,
+    /// Ask the application to close cleanly. With `--window`, closes only that window.
     Quit,
 }
 
@@ -514,6 +520,7 @@ fn run_connected(
             Some(json!({ "id": id }).to_string()),
             Output::Stdout,
         ),
+        Command::Windows => ("GET", "/v1/windows", None, Output::Stdout),
         Command::Quit => ("POST", "/v1/quit", Some("{}".into()), Output::Stdout),
     };
     if matches!(&output, Output::File(_)) && output_filter.is_some() {
@@ -1072,6 +1079,8 @@ struct Endpoint {
     /// Bearer token from the discovery file, `--token`, or
     /// `SCHNELLUI_DEBUG_TOKEN`.
     token: Option<String>,
+    /// The window every request aims at (`--window`); the primary one when `None`.
+    window: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1085,6 +1094,7 @@ impl Endpoint {
         Self {
             transport: Transport::Tcp(url.into()),
             token,
+            window: None,
         }
     }
 
@@ -1092,6 +1102,7 @@ impl Endpoint {
         Self {
             transport: Transport::Unix(socket.into()),
             token,
+            window: None,
         }
     }
 }
@@ -1136,6 +1147,7 @@ fn discover_endpoint(cli: &Cli) -> Result<Endpoint, String> {
     Ok(Endpoint {
         transport: endpoint.transport,
         token,
+        window: cli.window,
     })
 }
 
@@ -1278,6 +1290,14 @@ fn request_with_timeout(
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     let token = endpoint.token.as_deref();
+    let targeted;
+    let path = match endpoint.window {
+        Some(window) if !path.contains('?') && path != "/v1/windows" => {
+            targeted = format!("{path}?window={window}");
+            targeted.as_str()
+        }
+        _ => path,
+    };
     match &endpoint.transport {
         Transport::Tcp(url) => request_tcp(url, method, path, body, timeout, token),
         Transport::Unix(socket) => request_unix(socket, method, path, body, timeout, token),
@@ -1408,6 +1428,7 @@ mod tests {
     #[test]
     fn explicit_url_wins_discovery() {
         let cli = Cli {
+            window: None,
             url: Some("http://127.0.0.1:1234/".into()),
             socket: None,
             info: None,
@@ -1426,6 +1447,7 @@ mod tests {
     #[test]
     fn explicit_token_rides_along_with_an_explicit_url() {
         let cli = Cli {
+            window: None,
             url: Some("http://127.0.0.1:1234".into()),
             socket: None,
             info: None,
@@ -1638,6 +1660,7 @@ mod tests {
                 ..
             }
         ));
+        assert!(matches!(parse("windows").command, Command::Windows));
         assert!(matches!(parse("global-menu").command, Command::GlobalMenu));
         assert!(matches!(
             parse("global-menu-item file.open").command,

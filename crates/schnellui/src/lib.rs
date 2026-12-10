@@ -632,6 +632,9 @@ pub struct App {
     /// native window host keeps for it and the window policy that goes with it.
     tray: app_tray::TrayRegistry,
     jump_list: app_jump_list::JumpListRegistry,
+    /// The controller for secondary native windows and the handler that runs
+    /// after one closed.
+    windows: app_windows::WindowsRegistry,
     /// What the mouse's back and forward buttons do where no raw surface
     /// takes them.
     navigation_handler: Option<NavigationHandler>,
@@ -845,8 +848,10 @@ mod app_new;
 mod app_render;
 mod app_theme;
 mod app_tray;
+mod app_windows;
 pub use app_jump_list::JumpListController;
 pub use app_tray::TrayController;
+pub use app_windows::{WindowKey, WindowSpec, WindowsController};
 /// Re-export of the AccessKit action types used by [`App::dispatch_action`], so
 /// callers need not depend on `accesskit` directly (SOUL §6.3).
 pub mod accesskit_action {

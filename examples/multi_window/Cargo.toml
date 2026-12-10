@@ -1,0 +1,21 @@
+[package]
+name = "multi_window"
+description = "schnellui example: a second native window bound to the first one's selection"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "multi_window"
+path = "src/main.rs"
+
+[dependencies]
+schnellui.workspace = true
+clap.workspace = true
+strum.workspace = true
+
+[dev-dependencies]
+# Live-resize equivalence checks (`testing::fuzz::HeadlessHost`).
+schnellui = { workspace = true, features = ["fuzzing"] }

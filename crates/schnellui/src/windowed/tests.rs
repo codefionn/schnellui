@@ -474,6 +474,7 @@ fn windowed_host(
         backdrop_press: None,
         left_pointer_down: false,
         remount,
+        multi: Default::default(),
     }
 }
 
@@ -3578,5 +3579,289 @@ mod remount_host_settings {
         decorated.set(false);
         let _ = host.on_redraw_requested();
         assert!(!host.decorated);
+    }
+}
+
+/// Secondary windows in the headless host: each has its own app, they share
+/// state through signals, and closing one leaves the other alone.
+mod multi_window {
+    use super::*;
+    use crate::debug_server::{DebugCommand, DebugReply, DebugRequest};
+    use crate::signal::{create_signal, Signal};
+    use crate::widgets::{Column, Text};
+    use crate::{WindowKey, WindowRequest, WindowSpec, WindowsController};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+
+    use super::super::{PlatformEvent, WakeTarget, WindowedApp};
+
+    fn label_app(count: Signal<i32>, width: u32, height: u32) -> App {
+        let mut app = App::mount_with_size(
+            Column::new().child(Text::dynamic(move || format!("count {}", count.get()))),
+            width,
+            height,
+        );
+        app.frame();
+        app
+    }
+
+    struct Rig {
+        host: WindowedApp,
+        events: mpsc::Receiver<PlatformEvent>,
+        windows: WindowsController,
+        closed: Rc<RefCell<Vec<WindowKey>>>,
+        count: Signal<i32>,
+    }
+
+    fn rig() -> Rig {
+        let count = create_signal(0);
+        let mut app = label_app(count, 400, 300);
+        let closed = Rc::new(RefCell::new(Vec::new()));
+        let sink = closed.clone();
+        app.on_window_closed(move |key| sink.borrow_mut().push(key));
+        let windows = app.windows();
+        let (sender, events) = mpsc::channel();
+        app.redraw_signal.install_headless(sender.clone());
+        let mut host = windowed_host(app, None);
+        host.multi.wake = Some(WakeTarget::Headless(sender));
+        Rig {
+            host,
+            events,
+            windows,
+            closed,
+            count,
+        }
+    }
+
+    impl Rig {
+        /// Runs the events the windows queued until none is left. Returns
+        /// whether the host asked to end the run.
+        fn pump(&mut self) -> bool {
+            while let Ok(event) = self.events.try_recv() {
+                if self.host.headless_event(Some(event)) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn open(&mut self, title: &str) -> WindowKey {
+            let count = self.count;
+            let key = self
+                .windows
+                .open(WindowSpec::new(title, 240.0, 120.0), move || {
+                    label_app(count, 10, 10)
+                });
+            assert!(!self.pump());
+            key
+        }
+
+        fn child(&mut self, key: WindowKey) -> &mut WindowedApp {
+            let index = self.host.child_for_key(key).expect("open secondary window");
+            &mut self.host.multi.children[index]
+        }
+
+        fn shows(&mut self, key: Option<WindowKey>, text: &str) -> bool {
+            let app = match key {
+                Some(key) => &self.child(key).app,
+                None => &self.host.app,
+            };
+            app.find_widget(Role::Label, Some(text)).is_some()
+        }
+    }
+
+    #[test]
+    fn a_secondary_window_opens_with_its_own_app_and_size() {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        assert!(rig.windows.is_open(key));
+        assert_eq!(rig.windows.keys(), vec![WindowKey::PRIMARY, key]);
+        let child = rig.child(key);
+        assert_eq!(child.title, "Inspector");
+        assert_eq!(child.app.size().width, 240.0);
+        assert_eq!(child.app.size().height, 120.0);
+        assert!(child.multi.key == key && child.is_secondary());
+        // Its own scene, not the primary's.
+        assert_eq!(rig.host.app.size().width, 400.0);
+        assert!(rig.shows(Some(key), "count 0"));
+        // Both apps share the one controller, so a secondary window can open more.
+        assert!(rig.child(key).app.windows().is_open(key));
+        let png = rig.child(key).app.render_png_bytes().expect("render");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
+    #[test]
+    fn a_shared_signal_redraws_both_windows() {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        rig.count.set(5);
+        assert!(!rig.pump());
+        assert!(rig.shows(None, "count 5"), "the primary window follows");
+        assert!(rig.shows(Some(key), "count 5"), "so does the second");
+        // Once the secondary window is gone, a write wakes nothing extra.
+        rig.windows.close(key);
+        assert!(!rig.pump());
+        rig.count.set(6);
+        assert!(!rig.pump());
+        assert!(rig.host.multi.listener.is_none());
+    }
+
+    #[test]
+    fn a_secondary_signal_wakes_only_that_window() {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        rig.child(key).app.redraw_signal().request_redraw();
+        match rig.events.try_recv() {
+            Ok(PlatformEvent::ForWindow(woken, event)) => {
+                assert_eq!(woken, key);
+                assert!(matches!(*event, PlatformEvent::RedrawRequested));
+            }
+            other => panic!("expected a wake for the window, got {other:?}"),
+        }
+        assert!(rig.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn closing_a_secondary_window_drops_it_and_runs_the_handler() {
+        let mut rig = rig();
+        let first = rig.open("One");
+        let second = rig.open("Two");
+        rig.windows.close(first);
+        assert!(!rig.pump());
+        assert_eq!(*rig.closed.borrow(), vec![first]);
+        assert!(!rig.windows.is_open(first));
+        assert!(rig.windows.is_open(second));
+        assert_eq!(rig.windows.keys(), vec![WindowKey::PRIMARY, second]);
+        assert!(rig.host.child_for_key(first).is_none());
+        // The window's own close request, as its close button sends it.
+        rig.child(second).multi.close_requested = true;
+        rig.host.sweep_children();
+        assert_eq!(*rig.closed.borrow(), vec![first, second]);
+        assert!(rig.host.multi.children.is_empty());
+        // Closing again does nothing.
+        rig.windows.close(first);
+        assert!(!rig.pump());
+        assert_eq!(rig.closed.borrow().len(), 2);
+    }
+
+    #[test]
+    fn requests_for_one_window_leave_the_primary_running() {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        let close =
+            PlatformEvent::ForWindow(key, Box::new(PlatformEvent::Window(WindowRequest::Close)));
+        assert!(!rig.host.headless_event(Some(close)));
+        assert_eq!(*rig.closed.borrow(), vec![key]);
+        // The primary window's own close ends the run, as before.
+        assert!(rig
+            .host
+            .headless_event(Some(PlatformEvent::Window(WindowRequest::Close))));
+        // So does closing it through the controller, and quitting.
+        let mut rig = rig_after_close();
+        rig.windows.close(WindowKey::PRIMARY);
+        assert!(rig.pump());
+        let mut rig = rig_after_close();
+        rig.windows.request(WindowKey::PRIMARY, WindowRequest::Quit);
+        assert!(rig.pump());
+    }
+
+    fn rig_after_close() -> Rig {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        rig.windows.close(key);
+        assert!(!rig.pump());
+        rig
+    }
+
+    #[test]
+    fn set_title_changes_the_titled_window_only() {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        rig.windows.set_title(key, "Inspector 2");
+        rig.windows.set_title(WindowKey::PRIMARY, "Main 2");
+        assert!(!rig.pump());
+        assert_eq!(rig.child(key).title, "Inspector 2");
+        assert_eq!(rig.host.title, "Main 2");
+    }
+
+    #[test]
+    fn debug_commands_target_a_window_by_key() {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        let json = |reply: DebugReply| -> serde_json::Value {
+            assert_eq!(
+                reply.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&reply.body)
+            );
+            serde_json::from_slice(&reply.body).unwrap()
+        };
+        let listed = json(
+            rig.host
+                .route_debug_command(None, None, DebugCommand::Windows),
+        );
+        let windows = listed["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["key"], 0);
+        assert_eq!(windows[0]["primary"], true);
+        assert_eq!(windows[1]["key"], key.id());
+        assert_eq!(windows[1]["title"], "Inspector");
+        assert_eq!(windows[1]["size"]["width"], 240.0);
+        // Status follows the window asked for, the primary one by default.
+        let primary = json(
+            rig.host
+                .route_debug_command(None, None, DebugCommand::Status),
+        );
+        let second = json(
+            rig.host
+                .route_debug_command(None, Some(key.id()), DebugCommand::Status),
+        );
+        assert_eq!(primary["title"], "test");
+        assert_eq!(second["title"], "Inspector");
+        let png = rig
+            .host
+            .route_debug_command(None, Some(key.id()), DebugCommand::Screenshot);
+        assert_eq!((png.status, png.content_type), (200, "image/png"));
+        let unknown = rig
+            .host
+            .route_debug_command(None, Some(99), DebugCommand::Status);
+        assert_eq!(unknown.status, 404);
+        // Quit aimed at a secondary window closes it and keeps the host running.
+        let (reply, answer) = mpsc::sync_channel(1);
+        let quit = PlatformEvent::Debug(DebugRequest {
+            command: DebugCommand::Quit,
+            window: Some(key.id()),
+            reply,
+        });
+        assert!(!rig.host.headless_event(Some(quit)));
+        assert_eq!(answer.recv().unwrap().status, 200);
+        assert_eq!(*rig.closed.borrow(), vec![key]);
+        // Aimed at the primary window it ends the run.
+        let (reply, _answer) = mpsc::sync_channel(1);
+        let quit = PlatformEvent::Debug(DebugRequest {
+            command: DebugCommand::Quit,
+            window: None,
+            reply,
+        });
+        assert!(rig.host.headless_event(Some(quit)));
+    }
+
+    #[test]
+    fn a_window_can_be_opened_from_another_thread() {
+        let mut rig = rig();
+        let windows = rig.windows.clone();
+        let count = rig.count;
+        let key = std::thread::spawn(move || {
+            windows.open(WindowSpec::new("Worker", 200.0, 100.0), move || {
+                label_app(count, 10, 10)
+            })
+        })
+        .join()
+        .unwrap();
+        assert!(!rig.pump());
+        assert!(rig.windows.is_open(key));
+        assert!(rig.shows(Some(key), "count 0"));
     }
 }

@@ -1795,7 +1795,12 @@ impl WindowedApp {
             DebugCommand::GlobalMenuTrigger(request) => {
                 self.handle_debug_global_menu_item(&request)
             }
+            DebugCommand::Windows => DebugReply::json(200, self.debug_windows()),
             DebugCommand::Quit => {
+                if self.is_secondary() {
+                    self.multi.close_requested = true;
+                    return DebugReply::json(200, json!({ "closing": true }));
+                }
                 if let Some(event_loop) = event_loop {
                     event_loop.exit();
                 }
@@ -2033,6 +2038,7 @@ pub fn run(
         })
     });
     let app_atlas_id = app.atlas.id();
+    let wake = WakeTarget::Window(event_loop_proxy.clone());
     let mut handler = WindowedApp {
         app,
         clipboard: HostClipboard::Native(SystemClipboard::new()),
@@ -2074,7 +2080,9 @@ pub fn run(
         backdrop_press: None,
         left_pointer_down: false,
         remount,
+        multi: Default::default(),
     };
+    handler.multi.wake = Some(wake);
     event_loop.run_app(&mut handler)?;
     Ok(())
 }
@@ -2120,6 +2128,7 @@ pub(crate) fn run_headless(
         debug_server.endpoint()
     );
 
+    let wake = WakeTarget::Headless(sender.clone());
     let app_atlas_id = app.atlas.id();
     let mut handler = WindowedApp {
         app,
@@ -2162,7 +2171,9 @@ pub(crate) fn run_headless(
         backdrop_press: None,
         left_pointer_down: false,
         remount,
+        multi: Default::default(),
     };
+    handler.multi.wake = Some(wake);
     handler.on_redraw_requested();
     handler.sync_cursor();
 
@@ -2219,80 +2230,98 @@ pub(crate) fn run_headless(
                 .ok(),
             None => receiver.recv().ok(),
         };
+        if handler.headless_event(event) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl WindowedApp {
+    /// Handles one event of the offscreen loop, or a timeout (`None`).
+    /// Returns `true` when the run should end.
+    pub(super) fn headless_event(&mut self, event: Option<PlatformEvent>) -> bool {
         match event {
             Some(PlatformEvent::RedrawRequested) => {
-                let signal = handler.app.redraw_signal();
+                let signal = self.app.redraw_signal();
                 signal.drain_controller_wake(|| {
-                    handler.remount_trigger = "controller_wake";
-                    handler.poll_remount();
+                    self.remount_trigger = "controller_wake";
+                    self.poll_remount();
                 });
-                handler.on_redraw_requested();
-                handler.sync_cursor();
+                self.on_redraw_requested();
+                self.sync_cursor();
             }
             Some(PlatformEvent::Debug(request)) => {
-                let quit = matches!(&request.command, DebugCommand::Quit);
-                handler.remount_trigger = "debug_instrumentation";
-                let reply = handler.handle_debug_command(None, request.command);
+                let quit = matches!(&request.command, DebugCommand::Quit)
+                    && request.window.is_none_or(|window| window == 0);
+                self.remount_trigger = "debug_instrumentation";
+                let reply = self.route_debug_command(None, request.window, request.command);
                 let _ = request.reply.send(reply);
                 if quit {
-                    break;
+                    return true;
                 }
             }
             Some(PlatformEvent::ReducedMotionChanged(reduce)) => {
-                handler.remount_trigger = "reduced_motion";
-                if handler.app.apply_reduced_motion(reduce) {
-                    handler.on_redraw_requested();
-                    handler.sync_cursor();
+                self.remount_trigger = "reduced_motion";
+                if self.app.apply_reduced_motion(reduce) {
+                    self.on_redraw_requested();
+                    self.sync_cursor();
                 }
             }
             Some(PlatformEvent::GlobalShortcut(event)) => {
-                handler.remount_trigger = "global_shortcut";
-                if handler.app.apply_global_shortcut_event(event) {
-                    handler.on_redraw_requested();
-                    handler.sync_cursor();
+                self.remount_trigger = "global_shortcut";
+                if self.app.apply_global_shortcut_event(event) {
+                    self.on_redraw_requested();
+                    self.sync_cursor();
                 }
             }
             Some(PlatformEvent::GlobalMenu(event)) => {
-                handler.remount_trigger = "global_menu";
-                if handler.apply_global_menu_event(event) {
-                    handler.on_redraw_requested();
-                    handler.sync_cursor();
+                self.remount_trigger = "global_menu";
+                if self.apply_global_menu_event(event) {
+                    self.on_redraw_requested();
+                    self.sync_cursor();
                 }
             }
             Some(PlatformEvent::Tray(event)) => {
-                handler.remount_trigger = "tray";
-                if handler.app.dispatch_tray_event(event) {
-                    handler.poll_remount();
-                    handler.on_redraw_requested();
-                    handler.sync_cursor();
+                self.remount_trigger = "tray";
+                if self.app.dispatch_tray_event(event) {
+                    self.poll_remount();
+                    self.on_redraw_requested();
+                    self.sync_cursor();
                 }
             }
             Some(PlatformEvent::JumpList(event)) => {
-                handler.remount_trigger = "jump_list";
-                if handler.app.dispatch_jump_list_event(event) {
-                    handler.poll_remount();
-                    handler.on_redraw_requested();
-                    handler.sync_cursor();
+                self.remount_trigger = "jump_list";
+                if self.app.dispatch_jump_list_event(event) {
+                    self.poll_remount();
+                    self.on_redraw_requested();
+                    self.sync_cursor();
                 }
             }
             Some(PlatformEvent::Instance(message)) => {
-                handler.remount_trigger = "instance";
-                if handler.app.dispatch_instance_message(message) {
-                    handler.poll_remount();
-                    handler.on_redraw_requested();
-                    handler.sync_cursor();
+                self.remount_trigger = "instance";
+                if self.app.dispatch_instance_message(message) {
+                    self.poll_remount();
+                    self.on_redraw_requested();
+                    self.sync_cursor();
+                }
+            }
+            Some(PlatformEvent::ForWindow(key, event)) => {
+                if self.headless_child_event(key, *event) {
+                    return true;
                 }
             }
             Some(PlatformEvent::AccessKit(_)) => {}
             // A headless host has no window to raise.
             Some(PlatformEvent::FocusRequested) => {}
             // Nor one to minimize or maximize; closing ends the run.
-            Some(PlatformEvent::Window(WindowRequest::Close | WindowRequest::Quit)) => break,
+            Some(PlatformEvent::Window(WindowRequest::Close | WindowRequest::Quit)) => return true,
             Some(PlatformEvent::Window(_)) => {}
             None => {}
         }
+        // Windows the app asked for, and the ones it closed.
+        self.sync_windows(None)
     }
-    Ok(())
 }
 
 /// The raw key event a named debug key stands for, as a keyboard would send
