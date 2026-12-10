@@ -3672,6 +3672,47 @@ mod multi_window {
     }
 
     #[test]
+    fn a_window_queued_before_the_run_opens_at_start() {
+        let count = create_signal(0);
+        let mut app = label_app(count, 400, 300);
+        let windows = app.windows();
+        // Queued before the loop exists, so its wake reaches no one.
+        let key = windows.open(WindowSpec::new("Early", 240.0, 120.0), move || {
+            label_app(count, 10, 10)
+        });
+        let (sender, events) = mpsc::channel();
+        let mut host = windowed_host(app, None);
+        host.multi.wake = Some(WakeTarget::Headless(sender.clone()));
+        host.app.redraw_signal.install_headless(sender);
+        assert!(!host.headless_start());
+        assert!(host.child_for_key(key).is_some(), "opened without an event");
+        drop(events);
+    }
+
+    #[test]
+    fn a_debug_request_sees_windows_queued_since_the_last_event() {
+        let mut rig = rig();
+        let key = rig
+            .windows
+            .open(WindowSpec::new("Late", 240.0, 120.0), move || {
+                label_app(create_signal(0), 10, 10)
+            });
+        // Drop the wake, as if the request arrived first.
+        while rig.events.try_recv().is_ok() {}
+        let (reply, answer) = mpsc::sync_channel(1);
+        let request = DebugRequest {
+            command: DebugCommand::Windows,
+            window: None,
+            reply,
+        };
+        assert!(!rig.host.headless_event(Some(PlatformEvent::Debug(request))));
+        let answer = answer.recv().expect("reply");
+        assert!(rig.host.child_for_key(key).is_some());
+        let body = String::from_utf8_lossy(&answer.body).into_owned();
+        assert!(body.contains("Late"), "{body}");
+    }
+
+    #[test]
     fn a_secondary_window_opens_with_its_own_app_and_size() {
         let mut rig = rig();
         let key = rig.open("Inspector");

@@ -2177,8 +2177,9 @@ pub(crate) fn run_headless(
         multi: Default::default(),
     };
     handler.multi.wake = Some(wake);
-    handler.on_redraw_requested();
-    handler.sync_cursor();
+    if handler.headless_start() {
+        return Ok(());
+    }
 
     loop {
         if handler.autoclose_elapsed() {
@@ -2199,6 +2200,16 @@ pub(crate) fn run_headless(
 }
 
 impl WindowedApp {
+    /// The first pass of the offscreen loop: draws the primary window and
+    /// opens the windows the app queued before the run. Those queued no wake,
+    /// since the loop's sender did not exist yet. Returns whether the host
+    /// asked to end the run.
+    pub(super) fn headless_start(&mut self) -> bool {
+        self.on_redraw_requested();
+        self.sync_cursor();
+        self.sync_windows(None)
+    }
+
     /// The offscreen counterpart of `idle_pass`: fires due scroll callbacks,
     /// paced animation frames and the redraw interval for this window, and
     /// returns when it next needs the loop.
@@ -2276,6 +2287,14 @@ impl WindowedApp {
                 let quit = matches!(&request.command, DebugCommand::Quit)
                     && request.window.is_none_or(|window| window == 0);
                 self.remount_trigger = "debug_instrumentation";
+                // Open or close the windows queued since the last event, so a
+                // command such as `windows` sees them.
+                if self.sync_windows(None) {
+                    let _ = request
+                        .reply
+                        .send(DebugReply::error(503, "the app is quitting"));
+                    return true;
+                }
                 let reply = self.route_debug_command(None, request.window, request.command);
                 let _ = request.reply.send(reply);
                 if quit {
