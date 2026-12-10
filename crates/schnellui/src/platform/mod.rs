@@ -38,6 +38,10 @@
 //! [`clamp_geometry`] checks a saved one against the monitors that exist now,
 //! and [`app_state_dir`] names the directory to keep it in.
 //!
+//! [`open_uri`] opens a link with the default app, [`open_path`] opens a file or
+//! folder, and [`reveal_path`] shows it in the file manager. Links are checked
+//! against a short scheme allow-list first.
+//!
 //! [`notify_ready`] tells a systemd unit of `Type=notify` that the app has
 //! started. The windowed host sends it after the first frame.
 
@@ -50,6 +54,7 @@ mod global_menu;
 mod global_shortcuts;
 mod instance;
 mod jump_list;
+mod open;
 mod os;
 mod preferences;
 mod ready;
@@ -75,6 +80,7 @@ pub use instance::{
 pub use jump_list::{
     JumpCategory, JumpList, JumpListError, JumpListEvent, JumpListSession, JumpTask,
 };
+pub use open::{open_path, open_uri, open_uri_unchecked, reveal_path, OpenError};
 pub use preferences::{
     watch_preferences, ColorScheme, Contrast, Locale, PlatformPreferences, PreferenceChange,
 };

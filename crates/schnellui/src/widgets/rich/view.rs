@@ -246,6 +246,22 @@ impl RichText {
     /// The target arrives as `&str`: the viewer never clones it per frame, and
     /// a handler that needs to keep it copies it. The closure is `FnMut`
     /// like every other `on_*` builder in the crate.
+    ///
+    /// The viewer opens nothing itself. To open the link in the browser, call
+    /// [`platform::open_uri`](crate::platform::open_uri), which refuses
+    /// schemes other than http, https, mailto and file:
+    ///
+    /// ```no_run
+    /// use schnellui::platform::open_uri;
+    /// use schnellui::widgets::{RichDoc, RichText};
+    ///
+    /// let doc = RichDoc::new();
+    /// let _viewer = RichText::new(doc).on_link(|target| {
+    ///     if let Err(error) = open_uri(target) {
+    ///         eprintln!("cannot open {target}: {error}");
+    ///     }
+    /// });
+    /// ```
     pub fn on_link(mut self, f: impl FnMut(&str) + 'static) -> RichText {
         self.on_link = Some(Box::new(f));
         self

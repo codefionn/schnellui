@@ -13,11 +13,13 @@
 //! `link` scenario clicks it through the AccessKit `Click` path.
 
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, ValueEnum};
 use schnellui::a11y::{self, to_access_id, Role};
 use schnellui::accesskit_action::{Action, ActionData, ActionRequest};
 use schnellui::accesskit_reexport::TreeId;
+use schnellui::platform::open_uri;
 use schnellui::scene::Color;
 use schnellui::signal::create_signal;
 use schnellui::testing::{assert_value_contains, find_by_role_name, SnapshotConfig};
@@ -362,6 +364,10 @@ fn stage(content: impl View) -> impl View {
     Stack::new().fill().child(Pad::all(24.0).child(content))
 }
 
+/// Whether a link click opens the system browser. Only a real `--windowed`
+/// run sets it; `--headless-windowed` and the scenarios keep the status text.
+static OPEN_LINKS: AtomicBool = AtomicBool::new(false);
+
 fn document_view() -> impl View {
     let status = create_signal(NO_LINK.to_string());
     stage(
@@ -370,10 +376,16 @@ fn document_view() -> impl View {
         Scroll::new().fill().scrollbar(true).fit_width().child(
             Column::new()
                 .gap(16.0)
-                .child(
-                    RichText::new(showcase_doc())
-                        .on_link(move |target| status.set(format!("Opened link: {target}"))),
-                )
+                .child(RichText::new(showcase_doc()).on_link(move |target| {
+                    if !OPEN_LINKS.load(Ordering::Relaxed) {
+                        status.set(format!("Opened link: {target}"));
+                        return;
+                    }
+                    status.set(match open_uri(target) {
+                        Ok(()) => format!("Opened link: {target}"),
+                        Err(error) => format!("Could not open {target}: {error}"),
+                    });
+                }))
                 .child(Text::dynamic(move || status.get()).size(13.0)),
         ),
     )
@@ -656,6 +668,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     if cli.windowed || cli.headless_windowed {
+        OPEN_LINKS.store(cli.windowed && !cli.headless_windowed, Ordering::Relaxed);
         let mut app = scenario_app(scenario, cli.width, cli.height, cli.scale);
         app.set_escape_exits(true);
         return match app.run_windowed("rich_text") {
