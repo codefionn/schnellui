@@ -95,7 +95,7 @@ impl WindowGeometry {
     }
 
     /// Writes the geometry as JSON. The data goes to a temporary file next to
-    /// `path` first and is renamed over it, so a crash never leaves half a file.
+    /// `path` (with the process id in its name) first and is renamed over it, so a crash never leaves half a file.
     /// Creates the parent directories.
     pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let path = path.as_ref();
@@ -104,7 +104,9 @@ impl WindowGeometry {
         }
         let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
+        // The process id keeps two running copies from renaming each other's
+        // half-written file.
+        tmp.push(format!(".{}.tmp", std::process::id()));
         let tmp = std::path::PathBuf::from(tmp);
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -537,7 +539,9 @@ mod tests {
         g.save(&path).unwrap();
         assert_eq!(WindowGeometry::load(&path), Some(g.clone()));
         assert!(
-            !path.with_extension("json.tmp").exists(),
+            !path
+                .with_extension(format!("json.{}.tmp", std::process::id()))
+                .exists(),
             "temp file renamed"
         );
         // Corrupt.

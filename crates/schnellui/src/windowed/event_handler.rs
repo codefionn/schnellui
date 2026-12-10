@@ -466,12 +466,11 @@ impl WindowedApp {
                     Some((x, y)) => attrs.with_position(winit::dpi::PhysicalPosition::new(x, y)),
                     None => attrs,
                 };
-                let attrs = attrs.with_maximized(plan.maximized);
-                if plan.fullscreen {
-                    attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)))
-                } else {
-                    attrs
-                }
+                // Maximized and fullscreen wait until the window is about to
+                // show: on Windows, maximizing at creation shows the window
+                // (ShowWindow SW_MAXIMIZE) before AccessKit attaches, and the
+                // adapter panics on a visible window.
+                attrs
             }
             None => attrs,
         };
@@ -569,6 +568,15 @@ impl WindowedApp {
             use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
                 self.app.note_native_window(h.hwnd.get());
+            }
+        }
+        // After AccessKit attached: see the note where the attributes are built.
+        if let Some(plan) = &restored {
+            if plan.maximized {
+                window.set_maximized(true);
+            }
+            if plan.fullscreen {
+                window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
             }
         }
         window.set_visible(true);
