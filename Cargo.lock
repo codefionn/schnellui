@@ -3814,6 +3814,7 @@ dependencies = [
  "wasm-bindgen",
  "wayland-client",
  "wgpu",
+ "windows",
  "windows-sys 0.61.2",
  "winit",
 ]

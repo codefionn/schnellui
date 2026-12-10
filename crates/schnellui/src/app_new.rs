@@ -111,6 +111,7 @@ impl App {
             global_shortcuts: Default::default(),
             global_menu: Default::default(),
             tray: Default::default(),
+            jump_list: Default::default(),
             navigation_handler: None,
             escape_handler: None,
             focused_key_bindings: Vec::new(),

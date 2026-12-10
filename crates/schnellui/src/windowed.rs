@@ -65,6 +65,10 @@ enum PlatformEvent {
     GlobalMenu(crate::platform::GlobalMenuEvent),
     /// The tray icon reported a click, a chosen entry or a failure.
     Tray(crate::platform::TrayEvent),
+    /// The dock menu reported a chosen task, or the jump list a failure.
+    JumpList(crate::platform::JumpListEvent),
+    /// A later start of the program sent its message.
+    Instance(Vec<String>),
     RedrawRequested,
     /// The host asked to bring the window to the front, e.g. after a click on a notification.
     FocusRequested,

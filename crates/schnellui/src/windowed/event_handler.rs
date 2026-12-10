@@ -199,6 +199,24 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
                     window.request_redraw();
                 }
             }
+            PlatformEvent::JumpList(event) => {
+                self.remount_trigger = "jump_list";
+                if self.app.dispatch_jump_list_event(event) {
+                    self.poll_remount();
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            PlatformEvent::Instance(message) => {
+                self.remount_trigger = "instance";
+                if self.app.dispatch_instance_message(message) {
+                    self.poll_remount();
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
             PlatformEvent::Debug(request) => {
                 self.remount_trigger = "debug_instrumentation";
                 let reply = self.handle_debug_command(Some(event_loop), request.command);
@@ -215,6 +233,7 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
         self.sync_global_shortcuts();
         self.sync_global_menu();
         self.sync_tray();
+        self.sync_jump_list();
         // Focus moved by any path this turn (keys, pointer, AccessKit, a
         // remount) decides whether the input method is on.
         self.sync_ime();
@@ -331,6 +350,22 @@ impl WindowedApp {
         self.app.sync_tray_session(|icon| {
             crate::platform::Tray::show(icon, move |event| {
                 let _ = proxy.send_event(PlatformEvent::Tray(event));
+            })
+        });
+    }
+
+    /// Hands a changed jump list to the system. A comparison of two integers
+    /// when it did not change.
+    pub(super) fn sync_jump_list(&mut self) {
+        if !self.app.jump_list_stale() {
+            return;
+        }
+        let Some(proxy) = self.event_loop_proxy.clone() else {
+            return;
+        };
+        self.app.sync_jump_list_session(|list| {
+            crate::platform::JumpListSession::show(list, move |event| {
+                let _ = proxy.send_event(PlatformEvent::JumpList(event));
             })
         });
     }

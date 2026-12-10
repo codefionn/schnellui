@@ -29,6 +29,11 @@
 //! StatusNotifierItem on Linux, the notification area on Windows, a status
 //! item on macOS.
 //!
+//! [`JumpList`] fills the menu of the app's taskbar button (a jump list on
+//! Windows) or dock icon (macOS). [`claim_instance`] keeps one running copy
+//! per user: a later start hands its arguments, such as a jump list task, to
+//! the first.
+//!
 //! [`notify_ready`] tells a systemd unit of `Type=notify` that the app has
 //! started. The windowed host sends it after the first frame.
 
@@ -39,6 +44,8 @@ mod decorations;
 mod folder_picker;
 mod global_menu;
 mod global_shortcuts;
+mod instance;
+mod jump_list;
 mod os;
 mod preferences;
 mod ready;
@@ -56,6 +63,12 @@ pub use global_menu::{
 pub use global_shortcuts::{
     GlobalShortcut, GlobalShortcutBinding, GlobalShortcutError, GlobalShortcutEvent,
     GlobalShortcutPhase, GlobalShortcuts,
+};
+pub use instance::{
+    claim_instance, InstanceClaim, InstanceClient, InstanceError, InstanceListener, InstanceServer,
+};
+pub use jump_list::{
+    JumpCategory, JumpList, JumpListError, JumpListEvent, JumpListSession, JumpTask,
 };
 pub use preferences::{
     watch_preferences, ColorScheme, Contrast, Locale, PlatformPreferences, PreferenceChange,

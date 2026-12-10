@@ -2024,6 +2024,14 @@ pub fn run(
         None
     };
 
+    // Later starts of the program reach the app while the loop runs.
+    let mut app = app;
+    let _instance = app.take_instance_server().map(|server| {
+        let proxy = event_loop_proxy.clone();
+        server.listen(move |message| {
+            let _ = proxy.send_event(PlatformEvent::Instance(message));
+        })
+    });
     let app_atlas_id = app.atlas.id();
     let mut handler = WindowedApp {
         app,
@@ -2254,6 +2262,22 @@ pub(crate) fn run_headless(
             Some(PlatformEvent::Tray(event)) => {
                 handler.remount_trigger = "tray";
                 if handler.app.dispatch_tray_event(event) {
+                    handler.poll_remount();
+                    handler.on_redraw_requested();
+                    handler.sync_cursor();
+                }
+            }
+            Some(PlatformEvent::JumpList(event)) => {
+                handler.remount_trigger = "jump_list";
+                if handler.app.dispatch_jump_list_event(event) {
+                    handler.poll_remount();
+                    handler.on_redraw_requested();
+                    handler.sync_cursor();
+                }
+            }
+            Some(PlatformEvent::Instance(message)) => {
+                handler.remount_trigger = "instance";
+                if handler.app.dispatch_instance_message(message) {
                     handler.poll_remount();
                     handler.on_redraw_requested();
                     handler.sync_cursor();

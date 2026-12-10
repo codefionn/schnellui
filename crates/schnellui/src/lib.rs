@@ -631,6 +631,7 @@ pub struct App {
     /// The tray icon the app asked for, its handler, the platform icon the
     /// native window host keeps for it and the window policy that goes with it.
     tray: app_tray::TrayRegistry,
+    jump_list: app_jump_list::JumpListRegistry,
     /// What the mouse's back and forward buttons do where no raw surface
     /// takes them.
     navigation_handler: Option<NavigationHandler>,
@@ -837,12 +838,14 @@ mod app_global_shortcuts;
 mod app_inherit;
 mod app_input;
 mod app_interaction;
+mod app_jump_list;
 mod app_lifecycle;
 mod app_modal_return;
 mod app_new;
 mod app_render;
 mod app_theme;
 mod app_tray;
+pub use app_jump_list::JumpListController;
 pub use app_tray::TrayController;
 /// Re-export of the AccessKit action types used by [`App::dispatch_action`], so
 /// callers need not depend on `accesskit` directly (SOUL §6.3).
