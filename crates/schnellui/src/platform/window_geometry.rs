@@ -259,6 +259,7 @@ impl GeometryTracker {
         }
         self.current = Some(geometry);
         self.due = None;
+        self.finished = false;
     }
 
     /// Remembers the current normal geometry. The host calls this in each
@@ -355,6 +356,16 @@ mod tests {
         let mut g = WindowGeometry::new(800.0, 600.0).position(100, 100);
         g.monitor = Some("A".into());
         g
+    }
+
+    #[test]
+    fn a_reopened_window_reports_on_close_again() {
+        let mut tracker = GeometryTracker::default();
+        tracker.seed(WindowGeometry::new(800.0, 600.0));
+        assert!(tracker.finish().is_some());
+        assert!(tracker.finish().is_none());
+        tracker.seed(WindowGeometry::new(900.0, 700.0));
+        assert_eq!(tracker.finish().map(|g| g.size), Some((900.0, 700.0)));
     }
 
     #[test]
