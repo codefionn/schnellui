@@ -2184,49 +2184,7 @@ pub(crate) fn run_headless(
         if handler.autoclose_elapsed() {
             break;
         }
-        let now = Instant::now();
-        if schnellui::widgets::fire_due_scroll_callbacks(&handler.app.widgets, now) {
-            handler.remount_trigger = "scroll_callback";
-            handler.on_redraw_requested();
-            handler.sync_cursor();
-        }
-        let now = Instant::now();
-        let animation_active = handler.app.wants_animation_frame();
-        let (animation_due, _) =
-            pace_animation_redraw(animation_active, now, &mut handler.animation_deadline);
-        if animation_due {
-            handler.remount_trigger = "animation";
-            handler.on_redraw_requested();
-            handler.sync_cursor();
-        }
-        // A frame above may have taken longer than an interval. Schedule from
-        // its completion, and read the deadline after the shared redraw path
-        // has rebased it.
-        let now = Instant::now();
-        let interval_wake = if let Some(interval) = handler.app.redraw_interval {
-            let deadline = *handler
-                .interval_deadline
-                .get_or_insert_with(|| now + interval);
-            if now >= deadline {
-                handler.remount_trigger = "redraw_interval";
-                handler.on_redraw_requested();
-                handler.sync_cursor();
-            }
-            handler.interval_deadline
-        } else {
-            handler.interval_deadline = None;
-            None
-        };
-        let scroll_wake = schnellui::widgets::next_scroll_callback_deadline(&handler.app.widgets);
-        let next_wake = [
-            handler.deadline,
-            interval_wake,
-            handler.animation_deadline,
-            scroll_wake,
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        let next_wake = handler.headless_idle_all();
         let event = match next_wake {
             Some(deadline) => receiver
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -2241,6 +2199,66 @@ pub(crate) fn run_headless(
 }
 
 impl WindowedApp {
+    /// The offscreen counterpart of `idle_pass`: fires due scroll callbacks,
+    /// paced animation frames and the redraw interval for this window, and
+    /// returns when it next needs the loop.
+    pub(super) fn headless_idle_pass(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        if schnellui::widgets::fire_due_scroll_callbacks(&self.app.widgets, now) {
+            self.remount_trigger = "scroll_callback";
+            self.on_redraw_requested();
+            self.sync_cursor();
+        }
+        let now = Instant::now();
+        let animation_active = self.app.wants_animation_frame();
+        let (animation_due, _) =
+            pace_animation_redraw(animation_active, now, &mut self.animation_deadline);
+        if animation_due {
+            self.remount_trigger = "animation";
+            self.on_redraw_requested();
+            self.sync_cursor();
+        }
+        // A frame above may have taken longer than an interval. Schedule from
+        // its completion, and read the deadline after the shared redraw path
+        // has rebased it.
+        let now = Instant::now();
+        let interval_wake = if let Some(interval) = self.app.redraw_interval {
+            let deadline = *self.interval_deadline.get_or_insert_with(|| now + interval);
+            if now >= deadline {
+                self.remount_trigger = "redraw_interval";
+                self.on_redraw_requested();
+                self.sync_cursor();
+            }
+            self.interval_deadline
+        } else {
+            self.interval_deadline = None;
+            None
+        };
+        let scroll_wake = schnellui::widgets::next_scroll_callback_deadline(&self.app.widgets);
+        [
+            self.deadline,
+            interval_wake,
+            self.animation_deadline,
+            scroll_wake,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Runs `headless_idle_pass` for the primary window and every secondary
+    /// one, and returns the earliest time any of them needs the loop.
+    pub(super) fn headless_idle_all(&mut self) -> Option<Instant> {
+        let mut next_wake = self.headless_idle_pass();
+        for child in &mut self.multi.children {
+            next_wake = [next_wake, child.headless_idle_pass()]
+                .into_iter()
+                .flatten()
+                .min();
+        }
+        next_wake
+    }
+
     /// Handles one event of the offscreen loop, or a timeout (`None`).
     /// Returns `true` when the run should end.
     pub(super) fn headless_event(&mut self, event: Option<PlatformEvent>) -> bool {

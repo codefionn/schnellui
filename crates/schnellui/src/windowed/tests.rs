@@ -3692,6 +3692,30 @@ mod multi_window {
     }
 
     #[test]
+    fn the_headless_loop_paces_a_secondary_window_without_events() {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        let interval = std::time::Duration::from_millis(20);
+        rig.child(key).app.set_redraw_interval(Some(interval));
+        // Arm the interval, then change a signal and drop its wakes, so only
+        // the idle pass can bring the secondary window up to date.
+        let first = rig
+            .host
+            .headless_idle_all()
+            .expect("the interval schedules a wake");
+        assert!(first <= std::time::Instant::now() + interval);
+        rig.count.set(9);
+        while rig.events.try_recv().is_ok() {}
+        assert!(rig.shows(Some(key), "count 0"));
+        std::thread::sleep(interval * 2);
+        assert!(rig.host.headless_idle_all().is_some());
+        assert!(
+            rig.shows(Some(key), "count 9"),
+            "the interval redrew the window"
+        );
+    }
+
+    #[test]
     fn a_shared_signal_redraws_both_windows() {
         let mut rig = rig();
         let key = rig.open("Inspector");
