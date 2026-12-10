@@ -20,12 +20,23 @@ static LISTENERS: Lazy<Mutex<Registry>> = Lazy::new(|| {
     Mutex::new(Registry {
         next: 0,
         entries: Vec::new(),
+        snapshot: Arc::from(Vec::new()),
     })
 });
 
 struct Registry {
     next: u64,
     entries: Vec<(u64, Listener)>,
+    /// The listeners in call order, rebuilt on add and remove so a notify
+    /// clones one `Arc` instead of collecting a fresh list.
+    snapshot: Arc<[Listener]>,
+}
+
+impl Registry {
+    fn rebuild(&mut self) -> Arc<[Listener]> {
+        let fresh: Arc<[Listener]> = self.entries.iter().map(|(_, l)| l.clone()).collect();
+        std::mem::replace(&mut self.snapshot, fresh)
+    }
 }
 
 /// Identifies a listener for [`remove_change_listener`].
@@ -47,7 +58,11 @@ pub fn add_change_listener(listener: impl Fn() + Send + Sync + 'static) -> Chang
     let id = registry.next;
     registry.next += 1;
     registry.entries.push((id, Arc::new(listener)));
+    let old = registry.rebuild();
     LISTENER_COUNT.store(registry.entries.len(), Ordering::Release);
+    drop(registry);
+    // Dropped outside the lock, like a removed listener.
+    drop(old);
     ChangeListenerId(id)
 }
 
@@ -57,8 +72,9 @@ pub fn remove_change_listener(id: ChangeListenerId) {
         let mut registry = LISTENERS.lock();
         let position = registry.entries.iter().position(|(key, _)| *key == id.0);
         let removed = position.map(|at| registry.entries.remove(at));
+        let old = removed.is_some().then(|| registry.rebuild());
         LISTENER_COUNT.store(registry.entries.len(), Ordering::Release);
-        removed
+        (removed, old)
     };
     // The listener drops here, outside the registry lock, because its drop may
     // unregister or read signals.
@@ -83,16 +99,12 @@ pub(crate) fn notify_change() {
 
 #[cold]
 fn notify_slow() {
-    let snapshot: Vec<Listener> = LISTENERS
-        .lock()
-        .entries
-        .iter()
-        .map(|(_, listener)| listener.clone())
-        .collect();
+    // One refcount bump, no allocation: the registry keeps the list ready.
+    let snapshot = LISTENERS.lock().snapshot.clone();
     // Untracked, so a signal a listener reads does not become a dependency of
     // the memo or effect whose body made the write.
     super::untrack(|| {
-        for listener in snapshot {
+        for listener in snapshot.iter() {
             listener();
         }
     });

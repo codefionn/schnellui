@@ -432,8 +432,13 @@ impl App {
     }
 
     /// Makes this app share `controller`, as a secondary window's app does.
+    /// A controller the build closure already took (and may have stashed
+    /// in a handler) adopts the shared one, so its clones reach the host too.
     pub(crate) fn share_windows(&mut self, controller: WindowsController) {
-        self.windows.controller = Some(controller);
+        match &self.windows.controller {
+            Some(mine) => mine.adopt(&controller),
+            None => self.windows.controller = Some(controller),
+        }
     }
 }
 

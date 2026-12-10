@@ -3713,10 +3713,7 @@ mod multi_window {
         let key = rig.open("Inspector");
         rig.child(key).app.redraw_signal().request_redraw();
         match rig.events.try_recv() {
-            Ok(PlatformEvent::ForWindow(woken, event)) => {
-                assert_eq!(woken, key);
-                assert!(matches!(*event, PlatformEvent::RedrawRequested));
-            }
+            Ok(PlatformEvent::RedrawWindow(woken)) => assert_eq!(woken, key),
             other => panic!("expected a wake for the window, got {other:?}"),
         }
         assert!(rig.events.try_recv().is_err());
@@ -3764,6 +3761,67 @@ mod multi_window {
         let mut rig = rig_after_close();
         rig.windows.request(WindowKey::PRIMARY, WindowRequest::Quit);
         assert!(rig.pump());
+    }
+
+    #[test]
+    fn a_controller_taken_in_the_build_closure_reaches_the_host() {
+        let mut rig = rig();
+        let count = rig.count;
+        let stash: std::sync::Arc<std::sync::Mutex<Option<WindowsController>>> =
+            std::sync::Arc::default();
+        let sink = stash.clone();
+        let key = rig
+            .windows
+            .open(WindowSpec::new("Own", 100.0, 80.0), move || {
+                let mut app = label_app(count, 10, 10);
+                *sink.lock().unwrap() = Some(app.windows());
+                app
+            });
+        assert!(!rig.pump());
+        let own = stash.lock().unwrap().clone().expect("build ran");
+        // An open through the stashed clone reaches the host.
+        let more = own.open(WindowSpec::new("More", 50.0, 40.0), move || {
+            label_app(count, 10, 10)
+        });
+        assert!(!rig.pump());
+        assert!(rig.host.child_for_key(more).is_some());
+        assert_eq!(rig.windows.keys(), vec![WindowKey::PRIMARY, key, more]);
+        // And so does a close of the window itself.
+        own.close(key);
+        assert!(!rig.pump());
+        assert!(rig.host.child_for_key(key).is_none());
+        assert!(!own.is_open(key));
+        assert_eq!(*rig.closed.borrow(), vec![key]);
+    }
+
+    /// Run with `--features count-allocations`.
+    #[cfg(feature = "count-allocations")]
+    #[test]
+    fn a_shared_signal_write_with_a_secondary_window_allocates_nothing() {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        for n in 0..3 {
+            rig.count.set(n);
+            assert!(!rig.pump());
+        }
+        let mut wakes = Vec::with_capacity(8);
+        let info = allocation_counter::measure(|| {
+            rig.count.set(100);
+            // Take the wakes without rendering, since the label formats a string.
+            while let Ok(event) = rig.events.try_recv() {
+                wakes.push(event);
+            }
+        });
+        assert_eq!(info.count_total, 0, "allocations on a shared signal write");
+        assert!(wakes
+            .iter()
+            .any(|event| matches!(event, PlatformEvent::RedrawWindow(woken) if *woken == key)));
+        // The windows still follow once the wakes are handled.
+        for event in wakes {
+            assert!(!rig.host.headless_event(Some(event)));
+        }
+        assert!(rig.shows(Some(key), "count 100"));
+        assert!(rig.shows(None, "count 100"));
     }
 
     fn rig_after_close() -> Rig {

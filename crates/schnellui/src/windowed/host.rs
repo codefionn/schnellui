@@ -2314,6 +2314,11 @@ impl WindowedApp {
                     return true;
                 }
             }
+            Some(PlatformEvent::RedrawWindow(key)) => {
+                if self.headless_child_event(key, PlatformEvent::RedrawRequested) {
+                    return true;
+                }
+            }
             Some(PlatformEvent::AccessKit(_)) => {}
             // A headless host has no window to raise.
             Some(PlatformEvent::FocusRequested) => {}

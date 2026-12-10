@@ -77,6 +77,11 @@ enum PlatformEvent {
     Debug(DebugRequest),
     /// An event for a secondary window, sent through its own redraw signal.
     ForWindow(crate::WindowKey, Box<PlatformEvent>),
+    /// A redraw wake for a secondary window. Unboxed, unlike [`ForWindow`],
+    /// because a shared signal written every frame sends one per frame.
+    ///
+    /// [`ForWindow`]: PlatformEvent::ForWindow
+    RedrawWindow(crate::WindowKey),
 }
 
 /// A clonable native-window wake handle suitable for PTY and other worker
@@ -128,7 +133,11 @@ impl WakeTarget {
         match self {
             Self::Window(proxy) => proxy.send_event(event).is_ok(),
             Self::Headless(sender) => sender.send(event).is_ok(),
-            Self::Child(host, key) => host.send(PlatformEvent::ForWindow(*key, Box::new(event))),
+            // The redraw wake is the frequent one, so it goes unboxed.
+            Self::Child(host, key) => match event {
+                PlatformEvent::RedrawRequested => host.send(PlatformEvent::RedrawWindow(*key)),
+                event => host.send(PlatformEvent::ForWindow(*key, Box::new(event))),
+            },
         }
     }
 }

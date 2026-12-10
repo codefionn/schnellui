@@ -34,6 +34,9 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: PlatformEvent) {
         match event {
             PlatformEvent::ForWindow(key, event) => self.child_user_event(event_loop, key, *event),
+            PlatformEvent::RedrawWindow(key) => {
+                self.child_user_event(event_loop, key, PlatformEvent::RedrawRequested)
+            }
             PlatformEvent::AccessKit(event) => {
                 if self.window.as_ref().map(|window| window.id()) != Some(event.window_id) {
                     if let Some(index) = self.child_for_window(event.window_id) {
@@ -488,7 +491,7 @@ impl WindowedApp {
             let event = if key.is_primary() {
                 PlatformEvent::RedrawRequested
             } else {
-                PlatformEvent::ForWindow(key, Box::new(PlatformEvent::RedrawRequested))
+                PlatformEvent::RedrawWindow(key)
             };
             let _ = proxy.send_event(event);
         };
