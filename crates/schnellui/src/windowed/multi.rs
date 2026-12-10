@@ -29,8 +29,11 @@ pub(super) struct MultiWindow {
     pub(super) close_requested: bool,
     /// The user may not resize the window.
     pub(super) fixed_size: bool,
-    /// The window that owns this one, as the system names it.
+    /// The window that owns this one, as the system names it. Set only on
+    /// Windows and macOS, where the host makes it the window's owner.
     pub(super) parent: Option<winit::raw_window_handle::RawWindowHandle>,
+    /// The window that owns this one. Closing it closes this one too.
+    pub(super) owner: Option<WindowKey>,
     /// Redraws every window when a signal changes, while a secondary one is open.
     pub(super) listener: Option<ChangeListenerId>,
 }
@@ -45,6 +48,7 @@ impl Default for MultiWindow {
             close_requested: false,
             fixed_size: false,
             parent: None,
+            owner: None,
             listener: None,
         }
     }
@@ -197,7 +201,10 @@ impl WindowedApp {
         let mut child = self.child_host(app, &spec, init_phys, glyph_atlas_id);
         child.multi.key = key;
         child.multi.fixed_size = !spec.resizable;
-        child.multi.parent = spec.parent.and_then(|parent| self.raw_handle_of(parent));
+        child.multi.owner = spec.parent;
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            child.multi.parent = spec.parent.and_then(|parent| self.raw_handle_of(parent));
+        }
         if let Some(wake) = self.multi.wake.clone() {
             let wake = WakeTarget::Child(Box::new(wake), key);
             child.app.redraw_signal.install_wake(wake.clone());
@@ -217,6 +224,47 @@ impl WindowedApp {
             }
         }
         self.multi.children.push(child);
+    }
+
+    /// Makes the native window owned by its parent: an owned top-level window
+    /// on Windows (not a child window, which would sit inside the parent's
+    /// client area) and a child window on macOS. Elsewhere it does nothing.
+    pub(super) fn with_owner(
+        &self,
+        attrs: winit::window::WindowAttributes,
+    ) -> winit::window::WindowAttributes {
+        #[cfg(target_os = "windows")]
+        if let Some(winit::raw_window_handle::RawWindowHandle::Win32(handle)) = self.multi.parent {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            return attrs.with_owner_window(handle.hwnd.get());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(parent) = self.multi.parent {
+            // SAFETY: the handle names a live window of this event loop. The
+            // host closes a window's owned windows before or with it
+            // (sweep_children), and closes the primary's owned windows before
+            // hiding it to the tray (hide_window).
+            return unsafe { attrs.with_parent_window(Some(parent)) };
+        }
+        attrs
+    }
+
+    /// Before the primary window hides to the tray, closes the secondary
+    /// windows the system would destroy with it.
+    pub(super) fn close_windows_owned_by_primary(&mut self) {
+        if self.is_secondary() {
+            return;
+        }
+        let mut any = false;
+        for child in &mut self.multi.children {
+            if child.multi.owner == Some(WindowKey::PRIMARY) && child.multi.parent.is_some() {
+                child.multi.close_requested = true;
+                any = true;
+            }
+        }
+        if any {
+            self.sweep_children();
+        }
     }
 
     fn raw_handle_of(&self, key: WindowKey) -> Option<winit::raw_window_handle::RawWindowHandle> {
@@ -291,18 +339,45 @@ impl WindowedApp {
         if !self.multi.children.iter().any(|c| c.multi.close_requested) {
             return;
         }
+        // A closing window takes the windows it owns along, and theirs.
+        loop {
+            let closing: Vec<WindowKey> = self
+                .multi
+                .children
+                .iter()
+                .filter(|c| c.multi.close_requested)
+                .map(|c| c.multi.key)
+                .collect();
+            let mut more = false;
+            for child in &mut self.multi.children {
+                if !child.multi.close_requested
+                    && child
+                        .multi
+                        .owner
+                        .is_some_and(|owner| closing.contains(&owner))
+                {
+                    child.multi.close_requested = true;
+                    more = true;
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        // Newest first: an owned window opened after its owner, and goes
+        // before it so the system never destroys it with the owner.
         let mut closed = Vec::new();
-        let mut index = 0;
-        while index < self.multi.children.len() {
+        let mut index = self.multi.children.len();
+        while index > 0 {
+            index -= 1;
             if self.multi.children[index].multi.close_requested {
                 let mut child = self.multi.children.remove(index);
                 // The adapter and the renderer hold the window; drop them first.
                 child.hide_window();
                 closed.push(child.multi.key);
-            } else {
-                index += 1;
             }
         }
+        closed.reverse();
         let controller = self.app.windows_controller();
         for key in closed {
             if let Some(controller) = &controller {

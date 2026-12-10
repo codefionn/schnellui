@@ -563,9 +563,9 @@ impl App {
         if self.tray.is_unused() {
             self.inherit_tray(previous);
         }
-        if self.windows_unused() {
-            self.inherit_windows(previous);
-        }
+        // A replacement that made its own controller adopts the running one,
+        // so the open windows stay reachable from both.
+        self.inherit_windows(previous);
     }
 
     /// Carries user-adjusted dialog geometry across a structural remount,

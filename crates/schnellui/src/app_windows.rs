@@ -71,9 +71,12 @@ pub struct WindowSpec {
     pub decorated: bool,
     /// Whether the user may resize the window.
     pub resizable: bool,
-    /// The window this one belongs to. The system keeps an owned window above
-    /// its parent and closes it with the parent where it supports that.
-    /// Wayland has no such relation and ignores it.
+    /// The window this one belongs to. Closing the parent closes this window
+    /// too, on every platform. On Windows it is an owned top-level window and
+    /// on macOS a child window, so the system keeps it above its parent.
+    /// X11 and Wayland ignore the stacking part. On Windows and macOS, hiding
+    /// the primary window to the tray closes the windows it owns, since the
+    /// system would destroy them with it.
     pub parent: Option<WindowKey>,
 }
 
@@ -151,11 +154,19 @@ struct State {
     wakes: Vec<(WindowKey, RedrawSignal)>,
 }
 
-struct WindowsShared {
+struct WindowsCore {
     state: Mutex<State>,
     /// Changes whenever there is new work. 0 for a controller never used.
     revision: AtomicU64,
-    wake: RedrawSignal,
+    /// The primary app's redraw signal. Replaced when a remount carries the
+    /// signal over to the replacement app.
+    wake: Mutex<RedrawSignal>,
+}
+
+/// One controller. A remount that built its own controller adopts the running
+/// one's core, so clones held by either app act on the same windows.
+struct WindowsShared {
+    core: Mutex<Arc<WindowsCore>>,
 }
 
 /// Opens, closes and changes the app's native windows, from any thread. Cheap
@@ -171,10 +182,46 @@ pub struct WindowsController(Arc<WindowsShared>);
 impl WindowsController {
     fn new(wake: RedrawSignal) -> Self {
         Self(Arc::new(WindowsShared {
-            state: Mutex::new(State::default()),
-            revision: AtomicU64::new(0),
-            wake,
+            core: Mutex::new(Arc::new(WindowsCore {
+                state: Mutex::new(State::default()),
+                revision: AtomicU64::new(0),
+                wake: Mutex::new(wake),
+            })),
         }))
+    }
+
+    fn core(&self) -> Arc<WindowsCore> {
+        match self.0.core.lock() {
+            Ok(core) => core.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Makes this controller act on the windows of `previous`, keeping the
+    /// work this one queued. A remount calls it when the replacement app made
+    /// its own controller, so both apps' clones see the open windows.
+    pub(crate) fn adopt(&self, previous: &WindowsController) {
+        let old = previous.core();
+        let mine = self.core();
+        if Arc::ptr_eq(&old, &mine) {
+            return;
+        }
+        if let (Ok(mut from), Ok(mut into)) = (mine.state.lock(), old.state.lock()) {
+            into.open.append(&mut from.open);
+            into.opens.append(&mut from.opens);
+            into.ops.append(&mut from.ops);
+        }
+        if let Ok(mut core) = self.0.core.lock() {
+            *core = old;
+        }
+        self.bump();
+    }
+
+    /// Points the controller's wake at `signal`, the primary app's carried one.
+    pub(crate) fn set_wake(&self, signal: RedrawSignal) {
+        if let Ok(mut wake) = self.core().wake.lock() {
+            *wake = signal;
+        }
     }
 
     /// Queues a new window and returns the key it will have. `build` runs on
@@ -186,7 +233,7 @@ impl WindowsController {
         build: impl FnOnce() -> App + Send + 'static,
     ) -> WindowKey {
         let key = WindowKey(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
-        if let Ok(mut state) = self.0.state.lock() {
+        if let Ok(mut state) = self.core().state.lock() {
             state.open.push(key);
             state.opens.push(PendingOpen {
                 key,
@@ -212,7 +259,7 @@ impl WindowsController {
         if !self.is_open(key) {
             return;
         }
-        if let Ok(mut state) = self.0.state.lock() {
+        if let Ok(mut state) = self.core().state.lock() {
             state.ops.push(WindowOp::Request(key, request));
         }
         self.bump();
@@ -224,7 +271,7 @@ impl WindowsController {
         if !self.is_open(key) {
             return;
         }
-        if let Ok(mut state) = self.0.state.lock() {
+        if let Ok(mut state) = self.core().state.lock() {
             state.ops.push(WindowOp::Title(key, title.to_owned()));
         }
         self.bump();
@@ -236,7 +283,7 @@ impl WindowsController {
     pub fn is_open(&self, key: WindowKey) -> bool {
         key.is_primary()
             || self
-                .0
+                .core()
                 .state
                 .lock()
                 .is_ok_and(|state| state.open.contains(&key))
@@ -247,26 +294,29 @@ impl WindowsController {
     #[must_use]
     pub fn keys(&self) -> Vec<WindowKey> {
         let mut keys = vec![WindowKey::PRIMARY];
-        if let Ok(state) = self.0.state.lock() {
+        if let Ok(state) = self.core().state.lock() {
             keys.extend(state.open.iter().copied());
         }
         keys
     }
 
     fn bump(&self) {
-        self.0.revision.store(
+        let core = self.core();
+        core.revision.store(
             NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
             Ordering::Release,
         );
-        self.0.wake.request_redraw();
+        if let Ok(wake) = core.wake.lock() {
+            wake.request_redraw();
+        };
     }
 
     pub(crate) fn revision(&self) -> u64 {
-        self.0.revision.load(Ordering::Acquire)
+        self.core().revision.load(Ordering::Acquire)
     }
 
     pub(crate) fn take_work(&self) -> WindowWork {
-        match self.0.state.lock() {
+        match self.core().state.lock() {
             Ok(mut state) => WindowWork {
                 opens: std::mem::take(&mut state.opens),
                 ops: std::mem::take(&mut state.ops),
@@ -277,14 +327,14 @@ impl WindowsController {
 
     /// The host closed the window: it is no longer open, and no longer woken.
     pub(crate) fn note_closed(&self, key: WindowKey) {
-        if let Ok(mut state) = self.0.state.lock() {
+        if let Ok(mut state) = self.core().state.lock() {
             state.open.retain(|open| *open != key);
             state.wakes.retain(|(woken, _)| *woken != key);
         }
     }
 
     pub(crate) fn note_wake(&self, key: WindowKey, signal: RedrawSignal) {
-        if let Ok(mut state) = self.0.state.lock() {
+        if let Ok(mut state) = self.core().state.lock() {
             state.wakes.retain(|(woken, _)| *woken != key);
             state.wakes.push((key, signal));
         }
@@ -293,7 +343,7 @@ impl WindowsController {
     /// Redraws every open window. Runs after each signal write while a
     /// secondary window is open, so it allocates nothing.
     pub(crate) fn wake_all(&self) {
-        if let Ok(state) = self.0.state.lock() {
+        if let Ok(state) = self.core().state.lock() {
             for (_, signal) in &state.wakes {
                 signal.request_redraw();
             }
@@ -317,21 +367,20 @@ pub(crate) struct WindowsRegistry {
     closed: Option<ClosedHandler>,
 }
 
-impl WindowsRegistry {
-    fn is_unused(&self) -> bool {
-        self.controller.is_none() && self.closed.is_none()
-    }
-}
-
 impl App {
     /// Moves the controller and the handler into a rebuilt app.
+    /// When the rebuilt app made its own controller, that controller adopts
+    /// the previous one's windows instead.
     pub(crate) fn inherit_windows(&mut self, previous: &mut App) {
-        self.windows = std::mem::take(&mut previous.windows);
-    }
-
-    /// Whether this app never touched its windows.
-    pub(crate) fn windows_unused(&self) -> bool {
-        self.windows.is_unused()
+        let previous = std::mem::take(&mut previous.windows);
+        if let (Some(mine), Some(old)) = (&self.windows.controller, &previous.controller) {
+            mine.adopt(old);
+        } else if self.windows.controller.is_none() {
+            self.windows.controller = previous.controller;
+        }
+        if self.windows.closed.is_none() {
+            self.windows.closed = previous.closed;
+        }
     }
 
     /// The controller for this app's native windows. Open a second window

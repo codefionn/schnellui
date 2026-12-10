@@ -702,6 +702,9 @@ impl WindowedApp {
         }
         let _ = new_app.apply_reduced_motion(reduce_motion);
         carry_redraw_signal(&self.app, &mut new_app);
+        if let Some(controller) = new_app.windows_controller() {
+            controller.set_wake(new_app.redraw_signal());
+        }
         self.app = new_app;
         // A drag target of the old tree continues on its counterpart; one
         // without a counterpart is gone, and the release clicks nothing.

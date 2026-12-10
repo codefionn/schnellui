@@ -3775,6 +3775,60 @@ mod multi_window {
     }
 
     #[test]
+    fn closing_an_owner_closes_the_windows_it_owns() {
+        let mut rig = rig();
+        let owner = rig.open("Owner");
+        let count = rig.count;
+        let owned = rig.windows.open(
+            WindowSpec::new("Owned", 100.0, 80.0).parent(owner),
+            move || label_app(count, 10, 10),
+        );
+        let other = rig.open("Other");
+        assert!(!rig.pump());
+        rig.windows.close(owner);
+        assert!(!rig.pump());
+        assert_eq!(*rig.closed.borrow(), vec![owner, owned]);
+        assert!(!rig.windows.is_open(owned));
+        assert_eq!(rig.windows.keys(), vec![WindowKey::PRIMARY, other]);
+    }
+
+    #[test]
+    fn open_windows_survive_a_remount_that_makes_its_own_controller() {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        let count = rig.count;
+        let fresh: Rc<RefCell<Option<WindowsController>>> = Rc::default();
+        let sink = fresh.clone();
+        let mut slot = Some(());
+        rig.host.remount = Some(Box::new(move |_| {
+            slot.take()?;
+            let mut app = label_app(count, 400, 300);
+            *sink.borrow_mut() = Some(app.windows());
+            Some(crate::WindowUpdate::Remount(Box::new(crate::Remount::new(
+                app, "t",
+            ))))
+        }));
+        rig.host.poll_remount();
+        assert_eq!(rig.host.remount_count, 1);
+        let fresh = fresh.borrow().clone().expect("hook ran");
+        assert!(fresh.is_open(key));
+        assert_eq!(fresh.keys(), vec![WindowKey::PRIMARY, key]);
+        // The new controller wakes the loop and reaches the open window.
+        fresh.close(key);
+        assert!(!rig.pump());
+        assert_eq!(*rig.closed.borrow(), vec![key]);
+        assert!(!rig.windows.is_open(key));
+        // A window opened from the old clone still reaches the host.
+        let again = rig
+            .windows
+            .open(WindowSpec::new("Again", 50.0, 50.0), move || {
+                label_app(count, 10, 10)
+            });
+        assert!(!rig.pump());
+        assert!(rig.host.child_for_key(again).is_some());
+    }
+
+    #[test]
     fn set_title_changes_the_titled_window_only() {
         let mut rig = rig();
         let key = rig.open("Inspector");

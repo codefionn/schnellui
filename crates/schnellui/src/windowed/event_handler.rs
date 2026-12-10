@@ -284,6 +284,12 @@ impl WindowedApp {
         }
         let tail = match event {
             WindowEvent::CloseRequested => self.on_close_requested(event_loop),
+            // The system destroyed a secondary window, as Windows does with
+            // an owner's windows. Drop it and tell the app.
+            WindowEvent::Destroyed if self.is_secondary() => {
+                self.multi.close_requested = true;
+                EventTail::Skip
+            }
             WindowEvent::ModifiersChanged(m) => self.on_modifiers_changed(m),
             WindowEvent::Focused(false) => self.on_focus_lost(),
             WindowEvent::Focused(true) => self.on_focus_gained(),
@@ -422,15 +428,8 @@ impl WindowedApp {
             .with_visible(false)
             .with_resizable(!self.multi.fixed_size)
             .with_inner_size(self.init_phys);
-        // An owned window stays above its parent. The handle names a live
-        // window of this event loop, which the host keeps open for as long as
-        // its owned windows exist.
-        let attrs = match self.multi.parent {
-            // SAFETY: the parent handle is of a window the host owns and has
-            // not dropped, since a window closes before its parent does.
-            Some(parent) => unsafe { attrs.with_parent_window(Some(parent)) },
-            None => attrs,
-        };
+        // An owned window stays above its parent where the system supports it.
+        let attrs = self.with_owner(attrs);
         let attrs = match self.app.min_window_size() {
             Some((width, height)) => {
                 attrs.with_min_inner_size(winit::dpi::LogicalSize::new(width, height))
@@ -537,6 +536,10 @@ impl WindowedApp {
     /// Destroys the window, keeping the app and the event loop running, so
     /// the app lives on in the tray. The window comes back at its last size.
     pub(super) fn hide_window(&mut self) {
+        if self.window.is_none() {
+            return;
+        }
+        self.close_windows_owned_by_primary();
         let Some(window) = self.window.take() else {
             return;
         };
