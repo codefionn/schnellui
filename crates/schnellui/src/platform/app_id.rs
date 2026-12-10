@@ -80,9 +80,66 @@ pub fn is_valid_app_id(id: &str) -> bool {
         })
 }
 
+/// The directory for state this app keeps between runs, such as saved window
+/// geometry: `$XDG_STATE_HOME/<app id>` (or `~/.local/state/<app id>`) on Linux,
+/// `%LOCALAPPDATA%\<app id>` on Windows and
+/// `~/Library/Application Support/<app id>` on macOS. Returns `None` while no
+/// app id is set or the base directory is unknown. Does not create it.
+#[must_use]
+pub fn app_state_dir() -> Option<std::path::PathBuf> {
+    state_dir_for(app_id()?, |name| std::env::var_os(name))
+}
+
+fn state_dir_for(
+    id: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = if cfg!(windows) {
+        set("LOCALAPPDATA")?
+    } else if cfg!(target_os = "macos") {
+        set("HOME")?.join("Library").join("Application Support")
+    } else {
+        // The spec ignores a relative XDG_STATE_HOME.
+        match set("XDG_STATE_HOME").filter(|p| p.is_absolute()) {
+            Some(dir) => dir,
+            None => set("HOME")?.join(".local").join("state"),
+        }
+    };
+    Some(base.join(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_state_dir_follows_the_platform_convention() {
+        use std::ffi::OsString;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(v))
+            }
+        };
+        let id = "org.example.App";
+        if cfg!(windows) {
+            let got = state_dir_for(id, env(&[("LOCALAPPDATA", "C:\\L")]));
+            assert_eq!(got, Some(std::path::PathBuf::from("C:\\L").join(id)));
+        } else if cfg!(target_os = "macos") {
+            let got = state_dir_for(id, env(&[("HOME", "/h")])).unwrap();
+            assert!(got.ends_with("Library/Application Support/org.example.App"));
+        } else {
+            let got = state_dir_for(id, env(&[("XDG_STATE_HOME", "/s"), ("HOME", "/h")]));
+            assert_eq!(got, Some("/s/org.example.App".into()));
+            let got = state_dir_for(id, env(&[("XDG_STATE_HOME", "rel"), ("HOME", "/h")]));
+            assert_eq!(got, Some("/h/.local/state/org.example.App".into()));
+            assert_eq!(state_dir_for(id, env(&[])), None);
+        }
+    }
 
     #[test]
     fn app_ids_are_reverse_dns_names() {

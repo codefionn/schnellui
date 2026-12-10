@@ -852,6 +852,7 @@ mod app_windows;
 pub use app_jump_list::JumpListController;
 pub use app_tray::TrayController;
 pub use app_windows::{WindowKey, WindowSpec, WindowsController};
+pub use platform::WindowGeometry;
 /// Re-export of the AccessKit action types used by [`App::dispatch_action`], so
 /// callers need not depend on `accesskit` directly (SOUL §6.3).
 pub mod accesskit_action {

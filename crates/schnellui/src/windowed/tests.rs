@@ -3595,6 +3595,7 @@ mod multi_window {
     use std::sync::mpsc;
 
     use super::super::{PlatformEvent, WakeTarget, WindowedApp};
+    use winit::dpi::PhysicalSize;
 
     fn label_app(count: Signal<i32>, width: u32, height: u32) -> App {
         let mut app = App::mount_with_size(
@@ -3669,6 +3670,132 @@ mod multi_window {
             };
             app.find_widget(Role::Label, Some(text)).is_some()
         }
+    }
+
+    fn geometry_sink(rig: &mut Rig) -> Rc<RefCell<Vec<(WindowKey, crate::WindowGeometry)>>> {
+        let sink = Rc::new(RefCell::new(Vec::new()));
+        let writer = sink.clone();
+        rig.host
+            .app
+            .on_window_geometry_changed(move |key, geometry| {
+                writer.borrow_mut().push((key, geometry))
+            });
+        sink
+    }
+
+    #[test]
+    fn a_saved_geometry_sets_the_size_and_maximized_state_at_open() {
+        let count = create_signal(0);
+        let mut app = label_app(count, 400, 300);
+        app.set_window_geometry(crate::WindowGeometry::new(640.0, 360.0).maximized(true));
+        let mut host = windowed_host(app, None);
+        let (sender, _events) = mpsc::channel();
+        host.multi.wake = Some(WakeTarget::Headless(sender));
+        assert!(!host.headless_start());
+        assert_eq!(host.init_phys.width, 640);
+        assert_eq!(host.init_phys.height, 360);
+        assert_eq!(host.app.size().width, 640.0);
+        assert!(host.frame.maximized);
+        let tracked = host.multi.geometry.current().unwrap();
+        assert!(tracked.maximized);
+        assert_eq!(tracked.size, (640.0, 360.0));
+    }
+
+    #[test]
+    fn a_secondary_window_opens_with_its_spec_geometry() {
+        let mut rig = rig();
+        let count = rig.count;
+        let spec = WindowSpec::new("Inspector", 240.0, 120.0)
+            .geometry(crate::WindowGeometry::new(333.0, 222.0).maximized(true));
+        let key = rig.windows.open(spec, move || label_app(count, 10, 10));
+        assert!(!rig.pump());
+        let child = rig.child(key);
+        assert_eq!(child.app.size().width, 333.0);
+        assert_eq!(child.app.size().height, 222.0);
+        assert!(child.multi.geometry.current().unwrap().maximized);
+    }
+
+    #[test]
+    fn a_resize_is_reported_once_after_the_debounce() {
+        let mut rig = rig();
+        let sink = geometry_sink(&mut rig);
+        rig.host.on_resized(PhysicalSize::new(500, 420));
+        rig.host.on_resized(PhysicalSize::new(520, 430));
+        let now = std::time::Instant::now();
+        rig.host.report_geometry(now);
+        assert!(sink.borrow().is_empty(), "not before the debounce");
+        assert!(
+            rig.host.headless_idle_all().is_some(),
+            "the idle pass wakes for it"
+        );
+        rig.host
+            .report_geometry(now + std::time::Duration::from_millis(600));
+        {
+            let got = sink.borrow();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].0, WindowKey::PRIMARY);
+            assert_eq!(got[0].1.size, (520.0, 430.0));
+        }
+        rig.host
+            .report_geometry(now + std::time::Duration::from_millis(1200));
+        assert_eq!(sink.borrow().len(), 1, "reported once");
+    }
+
+    #[test]
+    fn maximizing_reports_the_normal_size() {
+        let mut rig = rig();
+        let sink = geometry_sink(&mut rig);
+        rig.host.on_resized(PhysicalSize::new(500, 420));
+        rig.host.frame.maximized = true;
+        rig.host.on_resized(PhysicalSize::new(1920, 1080));
+        rig.host
+            .report_geometry(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        let got = sink.borrow();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1.maximized);
+        assert_eq!(got[0].1.size, (500.0, 420.0));
+    }
+
+    #[test]
+    fn closing_a_secondary_window_reports_its_geometry() {
+        let mut rig = rig();
+        let sink = geometry_sink(&mut rig);
+        let key = rig.open("Inspector");
+        rig.child(key).on_resized(PhysicalSize::new(300, 200));
+        rig.windows.close(key);
+        assert!(!rig.pump());
+        let got = sink.borrow();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, key);
+        assert_eq!(got[0].1.size, (300.0, 200.0));
+        assert_eq!(rig.closed.borrow().as_slice(), &[key]);
+    }
+
+    #[test]
+    fn persisted_geometry_is_loaded_and_saved_on_change() {
+        let dir = std::env::temp_dir().join(format!("schnellui-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("window.json");
+        // A corrupt file is ignored.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"garbage").unwrap();
+        let mut app = label_app(create_signal(0), 400, 300);
+        app.persist_window_geometry(&path);
+        assert!(app.take_window_geometry().is_none());
+        app.persist_window_geometry(&path);
+        app.dispatch_window_geometry_changed(
+            WindowKey::PRIMARY,
+            crate::WindowGeometry::new(700.0, 500.0),
+        );
+        assert_eq!(
+            crate::WindowGeometry::load(&path),
+            Some(crate::WindowGeometry::new(700.0, 500.0))
+        );
+        // A fresh run picks it up.
+        let mut next = label_app(create_signal(0), 400, 300);
+        next.persist_window_geometry(&path);
+        assert_eq!(next.take_window_geometry().unwrap().size, (700.0, 500.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

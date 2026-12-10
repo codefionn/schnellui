@@ -34,6 +34,10 @@
 //! per user: a later start hands its arguments, such as a jump list task, to
 //! the first.
 //!
+//! [`WindowGeometry`] is where a window sits, for saving between runs.
+//! [`clamp_geometry`] checks a saved one against the monitors that exist now,
+//! and [`app_state_dir`] names the directory to keep it in.
+//!
 //! [`notify_ready`] tells a systemd unit of `Type=notify` that the app has
 //! started. The windowed host sends it after the first frame.
 
@@ -50,8 +54,9 @@ mod os;
 mod preferences;
 mod ready;
 mod tray;
+mod window_geometry;
 
-pub use app_id::{app_id, is_valid_app_id, portal_app_id, set_app_id, AppIdError};
+pub use app_id::{app_id, app_state_dir, is_valid_app_id, portal_app_id, set_app_id, AppIdError};
 pub use clipboard::{ClipboardError, ClipboardImage, SystemClipboard};
 pub use console::{attach_parent_console, own_console};
 pub use decorations::windows_always_undecorated;
@@ -75,3 +80,5 @@ pub use preferences::{
 };
 pub use ready::notify_ready;
 pub use tray::{Tray, TrayAction, TrayError, TrayEvent, TrayIcon, TrayImage, TrayItem};
+pub use window_geometry::{clamp_geometry, MonitorInfo, RestoredGeometry, WindowGeometry};
+pub(crate) use window_geometry::{GeometryTracker, Observed};

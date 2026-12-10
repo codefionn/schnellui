@@ -191,6 +191,7 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
         // Focus moved by any path this turn (keys, pointer, AccessKit, a
         // remount) decides whether the input method is on.
         self.sync_ime();
+        self.report_geometry(Instant::now());
         let mut next_wake = self.idle_pass();
         for child in &mut self.multi.children {
             child.sync_ime();
@@ -244,10 +245,17 @@ impl WindowedApp {
             None
         };
         let scroll_wake = schnellui::widgets::next_scroll_callback_deadline(&self.app.widgets);
-        [self.deadline, interval_wake, animation_wake, scroll_wake]
-            .into_iter()
-            .flatten()
-            .min()
+        let geometry_wake = self.multi.geometry.deadline();
+        [
+            self.deadline,
+            interval_wake,
+            animation_wake,
+            scroll_wake,
+            geometry_wake,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 
@@ -304,6 +312,7 @@ impl WindowedApp {
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_input(state, button),
             WindowEvent::MouseWheel { delta, .. } => self.on_mouse_wheel(delta),
             WindowEvent::Resized(size) => self.on_resized(size),
+            WindowEvent::Moved(position) => self.on_moved(position),
             WindowEvent::RedrawRequested => self.on_redraw_requested(),
             _ => EventTail::Normal,
         };
@@ -423,6 +432,21 @@ impl WindowedApp {
             return;
         }
         self.decorated = self.app.window_decorated();
+        let monitors: Vec<crate::platform::MonitorInfo> = event_loop
+            .available_monitors()
+            .map(|m| crate::platform::MonitorInfo {
+                name: m.name(),
+                position: (m.position().x, m.position().y),
+                size: (m.size().width, m.size().height),
+                scale_factor: m.scale_factor(),
+            })
+            .collect();
+        #[cfg(target_os = "linux")]
+        let can_position =
+            !winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(event_loop);
+        #[cfg(not(target_os = "linux"))]
+        let can_position = true;
+        let restored = self.begin_geometry(&monitors, can_position);
         let attrs = Window::default_attributes()
             .with_title(self.title.clone())
             .with_decorations(self.decorated)
@@ -431,6 +455,21 @@ impl WindowedApp {
             .with_visible(false)
             .with_resizable(!self.multi.fixed_size)
             .with_inner_size(self.init_phys);
+        let attrs = match &restored {
+            Some(plan) => {
+                let attrs = match plan.position {
+                    Some((x, y)) => attrs.with_position(winit::dpi::PhysicalPosition::new(x, y)),
+                    None => attrs,
+                };
+                let attrs = attrs.with_maximized(plan.maximized);
+                if plan.fullscreen {
+                    attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)))
+                } else {
+                    attrs
+                }
+            }
+            None => attrs,
+        };
         // An owned window stays above its parent where the system supports it.
         let attrs = self.with_owner(attrs);
         let attrs = match self.app.min_window_size() {
@@ -531,6 +570,10 @@ impl WindowedApp {
         self.accessibility = Some(accessibility);
         self.window = Some(window);
         self.note_window_maximized();
+        if self.multi.geometry.current().is_none() {
+            let seen = self.observed_geometry(size, None);
+            self.multi.geometry.seed(seen.into());
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -549,6 +592,14 @@ impl WindowedApp {
         let size = window.inner_size();
         if size.width > 0 && size.height > 0 {
             self.init_phys = size;
+        }
+        // The window closes: report where it was, and open at that place again.
+        if !self.is_secondary() {
+            if let Some(geometry) = self.multi.geometry.finish() {
+                self.multi.geometry.pending = Some(geometry.clone());
+                self.app
+                    .dispatch_window_geometry_changed(crate::WindowKey::PRIMARY, geometry);
+            }
         }
         // The adapter and the renderer hold the window; drop them first.
         self.accessibility = None;
@@ -1458,11 +1509,22 @@ impl WindowedApp {
         }
         let scale = self.app.scale();
         self.app.resize(pw as f32 / scale, ph as f32 / scale);
+        self.note_geometry(size, None);
         self.accessibility_full_update_pending = true;
         if let Some(w) = &self.window {
             w.request_redraw();
         }
         EventTail::Normal
+    }
+
+    /// The window moved: its position is part of the geometry the app saves.
+    pub(super) fn on_moved(&mut self, position: winit::dpi::PhysicalPosition<i32>) -> EventTail {
+        let size = match &self.window {
+            Some(window) => window.inner_size(),
+            None => return EventTail::Skip,
+        };
+        self.note_geometry(size, Some(position));
+        EventTail::Skip
     }
 
     pub(super) fn on_redraw_requested(&mut self) -> EventTail {

@@ -2205,6 +2205,7 @@ impl WindowedApp {
     /// since the loop's sender did not exist yet. Returns whether the host
     /// asked to end the run.
     pub(super) fn headless_start(&mut self) -> bool {
+        self.begin_geometry(&[], true);
         self.on_redraw_requested();
         self.sync_cursor();
         self.sync_windows(None)
@@ -2251,6 +2252,7 @@ impl WindowedApp {
             interval_wake,
             self.animation_deadline,
             scroll_wake,
+            self.multi.geometry.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -2260,6 +2262,7 @@ impl WindowedApp {
     /// Runs `headless_idle_pass` for the primary window and every secondary
     /// one, and returns the earliest time any of them needs the loop.
     pub(super) fn headless_idle_all(&mut self) -> Option<Instant> {
+        self.report_geometry(Instant::now());
         let mut next_wake = self.headless_idle_pass();
         for child in &mut self.multi.children {
             next_wake = [next_wake, child.headless_idle_pass()]

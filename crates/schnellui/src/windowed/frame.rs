@@ -22,7 +22,7 @@ pub(super) struct FrameState {
     /// Whether the window is maximized, as last seen on a resize.
     pub(super) maximized: bool,
     /// Whether the window is full screen, as last seen on a resize.
-    fullscreen: bool,
+    pub(super) fullscreen: bool,
 }
 
 /// Which edge or corner of a `size` window the logical point `p` grabs, if any.

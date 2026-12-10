@@ -78,6 +78,9 @@ pub struct WindowSpec {
     /// the primary window to the tray closes the windows it owns, since the
     /// system would destroy them with it.
     pub parent: Option<WindowKey>,
+    /// Where the window opens, as saved from an earlier run. Overrides `size`.
+    /// See [`WindowGeometry`](crate::WindowGeometry) for how it is clamped.
+    pub geometry: Option<crate::WindowGeometry>,
 }
 
 impl WindowSpec {
@@ -91,6 +94,7 @@ impl WindowSpec {
             decorated: true,
             resizable: true,
             parent: None,
+            geometry: None,
         }
     }
 
@@ -112,6 +116,15 @@ impl WindowSpec {
     #[must_use]
     pub fn resizable(mut self, resizable: bool) -> Self {
         self.resizable = resizable;
+        self
+    }
+
+    /// Opens the window with a saved geometry: its size, position and
+    /// maximized state, after checking them against the monitors present.
+    /// Report changes with [`App::on_window_geometry_changed`].
+    #[must_use]
+    pub fn geometry(mut self, geometry: crate::WindowGeometry) -> Self {
+        self.geometry = Some(geometry);
         self
     }
 
@@ -359,12 +372,18 @@ impl std::fmt::Debug for WindowsController {
     }
 }
 
+type GeometryHandler = Box<dyn FnMut(WindowKey, crate::WindowGeometry) + 'static>;
 type ClosedHandler = Box<dyn FnMut(WindowKey) + 'static>;
 
 #[derive(Default)]
 pub(crate) struct WindowsRegistry {
     controller: Option<WindowsController>,
     closed: Option<ClosedHandler>,
+    geometry_changed: Option<GeometryHandler>,
+    /// The primary window's geometry to open with.
+    geometry: Option<crate::WindowGeometry>,
+    /// The file [`App::persist_window_geometry`] keeps the primary window's geometry in.
+    persist: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -380,6 +399,15 @@ impl App {
         }
         if self.windows.closed.is_none() {
             self.windows.closed = previous.closed;
+        }
+        if self.windows.geometry_changed.is_none() {
+            self.windows.geometry_changed = previous.geometry_changed;
+        }
+        if self.windows.geometry.is_none() {
+            self.windows.geometry = previous.geometry;
+        }
+        if self.windows.persist.is_none() {
+            self.windows.persist = previous.persist;
         }
     }
 
@@ -424,6 +452,72 @@ impl App {
                 self.windows.closed = Some(handler);
             }
         }
+    }
+
+    /// Opens the primary window with a saved geometry: size, position and
+    /// maximized state. Call it before running the app. The host checks it
+    /// against the monitors present: a position that would leave the title bar
+    /// out of reach is dropped, and the size is limited to the largest monitor.
+    /// Wayland ignores the position and keeps size and maximized. Secondary
+    /// windows take theirs from [`WindowSpec::geometry`].
+    pub fn set_window_geometry(&mut self, geometry: crate::WindowGeometry) {
+        self.windows.geometry = Some(geometry);
+    }
+
+    /// Takes the geometry set with [`App::set_window_geometry`]; the host
+    /// calls it when it opens the window.
+    pub(crate) fn take_window_geometry(&mut self) -> Option<crate::WindowGeometry> {
+        self.windows.geometry.take()
+    }
+
+    /// Sets the handler that runs on the UI thread 500 ms after the last move,
+    /// resize or maximize of a window, and once more when the window closes
+    /// (or the app quits). Set it on the primary app; it hears every window.
+    /// While a window is maximized or full screen, the size and position are
+    /// the last normal ones. Replaces an earlier handler. Headless hosts have
+    /// no native window and report only what the host was told about.
+    pub fn on_window_geometry_changed(
+        &mut self,
+        handler: impl FnMut(WindowKey, crate::WindowGeometry) + 'static,
+    ) {
+        self.windows.geometry_changed = Some(Box::new(handler));
+    }
+
+    /// Runs the handler set with [`App::on_window_geometry_changed`] and
+    /// saves the primary window's geometry when [`App::persist_window_geometry`]
+    /// is on. The host calls it; tests call it to drive the handler.
+    pub fn dispatch_window_geometry_changed(
+        &mut self,
+        key: WindowKey,
+        geometry: crate::WindowGeometry,
+    ) {
+        if key.is_primary() {
+            if let Some(path) = &self.windows.persist {
+                if let Err(error) = geometry.save(path) {
+                    eprintln!("could not save the window geometry to {path:?}: {error}");
+                }
+            }
+        }
+        if let Some(mut handler) = self.windows.geometry_changed.take() {
+            handler(key, geometry);
+            if self.windows.geometry_changed.is_none() {
+                self.windows.geometry_changed = Some(handler);
+            }
+        }
+    }
+
+    /// Keeps the primary window's geometry in the JSON file at `path`. A
+    /// geometry found there is applied as [`App::set_window_geometry`] does
+    /// (a missing or corrupt file is ignored), and every change is written
+    /// back, through a temporary file and a rename. Pair it with
+    /// [`platform::app_state_dir`](crate::platform::app_state_dir) for the
+    /// location. It does not replace [`App::on_window_geometry_changed`]; both run.
+    pub fn persist_window_geometry(&mut self, path: impl Into<std::path::PathBuf>) {
+        let path = path.into();
+        if let Some(geometry) = crate::WindowGeometry::load(&path) {
+            self.windows.geometry = Some(geometry);
+        }
+        self.windows.persist = Some(path);
     }
 
     /// The controller, if the app ever asked for one.

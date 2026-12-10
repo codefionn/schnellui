@@ -10,7 +10,10 @@
 //! Headless runs have no host to open windows. The scenarios queue the open
 //! on the controller and drive the closed handler with
 //! `App::dispatch_window_closed`, as the host would. Run
-//! `multi_window --scenario list --windowed` for the real thing.
+//! `multi_window --scenario list --windowed` for the real thing. That run also
+//! keeps the primary window's size, position and maximized state in
+//! `platform::app_state_dir()` with `App::persist_window_geometry`, so the
+//! window opens where it was left.
 
 use std::cell::Cell;
 use std::process::ExitCode;
@@ -329,7 +332,12 @@ fn main() -> ExitCode {
         if let Err(e) = schnellui::platform::set_app_id(APP_ID) {
             eprintln!("app id: {e}");
         }
-        let app = scenario_app(scenario, cli.width, cli.height, cli.scale);
+        let mut app = scenario_app(scenario, cli.width, cli.height, cli.scale);
+        if cli.windowed {
+            if let Some(dir) = schnellui::platform::app_state_dir() {
+                app.persist_window_geometry(dir.join("window.json"));
+            }
+        }
         return match app.run_windowed("multi window") {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

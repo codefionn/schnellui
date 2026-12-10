@@ -36,6 +36,8 @@ pub(super) struct MultiWindow {
     pub(super) owner: Option<WindowKey>,
     /// Redraws every window when a signal changes, while a secondary one is open.
     pub(super) listener: Option<ChangeListenerId>,
+    /// Follows where the window sits, to report it and to restore it.
+    pub(super) geometry: crate::platform::GeometryTracker,
 }
 
 impl Default for MultiWindow {
@@ -50,6 +52,7 @@ impl Default for MultiWindow {
             parent: None,
             owner: None,
             listener: None,
+            geometry: Default::default(),
         }
     }
 }
@@ -87,6 +90,7 @@ impl WindowedApp {
         if self.is_secondary() {
             self.multi.close_requested = true;
         } else {
+            self.report_final_geometry();
             event_loop.exit();
         }
     }
@@ -200,6 +204,7 @@ impl WindowedApp {
         let glyph_atlas_id = app.atlas.id();
         let mut child = self.child_host(app, &spec, init_phys, glyph_atlas_id);
         child.multi.key = key;
+        child.multi.geometry.pending = spec.geometry.clone();
         child.multi.fixed_size = !spec.resizable;
         child.multi.owner = spec.parent;
         if cfg!(any(target_os = "windows", target_os = "macos")) {
@@ -219,6 +224,7 @@ impl WindowedApp {
         match event_loop {
             Some(event_loop) => child.open_window(event_loop),
             None => {
+                child.begin_geometry(&[], true);
                 child.on_redraw_requested();
                 child.sync_cursor();
             }
@@ -334,6 +340,116 @@ impl WindowedApp {
         }
     }
 
+    /// Seeds the geometry tracker and, when a saved geometry is waiting,
+    /// checks it against `monitors` and sets the size the window opens at.
+    /// A headless host has no window to size, so it resizes the app instead.
+    /// Returns what the window should open with.
+    pub(super) fn begin_geometry(
+        &mut self,
+        monitors: &[crate::platform::MonitorInfo],
+        can_position: bool,
+    ) -> Option<crate::platform::RestoredGeometry> {
+        let saved = match self.multi.geometry.pending.take() {
+            Some(saved) => Some(saved),
+            None if !self.is_secondary() => self.app.take_window_geometry(),
+            None => None,
+        }?;
+        let plan = crate::platform::clamp_geometry(&saved, monitors, can_position)?;
+        let scale = self.app.scale();
+        self.init_phys = PhysicalSize::new(
+            (plan.size.0 * scale).round().max(1.0) as u32,
+            (plan.size.1 * scale).round().max(1.0) as u32,
+        );
+        let mut seed = saved;
+        seed.size = plan.size;
+        seed.position = plan.position;
+        seed.scale_factor = scale as f64;
+        self.multi.geometry.seed(seed);
+        if self.headless && self.window.is_none() {
+            self.frame.maximized = plan.maximized;
+            self.frame.fullscreen = plan.fullscreen;
+            self.app.resize(plan.size.0, plan.size.1);
+        }
+        Some(plan)
+    }
+
+    /// What the window looks like now, for the geometry tracker. `size` is the
+    /// inner size in physical pixels.
+    pub(super) fn observed_geometry(
+        &self,
+        size: PhysicalSize<u32>,
+        position: Option<PhysicalPosition<i32>>,
+    ) -> crate::platform::Observed {
+        let scale = self.app.scale();
+        let (position, monitor) = match &self.window {
+            Some(window) => (
+                position.or_else(|| window.outer_position().ok()),
+                window.current_monitor().and_then(|m| m.name()),
+            ),
+            None => (position, None),
+        };
+        crate::platform::Observed {
+            size: (size.width as f32 / scale, size.height as f32 / scale),
+            position: position.map(|p| (p.x, p.y)),
+            maximized: self.frame.maximized,
+            fullscreen: self.frame.fullscreen,
+            monitor,
+            scale_factor: scale as f64,
+        }
+    }
+
+    /// Tells the geometry tracker the window changed.
+    pub(super) fn note_geometry(
+        &mut self,
+        size: PhysicalSize<u32>,
+        position: Option<PhysicalPosition<i32>>,
+    ) {
+        let seen = self.observed_geometry(size, position);
+        self.multi.geometry.observe(Instant::now(), seen);
+    }
+
+    /// Reports the geometry of the windows that sat still for the debounce
+    /// time. Nothing happens, and nothing allocates, when none is due.
+    pub(super) fn report_geometry(&mut self, now: Instant) {
+        if self.is_secondary() {
+            return;
+        }
+        let due = |window: &WindowedApp| window.multi.geometry.deadline().is_some_and(|d| now >= d);
+        if due(self) {
+            if let Some(geometry) = self.multi.geometry.take_due(now) {
+                self.app
+                    .dispatch_window_geometry_changed(WindowKey::PRIMARY, geometry);
+            }
+        }
+        for index in 0..self.multi.children.len() {
+            if due(&self.multi.children[index]) {
+                let key = self.multi.children[index].multi.key;
+                if let Some(geometry) = self.multi.children[index].multi.geometry.take_due(now) {
+                    self.app.dispatch_window_geometry_changed(key, geometry);
+                }
+            }
+        }
+    }
+
+    /// Reports the geometry of every open window as the app quits.
+    pub(super) fn report_final_geometry(&mut self) {
+        if self.is_secondary() {
+            return;
+        }
+        if self.headless || self.window.is_some() {
+            if let Some(geometry) = self.multi.geometry.finish() {
+                self.app
+                    .dispatch_window_geometry_changed(WindowKey::PRIMARY, geometry);
+            }
+        }
+        for index in 0..self.multi.children.len() {
+            let key = self.multi.children[index].multi.key;
+            if let Some(geometry) = self.multi.children[index].multi.geometry.finish() {
+                self.app.dispatch_window_geometry_changed(key, geometry);
+            }
+        }
+    }
+
     /// Drops the secondary windows that asked to close, then tells the app.
     pub(super) fn sweep_children(&mut self) {
         if !self.multi.children.iter().any(|c| c.multi.close_requested) {
@@ -367,17 +483,24 @@ impl WindowedApp {
         // Newest first: an owned window opened after its owner, and goes
         // before it so the system never destroys it with the owner.
         let mut closed = Vec::new();
+        let mut geometries = Vec::new();
         let mut index = self.multi.children.len();
         while index > 0 {
             index -= 1;
             if self.multi.children[index].multi.close_requested {
                 let mut child = self.multi.children.remove(index);
+                if let Some(geometry) = child.multi.geometry.finish() {
+                    geometries.push((child.multi.key, geometry));
+                }
                 // The adapter and the renderer hold the window; drop them first.
                 child.hide_window();
                 closed.push(child.multi.key);
             }
         }
         closed.reverse();
+        for (key, geometry) in geometries.into_iter().rev() {
+            self.app.dispatch_window_geometry_changed(key, geometry);
+        }
         let controller = self.app.windows_controller();
         for key in closed {
             if let Some(controller) = &controller {
