@@ -137,6 +137,7 @@ impl HeadlessHost {
                 decorated: true,
                 frame: Default::default(),
                 window: None,
+                started: true,
                 renderer: None,
                 accessibility: None,
                 event_loop_proxy: None,

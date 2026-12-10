@@ -63,6 +63,8 @@ enum PlatformEvent {
     GlobalShortcut(crate::platform::GlobalShortcutEvent),
     /// The system menu bar reported a chosen item.
     GlobalMenu(crate::platform::GlobalMenuEvent),
+    /// The tray icon reported a click, a chosen entry or a failure.
+    Tray(crate::platform::TrayEvent),
     RedrawRequested,
     /// The host asked to bring the window to the front, e.g. after a click on a notification.
     FocusRequested,
@@ -91,8 +93,19 @@ pub enum WindowRequest {
     Minimize,
     /// Maximizes the window, or gives a maximized one its former size back.
     ToggleMaximize,
-    /// Closes the window, as the system's close button would.
+    /// Closes the window, as the system's close button would. While a tray
+    /// icon shows and the app asked for it ([`App::set_close_to_tray`]),
+    /// that hides the window instead of ending the app.
     Close,
+    /// Opens the window again after it was hidden to the tray or started
+    /// hidden, or raises it when it is open.
+    Show,
+    /// Hides the window to the tray. The window is destroyed and built again
+    /// on [`WindowRequest::Show`]; the app keeps running. Ignored while no
+    /// tray icon shows, since nothing could bring the window back.
+    Hide,
+    /// Ends the app, whatever the tray policy says.
+    Quit,
 }
 
 #[derive(Clone)]
@@ -155,10 +168,11 @@ impl RedrawSignal {
         }
     }
 
-    /// Asks the window host to minimize, maximize or close the window. An app
-    /// that opens its window without the system frame
-    /// ([`App::set_window_decorations`]) calls this from its own buttons.
-    /// Callable from any thread; a headless host only follows `Close`.
+    /// Asks the window host to minimize, maximize, close, show, hide or quit the
+    /// window. An app that opens its window without the system frame
+    /// ([`App::set_window_decorations`]) calls this from its own buttons, and a
+    /// tray menu ([`App::on_tray_event`]) uses `Show` and `Quit`. Callable
+    /// from any thread; a headless host only follows `Close` and `Quit`.
     pub fn request_window(&self, request: WindowRequest) {
         if let Ok(installed) = self.0.wake.lock() {
             if let Some(wake) = installed.as_ref() {
@@ -573,6 +587,9 @@ struct WindowedApp {
     frame: frame::FrameState,
     window: Option<Arc<Window>>,
     renderer: Option<window_renderer::WindowRenderer>,
+    /// Whether `resumed` ran once: a window hidden to the tray is not
+    /// opened again by a later `resumed`.
+    started: bool,
     /// Native accessibility bridge. It is constructed while the window is
     /// still hidden, receives every winit event before the application, and
     /// publishes the retained AccessKit tree to AT-SPI/UIA/NSAccessibility.

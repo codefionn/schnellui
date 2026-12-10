@@ -52,13 +52,26 @@ arboard.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
+ksni.workspace = true
 async-io.workspace = true
 futures-util.workspace = true
 wayland-client.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSFont"] }
+objc2-app-kit = { workspace = true, features = [
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSControl",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSImageRep",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+] }
 objc2-foundation.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

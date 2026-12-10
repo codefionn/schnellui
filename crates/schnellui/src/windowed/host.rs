@@ -2034,6 +2034,7 @@ pub fn run(
         frame: Default::default(),
         window: None,
         renderer: None,
+        started: false,
         accessibility: None,
         event_loop_proxy: Some(event_loop_proxy),
         accessibility_full_update_pending: true,
@@ -2120,6 +2121,7 @@ pub(crate) fn run_headless(
         decorated: true,
         frame: Default::default(),
         window: None,
+        started: true,
         renderer: None,
         accessibility: None,
         event_loop_proxy: None,
@@ -2249,11 +2251,19 @@ pub(crate) fn run_headless(
                     handler.sync_cursor();
                 }
             }
+            Some(PlatformEvent::Tray(event)) => {
+                handler.remount_trigger = "tray";
+                if handler.app.dispatch_tray_event(event) {
+                    handler.poll_remount();
+                    handler.on_redraw_requested();
+                    handler.sync_cursor();
+                }
+            }
             Some(PlatformEvent::AccessKit(_)) => {}
             // A headless host has no window to raise.
             Some(PlatformEvent::FocusRequested) => {}
             // Nor one to minimize or maximize; closing ends the run.
-            Some(PlatformEvent::Window(WindowRequest::Close)) => break,
+            Some(PlatformEvent::Window(WindowRequest::Close | WindowRequest::Quit)) => break,
             Some(PlatformEvent::Window(_)) => {}
             None => {}
         }

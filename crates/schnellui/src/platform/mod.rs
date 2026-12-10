@@ -25,6 +25,10 @@
 //! Windows GUI program the console of the terminal that started it, or one
 //! of its own.
 //!
+//! [`Tray`] puts an icon with a menu in the system tray: a
+//! StatusNotifierItem on Linux, the notification area on Windows, a status
+//! item on macOS.
+//!
 //! [`notify_ready`] tells a systemd unit of `Type=notify` that the app has
 //! started. The windowed host sends it after the first frame.
 
@@ -38,6 +42,7 @@ mod global_shortcuts;
 mod os;
 mod preferences;
 mod ready;
+mod tray;
 
 pub use app_id::{app_id, is_valid_app_id, portal_app_id, set_app_id, AppIdError};
 pub use clipboard::{ClipboardError, ClipboardImage, SystemClipboard};
@@ -56,3 +61,4 @@ pub use preferences::{
     watch_preferences, ColorScheme, Contrast, Locale, PlatformPreferences, PreferenceChange,
 };
 pub use ready::notify_ready;
+pub use tray::{Tray, TrayAction, TrayError, TrayEvent, TrayIcon, TrayImage, TrayItem};

@@ -110,6 +110,7 @@ impl App {
             shortcut_registry: HashMap::new(),
             global_shortcuts: Default::default(),
             global_menu: Default::default(),
+            tray: Default::default(),
             navigation_handler: None,
             escape_handler: None,
             focused_key_bindings: Vec::new(),

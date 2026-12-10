@@ -99,13 +99,31 @@ impl WindowedApp {
         event_loop: &ActiveEventLoop,
         request: WindowRequest,
     ) {
-        let Some(window) = &self.window else {
-            return;
-        };
         match request {
-            WindowRequest::Minimize => window.set_minimized(true),
-            WindowRequest::ToggleMaximize => window.set_maximized(!window.is_maximized()),
-            WindowRequest::Close => event_loop.exit(),
+            WindowRequest::Quit => event_loop.exit(),
+            WindowRequest::Close => {
+                if self.app.closes_to_tray() {
+                    self.hide_window();
+                } else {
+                    event_loop.exit();
+                }
+            }
+            WindowRequest::Show => self.show_window(event_loop),
+            WindowRequest::Hide => {
+                if self.app.tray_shown() {
+                    self.hide_window();
+                }
+            }
+            WindowRequest::Minimize => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(true);
+                }
+            }
+            WindowRequest::ToggleMaximize => {
+                if let Some(window) = &self.window {
+                    window.set_maximized(!window.is_maximized());
+                }
+            }
         }
     }
 

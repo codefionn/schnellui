@@ -5,112 +5,16 @@ use super::*;
 impl ApplicationHandler<PlatformEvent> for WindowedApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // `resumed` can fire more than once; only create the window once.
-        if self.window.is_some() {
+        if self.window.is_some() || self.started {
             return;
         }
-        self.decorated = self.app.window_decorated();
-        let attrs = Window::default_attributes()
-            .with_title(self.title.clone())
-            .with_decorations(self.decorated)
-            // AccessKit must attach before the native window is shown. Creating
-            // it visible first silently prevents reliable platform registration.
-            .with_visible(false)
-            .with_inner_size(self.init_phys);
-        let attrs = match self.app.min_window_size() {
-            Some((width, height)) => {
-                attrs.with_min_inner_size(winit::dpi::LogicalSize::new(width, height))
-            }
-            None => attrs,
-        };
-        // The Wayland app id and X11 class, so the desktop matches the window to the
-        // app's .desktop file and portal permissions.
-        #[cfg(target_os = "linux")]
-        let attrs = match crate::platform::app_id() {
-            Some(id) => {
-                winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id)
-            }
-            None => attrs,
-        };
-        // The launcher's startup notification token (XDG_ACTIVATION_TOKEN on
-        // Wayland, DESKTOP_STARTUP_ID on X11). With it the compositor focuses
-        // the new window and ends the launch feedback. The variables stay in
-        // the environment: removing them races with other threads reading it,
-        // so apps that start programs leave them out of those programs' env.
-        #[cfg(target_os = "linux")]
-        let attrs = {
-            use winit::platform::startup_notify::{
-                EventLoopExtStartupNotify, WindowAttributesExtStartupNotify,
-            };
-            match event_loop.read_token_from_env() {
-                Some(token) => attrs.with_activation_token(token),
-                None => attrs,
-            }
-        };
-        let window = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(e) => {
-                eprintln!("windowed: could not create window: {e}");
-                event_loop.exit();
-                return;
-            }
-        };
-        if let Some(native) = window.theme() {
-            let scheme = match native {
-                WinitTheme::Light => crate::ColorScheme::Light,
-                WinitTheme::Dark => crate::ColorScheme::Dark,
-            };
-            let _ = self.app.apply_color_scheme(scheme);
+        self.started = true;
+        // An app that lives in the tray starts without a window. The host
+        // opens it on [`WindowRequest::Show`], or when the icon fails.
+        if self.app.starts_hidden() {
+            return;
         }
-        let size = window.inner_size();
-        let (pw, ph) = (size.width.max(1), size.height.max(1));
-        let proxy = self
-            .event_loop_proxy
-            .clone()
-            .expect("native event loop proxy");
-        // The GPU starts on a worker thread behind the CPU renderer; its wake
-        // redraws, which switches the window over.
-        let wake = move || {
-            let _ = proxy.send_event(PlatformEvent::RedrawRequested);
-        };
-        match WindowRenderer::new(window.clone(), pw, ph, self.app.backend(), wake) {
-            Ok(mut r) => {
-                r.set_scale(self.app.scale());
-                r.set_clear_color(self.app.clear_color());
-                self.renderer = Some(r);
-            }
-            Err(e) => {
-                eprintln!("windowed: renderer init failed: {e}");
-                event_loop.exit();
-                return;
-            }
-        }
-        // Relayout at the surface's logical size (physical ÷ scale).
-        let scale = self.app.scale();
-        self.app.resize(pw as f32 / scale, ph as f32 / scale);
-        // Establish valid semantic bounds before AT-SPI can request the initial
-        // tree. Later redraws preserve dirty state until the adapter consumes it.
-        self.app.frame();
-        let accessibility = AccessKitAdapter::with_event_loop_proxy(
-            event_loop,
-            window.as_ref(),
-            self.event_loop_proxy
-                .clone()
-                .expect("native event loop proxy"),
-        );
-        #[cfg(windows)]
-        {
-            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
-                self.app.note_native_window(h.hwnd.get());
-            }
-        }
-        window.set_visible(true);
-        self.accessibility = Some(accessibility);
-        self.window = Some(window);
-        self.note_window_maximized();
-        if let Some(w) = &self.window {
-            w.request_redraw();
-        }
+        self.open_window(event_loop);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -265,6 +169,10 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
                 }
             }
             PlatformEvent::FocusRequested => {
+                // A notification clicked while the window is in the tray.
+                if self.window.is_none() {
+                    self.show_window(event_loop);
+                }
                 if let Some(window) = &self.window {
                     window.set_minimized(false);
                     window.focus_window();
@@ -277,6 +185,20 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
                 }
             }
             PlatformEvent::Window(request) => self.apply_window_request(event_loop, request),
+            PlatformEvent::Tray(event) => {
+                self.remount_trigger = "tray";
+                // Without its icon a hidden window could never come back.
+                let failed = matches!(event, crate::platform::TrayEvent::Failed(_));
+                if self.app.dispatch_tray_event(event) | failed {
+                    self.poll_remount();
+                }
+                if failed && self.window.is_none() {
+                    self.show_window(event_loop);
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
             PlatformEvent::Debug(request) => {
                 self.remount_trigger = "debug_instrumentation";
                 let reply = self.handle_debug_command(Some(event_loop), request.command);
@@ -292,6 +214,7 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
         }
         self.sync_global_shortcuts();
         self.sync_global_menu();
+        self.sync_tray();
         // Focus moved by any path this turn (keys, pointer, AccessKit, a
         // remount) decides whether the input method is on.
         self.sync_ime();
@@ -395,7 +318,178 @@ impl WindowedApp {
         });
     }
 
+    /// Shows, updates or takes down the tray icon when the app's model
+    /// changed. A comparison of two integers when it did not. Hosts without an
+    /// event loop proxy (headless) never touch the platform.
+    pub(super) fn sync_tray(&mut self) {
+        if !self.app.tray_stale() {
+            return;
+        }
+        let Some(proxy) = self.event_loop_proxy.clone() else {
+            return;
+        };
+        self.app.sync_tray_session(|icon| {
+            crate::platform::Tray::show(icon, move |event| {
+                let _ = proxy.send_event(PlatformEvent::Tray(event));
+            })
+        });
+    }
+
+    /// Creates the native window, its renderer and its accessibility
+    /// adapter, and shows it. Used at start and when a window hidden to the
+    /// tray comes back.
+    pub(super) fn open_window(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        self.decorated = self.app.window_decorated();
+        let attrs = Window::default_attributes()
+            .with_title(self.title.clone())
+            .with_decorations(self.decorated)
+            // AccessKit must attach before the native window is shown. Creating
+            // it visible first silently prevents reliable platform registration.
+            .with_visible(false)
+            .with_inner_size(self.init_phys);
+        let attrs = match self.app.min_window_size() {
+            Some((width, height)) => {
+                attrs.with_min_inner_size(winit::dpi::LogicalSize::new(width, height))
+            }
+            None => attrs,
+        };
+        // The Wayland app id and X11 class, so the desktop matches the window to the
+        // app's .desktop file and portal permissions.
+        #[cfg(target_os = "linux")]
+        let attrs = match crate::platform::app_id() {
+            Some(id) => {
+                winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id)
+            }
+            None => attrs,
+        };
+        // The launcher's startup notification token (XDG_ACTIVATION_TOKEN on
+        // Wayland, DESKTOP_STARTUP_ID on X11). With it the compositor focuses
+        // the new window and ends the launch feedback. The variables stay in
+        // the environment: removing them races with other threads reading it,
+        // so apps that start programs leave them out of those programs' env.
+        #[cfg(target_os = "linux")]
+        let attrs = {
+            use winit::platform::startup_notify::{
+                EventLoopExtStartupNotify, WindowAttributesExtStartupNotify,
+            };
+            match event_loop.read_token_from_env() {
+                Some(token) => attrs.with_activation_token(token),
+                None => attrs,
+            }
+        };
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("windowed: could not create window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        if let Some(native) = window.theme() {
+            let scheme = match native {
+                WinitTheme::Light => crate::ColorScheme::Light,
+                WinitTheme::Dark => crate::ColorScheme::Dark,
+            };
+            let _ = self.app.apply_color_scheme(scheme);
+        }
+        let size = window.inner_size();
+        let (pw, ph) = (size.width.max(1), size.height.max(1));
+        let proxy = self
+            .event_loop_proxy
+            .clone()
+            .expect("native event loop proxy");
+        // The GPU starts on a worker thread behind the CPU renderer; its wake
+        // redraws, which switches the window over.
+        let wake = move || {
+            let _ = proxy.send_event(PlatformEvent::RedrawRequested);
+        };
+        match WindowRenderer::new(window.clone(), pw, ph, self.app.backend(), wake) {
+            Ok(mut r) => {
+                r.set_scale(self.app.scale());
+                r.set_clear_color(self.app.clear_color());
+                self.renderer = Some(r);
+            }
+            Err(e) => {
+                eprintln!("windowed: renderer init failed: {e}");
+                event_loop.exit();
+                return;
+            }
+        }
+        // Relayout at the surface's logical size (physical ÷ scale).
+        let scale = self.app.scale();
+        self.app.resize(pw as f32 / scale, ph as f32 / scale);
+        // Establish valid semantic bounds before AT-SPI can request the initial
+        // tree. Later redraws preserve dirty state until the adapter consumes it.
+        self.app.frame();
+        let accessibility = AccessKitAdapter::with_event_loop_proxy(
+            event_loop,
+            window.as_ref(),
+            self.event_loop_proxy
+                .clone()
+                .expect("native event loop proxy"),
+        );
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
+                self.app.note_native_window(h.hwnd.get());
+            }
+        }
+        window.set_visible(true);
+        self.accessibility = Some(accessibility);
+        self.window = Some(window);
+        self.note_window_maximized();
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// Destroys the window, keeping the app and the event loop running, so
+    /// the app lives on in the tray. The window comes back at its last size.
+    pub(super) fn hide_window(&mut self) {
+        let Some(window) = self.window.take() else {
+            return;
+        };
+        let size = window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            self.init_phys = size;
+        }
+        // The adapter and the renderer hold the window; drop them first.
+        self.accessibility = None;
+        self.renderer = None;
+        drop(window);
+        self.cursor_inside = false;
+        self.drag_text = None;
+        self.drag_slider = None;
+        self.backdrop_press = None;
+        self.left_pointer_down = false;
+        self.raw_pointer_capture.clear();
+        self.ime_area = None;
+        self.cursor_synced_key = None;
+        self.accessibility_full_update_pending = true;
+    }
+
+    /// Opens a hidden window, or raises an open one.
+    pub(super) fn show_window(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            self.open_window(event_loop);
+            self.poll_remount();
+        }
+        if let Some(window) = &self.window {
+            window.set_minimized(false);
+            window.focus_window();
+            window.request_redraw();
+        }
+    }
+
     fn on_close_requested(&mut self, event_loop: &ActiveEventLoop) -> EventTail {
+        if self.app.closes_to_tray() {
+            self.hide_window();
+            return EventTail::Skip;
+        }
         event_loop.exit();
         EventTail::Skip
     }

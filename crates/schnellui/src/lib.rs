@@ -628,6 +628,9 @@ pub struct App {
     /// The system menu bar the app asked for, its handlers and the platform
     /// menu the native window host keeps for it.
     global_menu: app_global_menu::GlobalMenuRegistry,
+    /// The tray icon the app asked for, its handler, the platform icon the
+    /// native window host keeps for it and the window policy that goes with it.
+    tray: app_tray::TrayRegistry,
     /// What the mouse's back and forward buttons do where no raw surface
     /// takes them.
     navigation_handler: Option<NavigationHandler>,
@@ -839,6 +842,8 @@ mod app_modal_return;
 mod app_new;
 mod app_render;
 mod app_theme;
+mod app_tray;
+pub use app_tray::TrayController;
 /// Re-export of the AccessKit action types used by [`App::dispatch_action`], so
 /// callers need not depend on `accesskit` directly (SOUL §6.3).
 pub mod accesskit_action {

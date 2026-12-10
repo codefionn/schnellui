@@ -459,6 +459,7 @@ impl App {
         self.shortcut_registry = std::mem::take(&mut previous.shortcut_registry);
         self.inherit_global_shortcuts(previous);
         self.inherit_global_menu(previous);
+        self.inherit_tray(previous);
         self.navigation_handler = previous.navigation_handler.take();
         self.escape_handler = previous.escape_handler.take();
         self.focused_key_bindings = std::mem::take(&mut previous.focused_key_bindings);
@@ -553,6 +554,9 @@ impl App {
         }
         if self.global_menu.is_unused() {
             self.inherit_global_menu(previous);
+        }
+        if self.tray.is_unused() {
+            self.inherit_tray(previous);
         }
     }
 
