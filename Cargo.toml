@@ -25,6 +25,7 @@ members = [
     "examples/global_shortcuts",
     "examples/multi_window",
     "examples/global_menu",
+    "examples/windows_native",
     "examples/dockable_workspace",
     "examples/grouped_tabs",
     "examples/md_icons",

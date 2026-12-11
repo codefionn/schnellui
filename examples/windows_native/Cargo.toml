@@ -1,0 +1,23 @@
+[package]
+name = "windows_native"
+description = "schnellui example: Windows integration (tray, jump list, single instance, global hotkey, preferences, folder dialog, clipboard, console), one-shot screenshotter CLI (SOUL §7.1)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "windows_native"
+path = "src/main.rs"
+
+# The example runs on Windows only. Elsewhere it builds to a stub that says
+# so, which keeps `cargo check --workspace` green on every host.
+[target.'cfg(windows)'.dependencies]
+schnellui.workspace = true
+clap.workspace = true
+strum.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# Live-resize equivalence checks (`testing::fuzz::HeadlessHost`).
+schnellui = { workspace = true, features = ["fuzzing"] }
