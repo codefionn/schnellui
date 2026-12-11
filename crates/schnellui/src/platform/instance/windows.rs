@@ -22,8 +22,6 @@
 //! write is overlapped and gives up after a few seconds, so one stuck client
 //! cannot hold up the next. Dropping the listener sets an event that ends
 //! any wait at once.
-//!
-//! This file is type-checked from other hosts but has not run on Windows.
 
 use std::io;
 use std::sync::Arc;

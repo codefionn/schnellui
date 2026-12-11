@@ -22,18 +22,16 @@
 //! again fails the whole `AppendCategory` with `E_ACCESSDENIED`, so items
 //! whose arguments match a removed one are left out. Loose tasks cannot be
 //! removed.
-//!
-//! This file is type-checked from other hosts but has not run on Windows.
 
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use windows::core::{Interface, HSTRING, PWSTR};
+use windows::core::{Interface, HSTRING};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Title;
 use windows::Win32::System::Com::StructuredStorage::{
-    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    PropVariantClear, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -43,7 +41,8 @@ use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
-    DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW, ShellLink,
+    DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW, SHStrDupW,
+    ShellLink,
 };
 
 use super::{JumpList, JumpListError, JumpTask, Sink};
@@ -286,11 +285,11 @@ fn shell_link(exe: &HSTRING, task: &JumpTask, arguments: &str) -> Result<IShellL
     } else {
         task.description_text()
     };
-    let mut title: Vec<u16> = task.label().encode_utf16().chain([0]).collect();
     // SAFETY: COM is initialized on this thread; the strings outlive each
-    // call. The title variant borrows `title`, which outlives `SetValue`;
-    // the store copies it, and the variant is never cleared, so nothing frees
-    // the borrowed buffer.
+    // call. The title variant owns a `CoTaskMemAlloc` copy of the label,
+    // the allocator COM frees a `VT_LPWSTR` with, and `PropVariantClear`
+    // frees it once the store has taken its own copy. A variant pointing at
+    // Rust-owned memory corrupts the heap in `Commit`.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
             .map_err(failed("CoCreateInstance(ShellLink)"))?;
@@ -304,20 +303,19 @@ fn shell_link(exe: &HSTRING, task: &JumpTask, arguments: &str) -> Result<IShellL
         let store: IPropertyStore = link
             .cast()
             .map_err(failed("IShellLinkW as IPropertyStore"))?;
-        let value = PROPVARIANT {
+        let title = SHStrDupW(&HSTRING::from(task.label())).map_err(failed("SHStrDupW"))?;
+        let mut value = PROPVARIANT {
             Anonymous: PROPVARIANT_0 {
                 Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                     vt: VT_LPWSTR,
-                    Anonymous: PROPVARIANT_0_0_0 {
-                        pwszVal: PWSTR(title.as_mut_ptr()),
-                    },
+                    Anonymous: PROPVARIANT_0_0_0 { pwszVal: title },
                     ..Default::default()
                 }),
             },
         };
-        store
-            .SetValue(&PKEY_Title, &value)
-            .map_err(failed("IPropertyStore::SetValue(PKEY_Title)"))?;
+        let set = store.SetValue(&PKEY_Title, &value);
+        let _ = PropVariantClear(&mut value);
+        set.map_err(failed("IPropertyStore::SetValue(PKEY_Title)"))?;
         store.Commit().map_err(failed("IPropertyStore::Commit"))?;
         Ok(link)
     }
