@@ -98,7 +98,7 @@ softbuffer = { version = "0.4.7", default-features = false, features = ["x11", "
 arboard = { version = "3.5", default-features = false, features = ["image-data", "wayland-data-control"] }
 
 # --- native accessibility preferences ---
-ashpd = { version = ">=0.13.6, <0.15", default-features = false, features = ["async-io", "file_chooser", "global_shortcuts", "settings"] }
+ashpd = { version = ">=0.13.6, <0.15", default-features = false, features = ["async-io", "file_chooser", "global_shortcuts", "open_uri", "settings"] }
 # The tray icon on Linux: a StatusNotifierItem with a dbusmenu, on async-io like ashpd.
 ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
 async-io = "2.3.2"
@@ -107,7 +107,7 @@ wayland-client = "0.31.4"
 futures-util = "0.3.30"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSCell", "NSEvent", "NSFont", "NSMenu", "NSMenuItem", "NSResponder", "NSWorkspace", "objc2-core-foundation"] }
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSLocale", "NSProcessInfo", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSLocale", "NSProcessInfo", "NSString", "NSURL"] }
 # The jump list on Windows: ICustomDestinationList and friends are COM
 # interfaces, which windows-sys does not wrap. 0.62 is the version accesskit
 # already pulls in.
@@ -132,6 +132,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -140,6 +141,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

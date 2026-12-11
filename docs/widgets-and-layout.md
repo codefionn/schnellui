@@ -273,6 +273,7 @@ assert_eq!(loc.format("greeting", &[("name", &"Ada")]), "Hallo, Ada!");
 - **Preferences**: `PlatformPreferences` and `watch_preferences` (color scheme, high contrast, reduced motion, locale) via XDG portals on Linux, AppKit on macOS, and Win32 on Windows.
 - **Clipboard**: `SystemClipboard` (text and RGBA images via `arboard`, opened lazily on first use).
 - **File Dialogs**: `pick_folder` (native folder chooser off the UI thread).
+- **Opening Links and Files**: `open_url`, `open_path` and `reveal_path` hand a link to its scheme's handler, a file to its default program, a folder to the file manager, or show an item selected in its folder. They use the shell on Windows, `NSWorkspace` on macOS, and the OpenURI portal on Linux, falling back to `org.freedesktop.FileManager1` and `xdg-open`. They block, so call them off the UI thread.
 - **Global Shortcuts**: `GlobalShortcuts` / `App::register_global_shortcut` (system-wide hotkeys that fire while unfocused; call `platform::set_app_id` first on Linux).
 - **Global Menu Bar**: `MenuBar` / `Menu` / `MenuAction` / `StandardItem` / `App::set_global_menu` (native system menu bar on macOS; never drawn inside the window).
 - **Window Chrome**: `platform::windows_always_undecorated`, `App::set_window_decorations`, and `App::set_window_move_area` for custom client-side title bars.

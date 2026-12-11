@@ -8,7 +8,9 @@
 //! [`watch_preferences`] reports the subset of preferences for which a target has
 //! a practical change notification. [`SystemClipboard`] separately wraps the
 //! stateful native clipboard and opens it only on first use. [`pick_folder`]
-//! shows the native folder chooser off the UI thread.
+//! shows the native folder chooser off the UI thread. [`open_url`],
+//! [`open_path`] and [`reveal_path`] hand a link, file or folder to the
+//! program the user chose for it: the browser, the file manager.
 //!
 //! [`GlobalShortcuts`] registers system-wide keyboard shortcuts that fire while
 //! the app's window is unfocused: the XDG portal on Linux, `RegisterHotKey` on
@@ -50,6 +52,7 @@ mod global_menu;
 mod global_shortcuts;
 mod instance;
 mod jump_list;
+mod open;
 mod os;
 mod preferences;
 mod ready;
@@ -75,6 +78,7 @@ pub use instance::{
 pub use jump_list::{
     JumpCategory, JumpList, JumpListError, JumpListEvent, JumpListSession, JumpTask,
 };
+pub use open::{open_path, open_url, reveal_path, OpenError};
 pub use preferences::{
     watch_preferences, ColorScheme, Contrast, Locale, PlatformPreferences, PreferenceChange,
 };
