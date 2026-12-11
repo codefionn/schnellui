@@ -314,6 +314,7 @@ impl WindowedApp {
             accessibility_published: Default::default(),
             cursor: PhysicalPosition::new(0.0, 0.0),
             cursor_inside: false,
+            file_drops: Default::default(),
             cursor_icon: UiCursorIcon::Default,
             cursor_synced_key: None,
             ime_area: None,

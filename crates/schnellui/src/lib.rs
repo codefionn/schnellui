@@ -632,6 +632,8 @@ pub struct App {
     /// native window host keeps for it and the window policy that goes with it.
     tray: app_tray::TrayRegistry,
     jump_list: app_jump_list::JumpListRegistry,
+    /// The handler for files dragged in from the file manager.
+    file_drop: app_file_drop::FileDropRegistry,
     /// The controller for secondary native windows and the handler that runs
     /// after one closed.
     windows: app_windows::WindowsRegistry,
@@ -836,6 +838,7 @@ fn owning_combo_trigger(scene: &Scene, option: WidgetId) -> Option<WidgetId> {
     None
 }
 
+mod app_file_drop;
 mod app_global_menu;
 mod app_global_shortcuts;
 mod app_inherit;
@@ -849,6 +852,7 @@ mod app_render;
 mod app_theme;
 mod app_tray;
 mod app_windows;
+pub use app_file_drop::FileDropEvent;
 pub use app_jump_list::JumpListController;
 pub use app_tray::TrayController;
 pub use app_windows::{WindowKey, WindowSpec, WindowsController};

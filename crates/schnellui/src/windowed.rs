@@ -590,6 +590,21 @@ fn rebase_redraw_after_frame(
     }
 }
 
+/// Files winit reports one event each, collected until the host's next idle
+/// pass so a multi-file drag reaches the app as one event.
+#[derive(Default)]
+struct FileDropBatch {
+    hovered: Vec<std::path::PathBuf>,
+    dropped: Vec<std::path::PathBuf>,
+    cancelled: bool,
+}
+
+impl FileDropBatch {
+    fn is_empty(&self) -> bool {
+        self.hovered.is_empty() && self.dropped.is_empty() && !self.cancelled
+    }
+}
+
 /// The winit `ApplicationHandler` (SOUL §8): owns the mounted [`App`], the window,
 /// and the surface renderer; it translates window events into the App's frame/input
 /// path and schedules reactive redraws.
@@ -625,6 +640,8 @@ struct WindowedApp {
     /// position after the pointer leaves, and a rebuild must not hover
     /// whatever sits there.
     cursor_inside: bool,
+    /// Files winit reported since the last idle pass.
+    file_drops: FileDropBatch,
     /// Last cursor sent to the window, avoiding redundant platform calls.
     cursor_icon: UiCursorIcon,
     /// Scene render key and paint epoch (scroll offsets and paint marks) the

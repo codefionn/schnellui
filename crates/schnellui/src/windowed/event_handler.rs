@@ -197,8 +197,10 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
         // remount) decides whether the input method is on.
         self.sync_ime();
         self.report_geometry(Instant::now());
+        self.flush_file_drops();
         let mut next_wake = self.idle_pass();
         for child in &mut self.multi.children {
+            child.flush_file_drops();
             child.sync_ime();
             next_wake = [next_wake, child.idle_pass()].into_iter().flatten().min();
         }
@@ -318,6 +320,9 @@ impl WindowedApp {
             WindowEvent::MouseWheel { delta, .. } => self.on_mouse_wheel(delta),
             WindowEvent::Resized(size) => self.on_resized(size),
             WindowEvent::Moved(position) => self.on_moved(position),
+            WindowEvent::HoveredFile(path) => self.on_hovered_file(path),
+            WindowEvent::DroppedFile(path) => self.on_dropped_file(path),
+            WindowEvent::HoveredFileCancelled => self.on_hover_cancelled(),
             WindowEvent::RedrawRequested => self.on_redraw_requested(),
             _ => EventTail::Normal,
         };
@@ -911,6 +916,24 @@ impl WindowedApp {
             }
         }
         EventTail::Normal
+    }
+
+    /// winit sends one event per file. They wait for the next idle pass,
+    /// where [`WindowedApp::flush_file_drops`] reports them together.
+    pub(super) fn on_hovered_file(&mut self, path: std::path::PathBuf) -> EventTail {
+        self.file_drops.hovered.push(path);
+        EventTail::Skip
+    }
+
+    pub(super) fn on_dropped_file(&mut self, path: std::path::PathBuf) -> EventTail {
+        self.file_drops.dropped.push(path);
+        EventTail::Skip
+    }
+
+    pub(super) fn on_hover_cancelled(&mut self) -> EventTail {
+        self.file_drops.hovered.clear();
+        self.file_drops.cancelled = true;
+        EventTail::Skip
     }
 
     pub(super) fn on_cursor_moved(&mut self, position: PhysicalPosition<f64>) -> EventTail {

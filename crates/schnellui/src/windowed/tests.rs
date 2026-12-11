@@ -449,6 +449,7 @@ fn windowed_host(
         accessibility_published: Default::default(),
         cursor: PhysicalPosition::new(0.0, 0.0),
         cursor_inside: false,
+        file_drops: Default::default(),
         cursor_icon: Default::default(),
         cursor_synced_key: None,
         ime_area: None,
@@ -3670,6 +3671,161 @@ mod multi_window {
             };
             app.find_widget(Role::Label, Some(text)).is_some()
         }
+    }
+
+    fn drop_log(app: &mut crate::App) -> Rc<RefCell<Vec<crate::FileDropEvent>>> {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let sink = log.clone();
+        app.on_file_drop(move |event| {
+            sink.borrow_mut().push(event.clone());
+            true
+        });
+        log
+    }
+
+    #[test]
+    fn files_reported_in_one_turn_reach_the_app_as_one_event() {
+        use crate::FileDropEvent;
+        let mut app = crate::App::new(64, 64);
+        let log = drop_log(&mut app);
+        let mut host = windowed_host(app, None);
+        host.on_hovered_file("/a.txt".into());
+        host.on_hovered_file("/b.txt".into());
+        assert!(log.borrow().is_empty(), "nothing before the idle pass");
+        host.flush_file_drops();
+        host.on_dropped_file("/a.txt".into());
+        host.on_dropped_file("/b.txt".into());
+        host.on_dropped_file("/c.txt".into());
+        host.flush_file_drops();
+        host.flush_file_drops();
+        host.on_hovered_file("/d.txt".into());
+        host.on_hover_cancelled();
+        host.flush_file_drops();
+        let paths = |names: &[&str]| {
+            names
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                FileDropEvent::Hovered {
+                    paths: paths(&["/a.txt", "/b.txt"]),
+                    position: None
+                },
+                FileDropEvent::Dropped {
+                    paths: paths(&["/a.txt", "/b.txt", "/c.txt"]),
+                    position: None
+                },
+                FileDropEvent::Cancelled,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_drop_handler_survives_a_remount() {
+        use crate::{Remount, WindowUpdate};
+        let mut app = crate::App::new(64, 64);
+        let log = drop_log(&mut app);
+        let mut fired = false;
+        let remount: Box<dyn FnMut(crate::scene::Size) -> Option<WindowUpdate>> =
+            Box::new(move |_| {
+                if fired {
+                    return None;
+                }
+                fired = true;
+                Some(WindowUpdate::Remount(Box::new(Remount::new(
+                    crate::App::new(64, 64),
+                    "test",
+                ))))
+            });
+        let mut host = windowed_host(app, Some(remount));
+        host.poll_remount();
+        assert!(host.remount_count > 0, "the hook remounted");
+        host.on_dropped_file("/a.txt".into());
+        host.flush_file_drops();
+        assert_eq!(log.borrow().len(), 1, "the drop reached the old handler");
+    }
+
+    #[test]
+    fn a_drop_reports_the_pointer_position_in_logical_px() {
+        use crate::FileDropEvent;
+        let mut app = crate::App::new(64, 64);
+        let log = drop_log(&mut app);
+        let mut host = windowed_host(app, None);
+        host.cursor = winit::dpi::PhysicalPosition::new(20.0, 10.0);
+        host.cursor_inside = true;
+        let scale = host.app.scale();
+        host.on_dropped_file("/a.txt".into());
+        host.flush_file_drops();
+        let FileDropEvent::Dropped { position, .. } = log.borrow()[0].clone() else {
+            panic!("a drop");
+        };
+        let at = position.expect("pointer inside");
+        assert_eq!((at.x, at.y), (20.0 / scale, 10.0 / scale));
+    }
+
+    #[test]
+    fn the_debug_command_hovers_then_drops() {
+        use crate::debug_server::DebugDropFiles;
+        use crate::FileDropEvent;
+        let mut app = crate::App::new(64, 64);
+        let log = drop_log(&mut app);
+        let mut host = windowed_host(app, None);
+        let reply = host.handle_debug_command(
+            None,
+            DebugCommand::DropFiles(DebugDropFiles {
+                paths: vec!["/a.txt".into(), "/b.txt".into()],
+                x: Some(3.0),
+                y: Some(4.0),
+            }),
+        );
+        assert_eq!(reply.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["accepted"], true);
+        let at = Some(crate::scene::Point { x: 3.0, y: 4.0 });
+        let paths = vec!["/a.txt".into(), "/b.txt".into()];
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                FileDropEvent::Hovered {
+                    paths: paths.clone(),
+                    position: at
+                },
+                FileDropEvent::Dropped {
+                    paths,
+                    position: at
+                },
+            ]
+        );
+        let empty = host.handle_debug_command(
+            None,
+            DebugCommand::DropFiles(DebugDropFiles {
+                paths: vec![],
+                x: None,
+                y: None,
+            }),
+        );
+        assert_eq!(empty.status, 400);
+    }
+
+    #[test]
+    fn a_secondary_window_gets_drops_on_its_own_app() {
+        let mut rig = rig();
+        let key = rig.open("Inspector");
+        let child_log = drop_log(&mut rig.child(key).app);
+        let primary_log = drop_log(&mut rig.host.app);
+        let child = rig.child(key);
+        child.on_dropped_file("/a.txt".into());
+        child.flush_file_drops();
+        assert_eq!(child_log.borrow().len(), 1);
+        assert!(primary_log.borrow().is_empty());
+        rig.host.on_dropped_file("/b.txt".into());
+        rig.host.on_dropped_file("/c.txt".into());
+        rig.host.flush_file_drops();
+        assert_eq!(primary_log.borrow().len(), 1);
+        assert_eq!(child_log.borrow().len(), 1);
     }
 
     fn geometry_sink(rig: &mut Rig) -> Rc<RefCell<Vec<(WindowKey, crate::WindowGeometry)>>> {

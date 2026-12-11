@@ -163,6 +163,17 @@ pub(crate) struct DebugGlobalMenuItem {
     pub(crate) id: String,
 }
 
+/// Drops files on the window, as the file manager would: hovered, then dropped.
+#[derive(Debug, Deserialize)]
+pub(crate) struct DebugDropFiles {
+    pub(crate) paths: Vec<std::path::PathBuf>,
+    /// Logical pointer position of the drop. Omitted means none.
+    #[serde(default)]
+    pub(crate) x: Option<f32>,
+    #[serde(default)]
+    pub(crate) y: Option<f32>,
+}
+
 #[derive(Debug)]
 pub(crate) enum DebugCommand {
     Tree,
@@ -184,6 +195,7 @@ pub(crate) enum DebugCommand {
     GlobalShortcutTrigger(DebugGlobalShortcut),
     GlobalMenu,
     GlobalMenuTrigger(DebugGlobalMenuItem),
+    DropFiles(DebugDropFiles),
     /// Lists the open windows with their keys, titles and sizes.
     Windows,
     Quit,
@@ -539,6 +551,7 @@ fn handle_connection(
                     "resize": "POST /v1/resize",
                     "ime": "POST /v1/ime",
                     "key": "POST /v1/key",
+                    "drop_files": "POST /v1/drop-files",
                     "windows": "GET /v1/windows",
                     "quit": "POST /v1/quit"
                 }
@@ -697,6 +710,7 @@ fn route_request(request: HttpRequest) -> Result<Option<DebugCommand>, DebugRepl
         ("POST", "/v1/global-menu/trigger") => {
             DebugCommand::GlobalMenuTrigger(parse_json(&request.body)?)
         }
+        ("POST", "/v1/drop-files") => DebugCommand::DropFiles(parse_json(&request.body)?),
         ("GET", "/v1/windows") => DebugCommand::Windows,
         ("POST", "/v1/quit") => DebugCommand::Quit,
         _ => return Err(DebugReply::error(404, "unknown debug endpoint")),
@@ -839,6 +853,25 @@ mod tests {
             Some(DebugCommand::Ime(DebugIme::Cancel))
         ));
         assert!(route_request(post("/v1/ime", r#"{"action":"nope"}"#)).is_err());
+    }
+
+    #[test]
+    fn routes_drop_files_requests() {
+        let post = |body: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/v1/drop-files?window=2".into(),
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        };
+        let Some(DebugCommand::DropFiles(drop)) =
+            route_request(post(r#"{"paths":["/a.txt","/b.txt"],"x":1.5,"y":2}"#)).unwrap()
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(drop.paths.len(), 2);
+        assert_eq!((drop.x, drop.y), (Some(1.5), Some(2.0)));
+        assert_eq!(request_window(&post("{}")), Some(2));
+        assert!(route_request(post(r#"{"x":1}"#)).is_err());
     }
 
     #[test]

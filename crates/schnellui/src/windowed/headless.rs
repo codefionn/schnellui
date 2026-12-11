@@ -145,6 +145,7 @@ impl HeadlessHost {
                 accessibility_published: Default::default(),
                 cursor: PhysicalPosition::new(-1000.0, -1000.0),
                 cursor_inside: false,
+                file_drops: Default::default(),
                 cursor_icon: Default::default(),
                 cursor_synced_key: None,
                 ime_area: None,

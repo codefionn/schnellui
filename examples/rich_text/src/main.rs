@@ -14,18 +14,20 @@
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use clap::{Parser, ValueEnum};
 use schnellui::a11y::{self, to_access_id, Role};
 use schnellui::accesskit_action::{Action, ActionData, ActionRequest};
 use schnellui::accesskit_reexport::TreeId;
-use schnellui::platform::open_uri;
+use schnellui::platform::{open_uri, FileDialog};
 use schnellui::scene::Color;
 use schnellui::signal::create_signal;
+use schnellui::signal::Signal;
 use schnellui::testing::{assert_value_contains, find_by_role_name, SnapshotConfig};
 use schnellui::widgets::{
-    Align, Column, EditKey, Flex, Pad, RichDoc, RichSpan, RichText, Row, Scroll, SpanStyle, Stack,
-    Text, TextArea, Theme, ThemeProvider, View, WrapMode, DEFAULT_THEME,
+    Align, Button, Column, EditKey, Flex, Pad, RichDoc, RichSpan, RichText, Row, Scroll, SpanStyle,
+    Stack, Text, TextArea, Theme, ThemeProvider, View, WrapMode, DEFAULT_THEME,
 };
 use schnellui::App;
 use strum::IntoEnumIterator;
@@ -364,18 +366,80 @@ fn stage(content: impl View) -> impl View {
     Stack::new().fill().child(Pad::all(24.0).child(content))
 }
 
+/// Whether the document page shows the Open and Save-as buttons. Only the
+/// live windowed run turns it on, so the screenshot scenarios stay as they are.
+static DIALOGS: AtomicBool = AtomicBool::new(false);
+
 /// Whether a link click opens the system browser. Only a real `--windowed`
 /// run sets it; `--headless-windowed` and the scenarios keep the status text.
 static OPEN_LINKS: AtomicBool = AtomicBool::new(false);
 
-fn document_view() -> impl View {
+/// The live window's wake handle, for dialog results that arrive on a worker
+/// thread.
+static WAKE: OnceLock<schnellui::RedrawSignal> = OnceLock::new();
+
+/// Sets the status line from a dialog's thread and asks for a frame.
+fn report(status: Signal<String>, text: String) {
+    status.set(text);
+    if let Some(wake) = WAKE.get() {
+        wake.request_redraw();
+    }
+}
+
+/// "Open..." and "Save as..." buttons that show the native file dialogs.
+fn dialog_bar(status: Signal<String>) -> impl View {
+    Row::new()
+        .gap(8.0)
+        .child(Button::new("Open…").on_click(move || {
+            let shown = FileDialog::new()
+                .title("Open a text file")
+                .filter("Text", &["txt", "md"])
+                .filter("All files", &["*"])
+                .open(move |paths| {
+                    let text = match paths.first() {
+                        Some(path) => match std::fs::read(path) {
+                            Ok(bytes) => {
+                                format!("Opened {} ({} bytes)", path.display(), bytes.len())
+                            }
+                            Err(e) => format!("Could not read {}: {e}", path.display()),
+                        },
+                        None => "Open cancelled".to_string(),
+                    };
+                    report(status, text);
+                });
+            if !shown {
+                status.set("No native file dialog here".to_string());
+            }
+        }))
+        .child(Button::new("Save as…").on_click(move || {
+            let shown = FileDialog::new()
+                .title("Save the editor source")
+                .file_name("rich_text.txt")
+                .filter("Text", &["txt"])
+                .save(move |path| {
+                    let text = match path {
+                        Some(path) => match std::fs::write(&path, EDITOR_SOURCE) {
+                            Ok(()) => format!("Saved {}", path.display()),
+                            Err(e) => format!("Could not save {}: {e}", path.display()),
+                        },
+                        None => "Save cancelled".to_string(),
+                    };
+                    report(status, text);
+                });
+            if !shown {
+                status.set("No native file dialog here".to_string());
+            }
+        }))
+}
+
+/// [`document_view`] with the dialog buttons above the document.
+fn document_view_with_dialogs() -> impl View {
     let status = create_signal(NO_LINK.to_string());
     stage(
-        // The column takes the viewport's width: all of it while the page fits,
-        // and what the scrollbar's gutter leaves once it overflows.
         Scroll::new().fill().scrollbar(true).fit_width().child(
             Column::new()
                 .gap(16.0)
+                .child(dialog_bar(status))
                 .child(RichText::new(showcase_doc()).on_link(move |target| {
                     if !OPEN_LINKS.load(Ordering::Relaxed) {
                         status.set(format!("Opened link: {target}"));
@@ -391,7 +455,39 @@ fn document_view() -> impl View {
     )
 }
 
+/// Mounts the document page, with the dialog buttons in a live run.
+fn mount_document(width: u32, height: u32, scale: f32) -> App {
+    if DIALOGS.load(Ordering::Relaxed) {
+        App::mount_with_size_scaled(document_view_with_dialogs(), width, height, scale)
+    } else {
+        App::mount_with_size_scaled(document_view(), width, height, scale)
+    }
+}
+
+fn document_view() -> impl View {
+    let status = create_signal(NO_LINK.to_string());
+    stage(
+        // The column takes the viewport's width: all of it while the page fits,
+        // and what the scrollbar's gutter leaves once it overflows.
+        Scroll::new().fill().scrollbar(true).fit_width().child(
+            Column::new()
+                .gap(16.0)
+                .child(
+                    RichText::new(showcase_doc())
+                        .on_link(move |target| status.set(format!("Opened link: {target}"))),
+                )
+                .child(Text::dynamic(move || status.get()).size(13.0)),
+        ),
+    )
+}
+
 fn editor_view() -> impl View {
+    editor_view_with(EDITOR_SOURCE.to_string())
+}
+
+/// The editor page showing `source`: the sample, or a file dropped on the window.
+fn editor_view_with(source: String) -> impl View {
+    let lines = source.lines().count();
     stage(
         Column::new()
             .fill()
@@ -405,17 +501,62 @@ fn editor_view() -> impl View {
             .child(
                 Flex::new().grow(1.0).shrink(1.0).child(
                     Scroll::new().scrollbar(true).child(
-                        TextArea::new(EDITOR_SOURCE)
+                        TextArea::new(source)
                             .placeholder("type some rust")
                             .size(15.0)
                             .rows(23)
                             .wrap(WrapMode::Word)
-                            .line_numbers(1, EDITOR_SOURCE.lines().count(), CAPTION)
+                            .line_numbers(1, lines, CAPTION)
                             .highlight(highlight_rust),
                     ),
                 ),
             ),
     )
+}
+
+/// The text of a file dropped on the live window, until the remount hook
+/// takes it. The drop handler runs on the UI thread, as does the hook.
+static DROPPED_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Larger files are not loaded: the editor lays out all of its text.
+const MAX_DROPPED_BYTES: u64 = 1 << 20;
+
+/// The first dropped file read as UTF-8 text, or why it could not be.
+fn read_dropped(paths: &[std::path::PathBuf]) -> Result<String, String> {
+    let path = paths.first().ok_or("nothing was dropped")?;
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    if size > MAX_DROPPED_BYTES {
+        return Err(format!("{} is larger than 1 MiB", path.display()));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Loads a dropped text file into the editor. Returning true makes the host
+/// poll the remount hook, which builds the editor page from the text.
+fn accept_drop(event: &schnellui::FileDropEvent) -> bool {
+    let schnellui::FileDropEvent::Dropped { paths, .. } = event else {
+        return false;
+    };
+    match read_dropped(paths) {
+        Ok(text) => {
+            *DROPPED_TEXT.lock().unwrap() = Some(text);
+            true
+        }
+        Err(e) => {
+            eprintln!("not loaded: {e}");
+            false
+        }
+    }
+}
+
+/// The editor page holding the text of the file dropped last, if one was.
+fn dropped_editor(width: u32, height: u32, scale: f32) -> Option<App> {
+    let text = DROPPED_TEXT.lock().unwrap().take()?;
+    let mut app = App::mount_with_size_scaled(editor_view_with(text), width, height, scale);
+    app.set_escape_exits(true);
+    Some(app)
 }
 
 fn preview_view() -> impl View {
@@ -481,9 +622,9 @@ fn preview_view() -> impl View {
 /// reachable, not merely constructible.
 fn scenario_app(scenario: Scenario, width: u32, height: u32, scale: f32) -> App {
     match scenario {
-        Scenario::Document => App::mount_with_size_scaled(document_view(), width, height, scale),
+        Scenario::Document => mount_document(width, height, scale),
         Scenario::Link => {
-            let mut app = App::mount_with_size_scaled(document_view(), width, height, scale);
+            let mut app = mount_document(width, height, scale);
             app.frame();
             // click the link by role + name, through the inbound AccessKit path
             if let Some(id) = app.find_widget(Role::Link, Some("hyperlink")) {
@@ -668,10 +809,17 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     if cli.windowed || cli.headless_windowed {
+        DIALOGS.store(true, Ordering::Relaxed);
         OPEN_LINKS.store(cli.windowed && !cli.headless_windowed, Ordering::Relaxed);
         let mut app = scenario_app(scenario, cli.width, cli.height, cli.scale);
+        let _ = WAKE.set(app.redraw_signal());
         app.set_escape_exits(true);
-        return match app.run_windowed("rich_text") {
+        // Dropping a text file on the window opens it in the editor.
+        app.on_file_drop(accept_drop);
+        let scale = cli.scale;
+        return match app.run_windowed_with_viewport("rich_text", move |size| {
+            dropped_editor(size.width as u32, size.height as u32, scale)
+        }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("windowed run failed: {e}");
@@ -697,6 +845,40 @@ fn manifest_entry(name: &str, path: &str, width: u32, height: u32) -> String {
 mod tests {
     use super::*;
     use schnellui::testing::fuzz::tab_stops_reachable;
+
+    #[test]
+    fn a_dropped_text_file_opens_in_the_editor() {
+        let dir = std::env::temp_dir().join(format!("rich_text_drop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.txt");
+        std::fs::write(&path, "dropped in from outside").unwrap();
+        let mut app = scenario_app(Scenario::Document, 640, 400, 1.0);
+        app.on_file_drop(accept_drop);
+        assert!(!app.dispatch_file_drop(schnellui::FileDropEvent::Cancelled));
+        assert!(dropped_editor(640, 400, 1.0).is_none());
+        let accepted = app.dispatch_file_drop(schnellui::FileDropEvent::Dropped {
+            paths: vec![path.clone()],
+            position: None,
+        });
+        assert!(accepted);
+        let mut editor = dropped_editor(640, 400, 1.0).expect("text waiting");
+        editor.frame();
+        let tree = a11y::dump_tree(editor.scene());
+        assert_value_contains(
+            &tree,
+            "multiline_text_input",
+            None,
+            "dropped in from outside",
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_or_binary_drop_is_refused() {
+        assert!(read_dropped(&[]).is_err());
+        assert!(read_dropped(&["/nonexistent/file.txt".into()]).is_err());
+    }
 
     /// Resize the live window: every scenario lays out as a fresh mount at the
     /// new size does, so no pane keeps its launch width, at either scale.

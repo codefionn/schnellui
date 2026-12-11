@@ -563,6 +563,7 @@ impl App {
         if self.tray.is_unused() {
             self.inherit_tray(previous);
         }
+        self.file_drop.inherit(&mut previous.file_drop);
         // A replacement that made its own controller adopts the running one,
         // so the open windows stay reachable from both.
         self.inherit_windows(previous);

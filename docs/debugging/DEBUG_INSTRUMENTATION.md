@@ -70,6 +70,7 @@ cargo run -p schnellui-debug -- global-shortcuts            # registered, bound 
 cargo run -p schnellui-debug -- global-shortcut toggle      # press and release the global shortcut `toggle`
 cargo run -p schnellui-debug -- global-menu                 # the global menu tree and whether the system shows one
 cargo run -p schnellui-debug -- global-menu-item file.open  # choose the menu action `file.open`
+cargo run -p schnellui-debug -- drop-files a.txt b.txt --at 40 60  # hover, then drop files at a logical point
 cargo run -p schnellui-debug -- screenshot /tmp/live.png
 cargo run -p schnellui-debug -- quit
 ```

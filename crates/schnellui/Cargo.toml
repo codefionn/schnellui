@@ -67,12 +67,19 @@ objc2-app-kit = { workspace = true, features = [
     "NSGraphics",
     "NSImage",
     "NSImageRep",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSSavePanel",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
     "NSView",
+    "NSWindow",
+    "block2",
 ] }
-objc2-foundation.workspace = true
+objc2-foundation = { workspace = true, features = ["NSURL"] }
+# Completion handlers of the file panels.
+block2.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

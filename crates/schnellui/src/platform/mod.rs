@@ -8,7 +8,9 @@
 //! [`watch_preferences`] reports the subset of preferences for which a target has
 //! a practical change notification. [`SystemClipboard`] separately wraps the
 //! stateful native clipboard and opens it only on first use. [`pick_folder`]
-//! shows the native folder chooser off the UI thread.
+//! shows the native folder chooser off the UI thread, and [`FileDialog`] shows
+//! the native open and save dialogs the same way (on macOS from the main
+//! thread only).
 //!
 //! [`GlobalShortcuts`] registers system-wide keyboard shortcuts that fire while
 //! the app's window is unfocused: the XDG portal on Linux, `RegisterHotKey` on
@@ -49,6 +51,7 @@ mod app_id;
 mod clipboard;
 mod console;
 mod decorations;
+mod file_dialog;
 mod folder_picker;
 mod global_menu;
 mod global_shortcuts;
@@ -65,6 +68,7 @@ pub use app_id::{app_id, app_state_dir, is_valid_app_id, portal_app_id, set_app_
 pub use clipboard::{ClipboardError, ClipboardImage, SystemClipboard};
 pub use console::{attach_parent_console, own_console};
 pub use decorations::windows_always_undecorated;
+pub use file_dialog::{FileDialog, FileFilter, FilterError};
 pub use folder_picker::pick_folder;
 pub use global_menu::{
     key_equivalent, GlobalMenu, GlobalMenuError, GlobalMenuEvent, KeyEquivalent, Menu, MenuAction,

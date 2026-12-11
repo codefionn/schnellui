@@ -178,6 +178,14 @@ enum Command {
     GlobalMenu,
     /// Choose a global menu action by id, as the system menu would. A disabled item is refused.
     GlobalMenuItem { id: String },
+    /// Drop files on the window as the file manager would: hovered, then dropped. Use
+    /// `--at X Y` for the logical pointer position of the drop.
+    DropFiles {
+        #[arg(required = true)]
+        paths: Vec<String>,
+        #[arg(long, num_args = 2, value_names = ["X", "Y"], allow_negative_numbers = true)]
+        at: Option<Vec<f32>>,
+    },
     /// List the open windows with their keys, titles and sizes.
     Windows,
     /// Ask the application to close cleanly. With `--window`, closes only that window.
@@ -520,6 +528,19 @@ fn run_connected(
             Some(json!({ "id": id }).to_string()),
             Output::Stdout,
         ),
+        Command::DropFiles { paths, at } => {
+            let mut body = json!({ "paths": paths });
+            if let Some([x, y]) = at.as_deref() {
+                body["x"] = json!(x);
+                body["y"] = json!(y);
+            }
+            (
+                "POST",
+                "/v1/drop-files",
+                Some(body.to_string()),
+                Output::Stdout,
+            )
+        }
         Command::Windows => ("GET", "/v1/windows", None, Output::Stdout),
         Command::Quit => ("POST", "/v1/quit", Some("{}".into()), Output::Stdout),
     };
@@ -1659,6 +1680,14 @@ mod tests {
                 phase: Some(ShortcutPhase::Press),
                 ..
             }
+        ));
+        assert!(matches!(
+            parse("drop-files a.txt b.txt --at 3 4").command,
+            Command::DropFiles { paths, at: Some(at) } if paths == ["a.txt", "b.txt"] && at == [3.0, 4.0]
+        ));
+        assert!(matches!(
+            parse("drop-files a.txt").command,
+            Command::DropFiles { at: None, .. }
         ));
         assert!(matches!(parse("windows").command, Command::Windows));
         assert!(matches!(parse("global-menu").command, Command::GlobalMenu));

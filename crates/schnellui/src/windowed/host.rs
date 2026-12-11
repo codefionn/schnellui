@@ -1,5 +1,7 @@
 use super::event_handler::{raw_capture_target_survives, EventTail};
 use super::*;
+use crate::debug_server::DebugDropFiles;
+use crate::FileDropEvent;
 
 /// What the platform adapter last received, kept to decide the next update.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1622,6 +1624,69 @@ impl WindowedApp {
         })
     }
 
+    /// Feeds a drop through the path a real one takes: hovered, then dropped.
+    fn handle_debug_drop_files(&mut self, request: DebugDropFiles) -> DebugReply {
+        if request.paths.is_empty() {
+            return DebugReply::error(400, "drop-files needs at least one path");
+        }
+        let position = match (request.x, request.y) {
+            (Some(x), Some(y)) => Some(Point { x, y }),
+            (None, None) => None,
+            _ => return DebugReply::error(400, "give both x and y, or neither"),
+        };
+        let paths = request.paths;
+        self.apply_file_drop(FileDropEvent::Hovered {
+            paths: paths.clone(),
+            position,
+        });
+        let accepted = self.apply_file_drop(FileDropEvent::Dropped { paths, position });
+        self.settle_debug_command();
+        DebugReply::json(
+            200,
+            json!({ "accepted": accepted, "status": self.debug_status() }),
+        )
+    }
+
+    /// Runs the app's file drop handler and rebuilds the view when it ran.
+    pub(super) fn apply_file_drop(&mut self, event: FileDropEvent) -> bool {
+        self.remount_trigger = "file_drop";
+        let accepted = self.app.dispatch_file_drop(event);
+        if accepted {
+            self.poll_remount();
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        accepted
+    }
+
+    /// Hands the files winit reported this turn to the app, one event for
+    /// the hover and one for the drop however many files came.
+    pub(super) fn flush_file_drops(&mut self) {
+        if self.file_drops.is_empty() {
+            return;
+        }
+        let position = self.cursor_inside.then(|| self.cursor_logical());
+        let cancelled = std::mem::take(&mut self.file_drops.cancelled);
+        let hovered = std::mem::take(&mut self.file_drops.hovered);
+        let dropped = std::mem::take(&mut self.file_drops.dropped);
+        if !hovered.is_empty() {
+            self.apply_file_drop(FileDropEvent::Hovered {
+                paths: hovered,
+                position,
+            });
+        }
+        if !dropped.is_empty() {
+            self.apply_file_drop(FileDropEvent::Dropped {
+                paths: dropped,
+                position,
+            });
+        }
+        if cancelled {
+            self.apply_file_drop(FileDropEvent::Cancelled);
+        }
+    }
+
     fn handle_debug_global_menu_item(&mut self, request: &DebugGlobalMenuItem) -> DebugReply {
         if self.app.global_menu().find_action(&request.id).is_none() {
             return DebugReply::error(404, format!("no global menu item {:?}", request.id));
@@ -1798,6 +1863,7 @@ impl WindowedApp {
             DebugCommand::GlobalMenuTrigger(request) => {
                 self.handle_debug_global_menu_item(&request)
             }
+            DebugCommand::DropFiles(request) => self.handle_debug_drop_files(request),
             DebugCommand::Windows => DebugReply::json(200, self.debug_windows()),
             DebugCommand::Quit => {
                 if self.is_secondary() {
@@ -2058,6 +2124,7 @@ pub fn run(
         accessibility_published: AccessibilityPublished::default(),
         cursor: PhysicalPosition::new(0.0, 0.0),
         cursor_inside: false,
+        file_drops: Default::default(),
         cursor_icon: UiCursorIcon::Default,
         cursor_synced_key: None,
         ime_area: None,
@@ -2149,6 +2216,7 @@ pub(crate) fn run_headless(
         accessibility_published: AccessibilityPublished::default(),
         cursor: PhysicalPosition::new(0.0, 0.0),
         cursor_inside: false,
+        file_drops: Default::default(),
         cursor_icon: UiCursorIcon::Default,
         cursor_synced_key: None,
         ime_area: None,
