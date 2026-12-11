@@ -378,7 +378,8 @@ fn golden_full_render() {
         .unwrap();
         return;
     }
-    assert_eq!(actual, expected);
+    // A Windows checkout with `core.autocrlf` turns the committed LF into CRLF.
+    assert_eq!(actual, expected.replace("\r\n", "\n"));
 }
 
 #[test]
@@ -2453,7 +2454,11 @@ fn spotlight_creation_is_a_golden_op_stream() {
         std::fs::write(path, &actual).unwrap();
         return;
     }
-    assert_eq!(actual, include_str!("snapshots/spotlight_create.ops"));
+    // A Windows checkout with `core.autocrlf` turns the committed LF into CRLF.
+    assert_eq!(
+        actual,
+        include_str!("snapshots/spotlight_create.ops").replace("\r\n", "\n")
+    );
 }
 
 #[test]

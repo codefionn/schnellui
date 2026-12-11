@@ -22,8 +22,6 @@
 //!
 //! When Explorer restarts it broadcasts the registered `TaskbarCreated`
 //! message to top-level windows, and the thread adds the icon again.
-//!
-//! This file is type-checked from other hosts but has not run on Windows.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
