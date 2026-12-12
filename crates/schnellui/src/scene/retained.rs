@@ -207,6 +207,11 @@ pub struct Scene {
     /// Spatial indexes for wide parents, dropped whenever the parent's bounds are
     /// recomputed or its child list changes.
     child_index: std::cell::RefCell<SecondaryMap<WidgetId, ChildIndex>>,
+    /// Where a write through [`Scene::paint_mut`] to a removed node lands. It is
+    /// cleared before each such write and never read.
+    dead_paint: PaintData,
+    /// The same for [`Scene::a11y_mut`] and [`Scene::a11y_text_mut`].
+    dead_a11y: A11yData,
     /// Elements touched by structural removal, for the linear-work tests.
     #[cfg(test)]
     removal_work: u64,
@@ -296,6 +301,8 @@ impl Scene {
             dirtied: Vec::new(),
             paint_dirty: Vec::new(),
             paint_ranges: SecondaryMap::new(),
+            dead_paint: PaintData::default(),
+            dead_a11y: A11yData::default(),
             geometry_changed: Vec::new(),
             a11y_scope: std::cell::Cell::new(None),
             tab_order: std::cell::RefCell::new(None),
@@ -701,7 +708,14 @@ impl Scene {
     }
     /// Mutable paint data for a node. Marks the node paint-dirty before handing out the reference, so an edit can never be missed by the
     /// renderer. Read first through [`Scene::paint`] and call this only when writing.
+    ///
+    /// A removed node's id hands out a scratch value instead, so a late write from
+    /// an effect or callback that outlived its widget is dropped.
     pub fn paint_mut(&mut self, id: WidgetId) -> &mut PaintData {
+        if !self.tree.contains_key(id) {
+            self.dead_paint = PaintData::default();
+            return &mut self.dead_paint;
+        }
         self.mark_dirty(id, DirtyFlags::PAINT);
         self.paint.entry(id).unwrap().or_default()
     }
@@ -837,6 +851,10 @@ impl Scene {
     /// the reference. Read first through [`Scene::a11y`] and call this only when
     /// writing.
     pub fn a11y_mut(&mut self, id: WidgetId) -> &mut A11yData {
+        if !self.tree.contains_key(id) {
+            self.dead_a11y = A11yData::default();
+            return &mut self.dead_a11y;
+        }
         self.invalidate_a11y_caches();
         self.mark_dirty(id, DirtyFlags::A11Y);
         self.a11y.entry(id).unwrap().or_default()
@@ -846,6 +864,10 @@ impl Scene {
     /// not touch `role`, `state` or `actions` through it; use [`Scene::a11y_mut`]
     /// or [`Scene::set_a11y_state`] for those.
     pub fn a11y_text_mut(&mut self, id: WidgetId) -> &mut A11yData {
+        if !self.tree.contains_key(id) {
+            self.dead_a11y = A11yData::default();
+            return &mut self.dead_a11y;
+        }
         self.mark_dirty(id, DirtyFlags::A11Y);
         self.a11y.entry(id).unwrap().or_default()
     }
@@ -1356,6 +1378,9 @@ impl Scene {
     where
         I: IntoIterator<Item = Primitive>,
     {
+        if !self.tree.contains_key(id) {
+            return;
+        }
         {
             let pd = self.paint.entry(id).unwrap().or_default();
             pd.primitives.clear();
@@ -1367,6 +1392,9 @@ impl Scene {
     /// Sets the accessible **name** of a node (SOUL §6.1). Semantic only →
     /// **a11y-dirty only**; the pixels are untouched. No-op if unchanged.
     pub fn set_a11y_name(&mut self, id: WidgetId, name: Option<String>) {
+        if !self.tree.contains_key(id) {
+            return;
+        }
         let changed = {
             let a = self.a11y.entry(id).unwrap().or_default();
             if a.name == name {
@@ -1384,6 +1412,9 @@ impl Scene {
     /// Sets the accessible **value** of a node (checked-text, slider now, input
     /// contents, …). Semantic only → **a11y-dirty only**. No-op if unchanged.
     pub fn set_a11y_value(&mut self, id: WidgetId, value: Option<String>) {
+        if !self.tree.contains_key(id) {
+            return;
+        }
         let changed = {
             let a = self.a11y.entry(id).unwrap().or_default();
             if a.value == value {
@@ -1405,6 +1436,9 @@ impl Scene {
     /// fresh `String` for each event. The first use on a node without a value is a
     /// normal grow event; steady-state callers retain the buffer in place.
     pub fn set_a11y_value_i64(&mut self, id: WidgetId, value: i64) {
+        if !self.tree.contains_key(id) {
+            return;
+        }
         let changed = {
             let a = self.a11y.entry(id).unwrap().or_default();
             match a.value.as_mut() {
@@ -1434,6 +1468,9 @@ impl Scene {
     /// Overwrites the packed **state** bits (checked/disabled/expanded/selected/
     /// focused). Semantic only → **a11y-dirty only**. No-op if unchanged.
     pub fn set_a11y_state(&mut self, id: WidgetId, state: u32) {
+        if !self.tree.contains_key(id) {
+            return;
+        }
         let flipped = {
             let a = self.a11y.entry(id).unwrap().or_default();
             let flipped = a.state ^ state;
@@ -1462,6 +1499,9 @@ impl Scene {
     /// caller refills the glyph primitives via [`Scene::replace_primitives`];
     /// this updates the accessible value and flags the tile for re-raster.
     pub fn set_text_content(&mut self, id: WidgetId, text: impl Into<String>) {
+        if !self.tree.contains_key(id) {
+            return;
+        }
         let text = text.into();
         let changed = {
             let a = self.a11y.entry(id).unwrap().or_default();
@@ -1487,7 +1527,14 @@ impl Scene {
 
     /// Marks a channel dirty on a node and, for paint, folds its rect into the
     /// paint-dirty list and epoch (SOUL §3.2). Records a11y/layout dirty roots too.
+    ///
+    /// A removed node's id is ignored: an effect, callback or async job can still
+    /// hold it after its widget unmounted, and once the slot is reused the dirty
+    /// column can no longer take the old id.
     pub fn mark_dirty(&mut self, id: WidgetId, flags: DirtyFlags) {
+        if !self.tree.contains_key(id) {
+            return;
+        }
         if flags.contains(DirtyFlags::PAINT) {
             // An untracked paint write: renderers must re-encode the whole node.
             if let Some(entry) = self.paint_ranges.get_mut(id) {
@@ -1498,7 +1545,10 @@ impl Scene {
     }
 
     fn mark_dirty_inner(&mut self, id: WidgetId, flags: DirtyFlags) {
-        let entry = self.dirty.entry(id).unwrap().or_insert(DirtyFlags::NONE);
+        let Some(entry) = self.dirty.entry(id) else {
+            return;
+        };
+        let entry = entry.or_insert(DirtyFlags::NONE);
         let was = *entry;
         entry.insert(flags);
         // Record the clean→dirty transition exactly once, so clear_dirty drains only

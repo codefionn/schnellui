@@ -1157,3 +1157,53 @@ fn a_tail_overlay_whole_inside_a_scroll_viewport_escapes_its_clip() {
     assert_eq!(scene.overlay_inherited_context(cut).1, viewport);
     assert_eq!(scene.overlay_inherited_context(popup).1, viewport);
 }
+
+#[test]
+fn writes_to_a_removed_node_are_dropped_after_its_slot_is_reused() {
+    let mut scene = Scene::new();
+    let root = scene.insert(WidgetKind::Column, None);
+    scene.set_root(root);
+    let old = scene.insert(WidgetKind::Text, Some(root));
+    let _ = scene.remove_subtree(old);
+    scene.clear_dirty();
+    // The slot of `old` goes to a new node, whose newer id fills the columns.
+    let new = scene.insert(WidgetKind::Text, Some(root));
+    scene.mark_dirty(new, DirtyFlags::PAINT);
+    scene.set_a11y_value(new, Some("new".into()));
+
+    scene.mark_dirty(old, DirtyFlags::ALL);
+    scene.paint_mut(old).primitives.clear();
+    scene.a11y_mut(old).name = Some("old".into());
+    scene.a11y_text_mut(old).value = Some("old".into());
+    scene.replace_primitives(old, []);
+    scene.set_a11y_name(old, Some("old".into()));
+    scene.set_a11y_value(old, Some("old".into()));
+    scene.set_a11y_value_i64(old, 7);
+    scene.set_a11y_state(old, 1);
+    scene.set_text_content(old, "old");
+
+    assert!(scene.dirty_flags(old).is_empty());
+    assert_eq!(
+        scene.a11y(new).and_then(|a| a.value.as_deref()),
+        Some("new")
+    );
+    assert_eq!(scene.a11y(new).and_then(|a| a.name.as_deref()), None);
+}
+
+#[test]
+fn writes_to_a_removed_node_leave_no_entries() {
+    let mut scene = Scene::new();
+    let root = scene.insert(WidgetKind::Column, None);
+    scene.set_root(root);
+    let old = scene.insert(WidgetKind::Text, Some(root));
+    let _ = scene.remove_subtree(old);
+    scene.clear_dirty();
+
+    scene.mark_dirty(old, DirtyFlags::ALL);
+    scene.set_a11y_value(old, Some("old".into()));
+    scene.replace_primitives(old, []);
+
+    assert!(scene.dirty_flags(old).is_empty());
+    assert!(scene.a11y(old).is_none());
+    assert!(scene.paint(old).is_none());
+}
