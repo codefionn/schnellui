@@ -915,9 +915,11 @@ impl LayoutEngine {
                                 height: 0.0,
                             },
                         };
+                        // A widget sized from NaN or a negative number would
+                        // hand Taffy a box it asserts against; size it 0 instead.
                         taffy::Size {
-                            width: known.width.unwrap_or(measured.width),
-                            height: known.height.unwrap_or(measured.height),
+                            width: sane_extent(known.width.unwrap_or(measured.width)),
+                            height: sane_extent(known.height.unwrap_or(measured.height)),
                         }
                     },
                 )
@@ -1117,6 +1119,17 @@ impl LayoutEngine {
 #[inline]
 pub(crate) fn on_grid(length: f32) -> f32 {
     (length * 64.0).ceil() / 64.0
+}
+
+/// A measured length Taffy accepts: NaN and negative lengths become 0. An
+/// unbounded max-content length stays as it is.
+#[inline]
+fn sane_extent(length: f32) -> f32 {
+    if length > 0.0 {
+        length
+    } else {
+        0.0
+    }
 }
 
 /// Resolve the concrete available length handed to a [`MeasureFn`]: prefer a
