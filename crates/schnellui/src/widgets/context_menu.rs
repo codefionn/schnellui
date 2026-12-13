@@ -137,6 +137,8 @@ pub struct ContextMenuItem {
     /// Draws a switch at the row's end, on while `selected`; see [`ContextMenuItem::switch`].
     switch: bool,
     danger: bool,
+    /// Picking the row leaves the menu open; see [`ContextMenuItem::keep_open`].
+    keep_open: bool,
     action: ItemAction,
     kind: ItemKind,
     range: SliderRange,
@@ -163,6 +165,7 @@ impl ContextMenuItem {
             selected: false,
             switch: false,
             danger: false,
+            keep_open: false,
             action: ItemAction::Custom(None),
             kind: ItemKind::Command,
             range: SliderRange::default(),
@@ -179,6 +182,7 @@ impl ContextMenuItem {
             selected: false,
             switch: false,
             danger: false,
+            keep_open: false,
             action: ItemAction::Custom(None),
             kind: ItemKind::Separator,
             range: SliderRange::default(),
@@ -195,6 +199,7 @@ impl ContextMenuItem {
             selected: false,
             switch: false,
             danger: false,
+            keep_open: false,
             action: ItemAction::Custom(None),
             kind: ItemKind::Heading,
             range: SliderRange::default(),
@@ -220,6 +225,7 @@ impl ContextMenuItem {
             selected: false,
             switch: false,
             danger: false,
+            keep_open: false,
             action: ItemAction::Slider(None),
             kind: ItemKind::Slider,
             range: SliderRange {
@@ -255,6 +261,7 @@ impl ContextMenuItem {
             selected: false,
             switch: false,
             danger: false,
+            keep_open: false,
             action: ItemAction::BuiltIn(action),
             kind: ItemKind::Command,
             range: SliderRange::default(),
@@ -290,6 +297,15 @@ impl ContextMenuItem {
     /// takes the theme's attention color.
     pub fn danger(mut self, danger: bool) -> ContextMenuItem {
         self.danger = danger;
+        self
+    }
+
+    /// Leaves the menu open when the command is picked, for a command that changes its own
+    /// row, such as one that asks to be picked a second time before it deletes something.
+    /// The host rebuilds the menu's source with the new row, and the open menu shows it in
+    /// place; the keyboard stays on the row.
+    pub fn keep_open(mut self, keep_open: bool) -> ContextMenuItem {
+        self.keep_open = keep_open;
         self
     }
 
@@ -418,6 +434,8 @@ struct OpenItem {
     action: ContextMenuAction,
     /// A slider row: picking it does nothing, and the menu stays open while it moves.
     slider: bool,
+    /// A command that leaves the menu open when picked.
+    keep_open: bool,
 }
 
 #[derive(Clone)]
@@ -554,6 +572,7 @@ struct RenderItem {
     selected: bool,
     switch: bool,
     danger: bool,
+    keep_open: bool,
     kind: ItemKind,
     action: ContextMenuAction,
     custom_index: Option<usize>,
@@ -785,6 +804,7 @@ fn contents(
                         selected: item.selected,
                         switch: item.switch,
                         danger: item.danger,
+                        keep_open: item.keep_open,
                         kind: item.kind,
                         action,
                         custom_index,
@@ -1007,6 +1027,7 @@ pub fn open_context_menu(
                     source,
                     action: item.action,
                     slider,
+                    keep_open: item.keep_open,
                 },
             );
         });
@@ -1421,11 +1442,18 @@ pub fn retarget_context_menu(
         runtime, scene, shaper, atlas, &open, &contents, viewport, scale,
     );
     crate::widgets::restore_decorations(runtime, scene, lifted);
+    // The rows that act, in the order of `open.items`: the new menu's may keep it open
+    // where the old one's did not.
+    let acting = contents
+        .items
+        .iter()
+        .filter(|item| matches!(item.kind, ItemKind::Command | ItemKind::Slider));
     runtime.context_menu.with(|state| {
         let mut state = state.borrow_mut();
-        for &id in &open.items {
+        for (&id, row) in open.items.iter().zip(acting) {
             if let Some(item) = state.actions.get_mut(id) {
                 item.source = source;
+                item.keep_open = row.keep_open;
             }
         }
         state.open = Some(open);
@@ -1569,7 +1597,7 @@ pub(crate) fn context_menu_enabled_rows(
         .collect()
 }
 
-/// Activates one open menu row and dismisses the popup.
+/// Activates one open menu row and dismisses the popup, unless the row keeps it open.
 pub fn activate_context_menu_item(
     runtime: &crate::widgets::Runtime,
     scene: &mut Scene,
@@ -1593,7 +1621,9 @@ pub fn activate_context_menu_item(
         source: item.source,
         action: item.action,
     };
-    let _ = dismiss_context_menu(runtime, scene);
+    if !item.keep_open {
+        let _ = dismiss_context_menu(runtime, scene);
+    }
     Some(activation)
 }
 

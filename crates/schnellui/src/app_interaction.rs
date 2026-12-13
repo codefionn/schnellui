@@ -1269,6 +1269,8 @@ impl App {
         let back = self.menu_focus_return();
         let activation =
             schnellui::widgets::activate_context_menu_item(&self.widgets, &mut self.scene, id)?;
+        // A row that keeps the menu open keeps the keyboard on it too.
+        let back = back.filter(|_| !self.context_menu_is_open());
         if let Some(back) = back {
             let _ = self.focus_after_replacement(back, self.keyboard_modality);
         }

@@ -2148,3 +2148,63 @@ mod menu_slider {
         assert!(!app.context_menu_is_open());
     }
 }
+
+/// A command that keeps its menu open when picked, as a delete that asks to be
+/// picked again does.
+#[test]
+fn a_row_that_keeps_the_menu_open_changes_in_place_and_the_next_pick_closes_it() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use schnellui::widgets::{Button, Column, ComponentRef, ContextMenu, ContextMenuItem};
+
+    let slot = ComponentRef::new();
+    let picks = Rc::new(Cell::new(0));
+    // Before the first pick the row arms the delete and keeps the menu open;
+    // after it, the row deletes and the menu closes as usual.
+    let control = |armed: bool| {
+        let sink = picks.clone();
+        let (label, keep) = if armed {
+            ("Click again to delete", false)
+        } else {
+            ("Delete", true)
+        };
+        Button::new("Branch").menu(
+            ContextMenu::new()
+                .item(ContextMenuItem::new("Rename").on_select(|| {}))
+                .item(
+                    ContextMenuItem::new(label)
+                        .keep_open(keep)
+                        .on_select(move || sink.set(sink.get() + 1)),
+                ),
+        )
+    };
+    let mut app = App::mount_with_size(
+        Column::new().child(Column::new().with_ref(slot).child(control(false))),
+        400,
+        300,
+    );
+    app.frame();
+    let button = app.find_widget(Role::Button, Some("Branch")).unwrap();
+    assert!(app.dispatch_click(button));
+    let row = app.find_widget(Role::MenuItem, Some("Delete")).unwrap();
+    assert!(app.focus(Some(row)));
+    assert!(app.dispatch_key(UiKey::Enter));
+    assert_eq!(picks.get(), 1);
+    assert!(app.context_menu_is_open(), "the first pick closed the menu");
+    assert_eq!(app.focused_widget(), Some(row), "the row lost the keyboard");
+
+    // The app rebuilds the control with the armed row: the menu shows it on the
+    // same node, and picking it runs the new callback and closes the menu.
+    app.replace_subtree(slot, Column::new().child(control(true)))
+        .unwrap();
+    app.frame();
+    assert!(app.context_menu_is_open(), "the rebuild closed the menu");
+    let armed = app
+        .find_widget(Role::MenuItem, Some("Click again to delete"))
+        .unwrap();
+    assert_eq!(armed, row);
+    assert!(app.activate_context_menu_item(armed).is_some());
+    assert_eq!(picks.get(), 2);
+    assert!(!app.context_menu_is_open());
+}
