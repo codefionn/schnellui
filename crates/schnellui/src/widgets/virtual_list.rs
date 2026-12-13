@@ -46,25 +46,26 @@ where
     K: Clone + Eq + Hash + 'static,
 {
     /// Creates a controller. Unknown rows use `estimated_height` until their
-    /// retained row has completed one layout pass.
+    /// retained row has completed one layout pass. A key that repeats keeps only
+    /// its first row.
     pub fn new(keys: impl IntoIterator<Item = K>, estimated_height: f32) -> Self {
         let estimated_height = sane_height(estimated_height);
-        let keys: Vec<_> = keys.into_iter().collect();
-        assert_unique(&keys);
+        let keys = unique_keys(keys);
         Self {
             inner: Rc::new(RefCell::new(Controller::new(keys, estimated_height))),
         }
     }
 
     /// Replaces sequence order and membership. Existing keys keep their measured
-    /// height; new keys start from the estimate.
+    /// height; new keys start from the estimate. A key that repeats keeps only
+    /// its first row.
     pub fn replace(&self, keys: impl IntoIterator<Item = K>) {
-        let keys: Vec<_> = keys.into_iter().collect();
-        assert_unique(&keys);
+        let keys = unique_keys(keys);
         self.inner.borrow_mut().replace(keys);
     }
 
-    /// Inserts `key` at `index` (or at the end when the index is too large).
+    /// Inserts `key` at `index` (or at the end when the index is too large). A
+    /// key already in the list moves to `index` of the list without it.
     pub fn insert(&self, index: usize, key: K) {
         self.inner.borrow_mut().insert(index, key);
     }
@@ -870,10 +871,8 @@ where
     }
 
     fn insert(&mut self, index: usize, key: K) {
-        assert!(
-            !self.positions.contains_key(&key),
-            "VirtualList keys must be unique"
-        );
+        // A repeated key would leave two rows behind one position entry.
+        self.remove(&key);
         let index = index.min(self.keys.len());
         if index == self.keys.len() {
             // Streaming append: one hash insert and one Fenwick node, so the
@@ -1215,12 +1214,15 @@ fn positions<K: Clone + Eq + Hash>(keys: &[K]) -> HashMap<K, usize> {
         .map(|(i, key)| (key, i))
         .collect()
 }
-fn assert_unique<K: Eq + Hash>(keys: &[K]) {
+/// `keys` with every repeat of a key after its first dropped.
+fn unique_keys<K: Clone + Eq + Hash>(keys: impl IntoIterator<Item = K>) -> Vec<K> {
+    let mut keys: Vec<K> = keys.into_iter().collect();
     let mut seen = HashSet::with_capacity(keys.len());
-    assert!(
-        keys.iter().all(|key| seen.insert(key)),
-        "VirtualList keys must be unique"
-    );
+    if !keys.iter().all(|key| seen.insert(key)) {
+        let mut seen = HashSet::with_capacity(keys.len());
+        keys.retain(|key| seen.insert(key.clone()));
+    }
+    keys
 }
 
 #[cfg(test)]
