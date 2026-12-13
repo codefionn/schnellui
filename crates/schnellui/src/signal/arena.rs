@@ -22,6 +22,9 @@ impl NodeFlags {
     /// flag doubles as the *effect* (sink) marker: effects carry it and are queued
     /// on push; memos track deps the same way but omit it so they stay pull-only.
     pub const TRACKING: NodeFlags = NodeFlags(0b0000_0100);
+    /// A source changed on another thread while this node was `RUNNING`, so the
+    /// value the run produces may be stale; the run leaves the node dirty.
+    pub(crate) const STALE: NodeFlags = NodeFlags(0b0000_1000);
     /// currently executing (cycle guard).
     pub const RUNNING: NodeFlags = NodeFlags(0b0001_0000);
     /// A manual subscription has already put its key in its group's ready queue.
@@ -274,6 +277,155 @@ pub struct Runtime {
     pub(crate) current_scopes: SmallVec<[(u64, NodeId); 4]>,
     /// O(1) "did anything change anywhere" gate (§3.1).
     pub(crate) global_version: u64,
+    /// Value cells taken out of the arena while user code reads or writes them
+    /// with the lock released. See [`borrow_value`].
+    pub(crate) lends: SmallVec<[Lend; 4]>,
+    /// Threads parked in [`borrow_value`] until a lent cell comes back.
+    pub(crate) lend_waiters: u32,
+}
+
+/// A value cell lent out of the arena: a signal or memo read through a closure,
+/// a transaction, or a memo recompute.
+pub(crate) struct Lend {
+    pub(crate) node: NodeId,
+    pub(crate) thread: u64,
+    /// Set for a shared read, so a nested read on the same thread can see the
+    /// value too. `None` for a write or a memo recompute.
+    pub(crate) shared: Option<SharedCell>,
+}
+
+/// The address of a cell lent for a shared read. The box it points into is held
+/// by the frame that borrowed it, which sits further up the same thread's stack
+/// for as long as the lend is listed, so a nested read there may dereference it.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedCell(*const (dyn Any + Send + Sync));
+
+// SAFETY: a `SharedCell` lives in the shared runtime but is only dereferenced by
+// the thread recorded next to it in its `Lend` (see `borrow_value`).
+unsafe impl Send for SharedCell {}
+unsafe impl Sync for SharedCell {}
+
+impl SharedCell {
+    /// The lent value.
+    ///
+    /// # Safety
+    /// Only the thread that lent the cell may call this, while the lend is
+    /// still listed.
+    pub(crate) unsafe fn get<'a>(self) -> &'a (dyn Any + Send + Sync) {
+        // SAFETY: upheld by the caller, see above.
+        unsafe { &*self.0 }
+    }
+}
+
+/// What [`borrow_value`] found.
+pub(crate) enum Borrowed {
+    /// The cell, now lent to the caller, which hands it back with [`return_value`].
+    Lent(AnyCell),
+    /// This thread already reads the value further up its stack.
+    Shared(SharedCell),
+    /// This thread is writing the value (or recomputing the memo) further up its
+    /// stack, or asked to write while it reads it.
+    Conflict,
+    /// The node was disposed.
+    Gone,
+}
+
+/// Wakes threads parked in [`borrow_value`] when a lent cell comes back.
+static LEND_RETURNED: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// Takes a signal's or memo's value cell out of the arena so user code can use
+/// it with the lock released. A cell another thread holds is waited for; one
+/// this thread holds further up its stack is shared when both uses are reads
+/// and reported as [`Borrowed::Conflict`] otherwise.
+pub(crate) fn borrow_value(
+    rt: &mut MutexGuard<'static, Runtime>,
+    id: NodeId,
+    shared: bool,
+) -> Borrowed {
+    let thread = thread_key();
+    loop {
+        let Some(node) = rt.nodes.get_mut(id) else {
+            return Borrowed::Gone;
+        };
+        if let Some(cell) = node.take_value() {
+            let lent = shared.then_some(SharedCell(&*cell as *const (dyn Any + Send + Sync)));
+            rt.lends.push(Lend {
+                node: id,
+                thread,
+                shared: lent,
+            });
+            return Borrowed::Lent(cell);
+        }
+        let Some(lend) = rt.lends.iter().find(|lend| lend.node == id) else {
+            // Neither in the arena nor lent out: not a value node.
+            return Borrowed::Gone;
+        };
+        if lend.thread == thread {
+            return match (lend.shared, shared) {
+                (Some(cell), true) => Borrowed::Shared(cell),
+                _ => Borrowed::Conflict,
+            };
+        }
+        rt.lend_waiters += 1;
+        LEND_RETURNED.wait(rt);
+        rt.lend_waiters -= 1;
+    }
+}
+
+/// Hands a cell from [`borrow_value`] back to the arena. Returns the cell when
+/// its node was disposed meanwhile, for the caller to drop once the lock is
+/// released.
+#[must_use]
+pub(crate) fn return_value(rt: &mut Runtime, id: NodeId, cell: AnyCell) -> Option<AnyCell> {
+    end_lend(rt, id);
+    match rt.nodes.get_mut(id) {
+        Some(node) => {
+            node.put_value(cell);
+            None
+        }
+        None => Some(cell),
+    }
+}
+
+/// Whether `id` runs on another thread than this one.
+fn running_elsewhere(lends: &[Lend], id: NodeId) -> bool {
+    let thread = thread_key();
+    lends
+        .iter()
+        .any(|lend| lend.node == id && lend.thread != thread)
+}
+
+/// Schedules another run of a node whose run read a source that another
+/// thread changed meanwhile: an effect is queued again, and a memo's
+/// observers learn that it is dirty.
+fn rerun_stale(rt: &mut Runtime, id: NodeId, propagated: bool) {
+    let Some(node) = rt.nodes.get_mut(id) else {
+        return;
+    };
+    match node.kind {
+        NodeKind::Effect { .. } if !node.flags.contains(NodeFlags::QUEUED) => {
+            node.flags.insert(NodeFlags::QUEUED);
+            rt.pending_effects.push(id);
+            update_pending_work(rt);
+        }
+        NodeKind::Memo { .. } if !propagated => propagate_change(rt, id),
+        _ => {}
+    }
+}
+
+/// Unlists this thread's lend of `id` and wakes the threads waiting for it.
+pub(crate) fn end_lend(rt: &mut Runtime, id: NodeId) {
+    let thread = thread_key();
+    if let Some(index) = rt
+        .lends
+        .iter()
+        .rposition(|lend| lend.node == id && lend.thread == thread)
+    {
+        rt.lends.swap_remove(index);
+    }
+    if rt.lend_waiters > 0 {
+        LEND_RETURNED.notify_all();
+    }
 }
 
 pub(crate) static RUNTIME: Lazy<Mutex<Runtime>> = Lazy::new(|| {
@@ -293,6 +445,8 @@ pub(crate) static RUNTIME: Lazy<Mutex<Runtime>> = Lazy::new(|| {
         current_observers: SmallVec::new(),
         current_scopes: SmallVec::new(),
         global_version: 0,
+        lends: SmallVec::new(),
+        lend_waiters: 0,
     })
 });
 
@@ -1089,6 +1243,9 @@ pub(crate) fn propagate_change(rt: &mut Runtime, changed: NodeId) {
             continue;
         };
         if node.flags.contains(NodeFlags::RUNNING) {
+            if running_elsewhere(&rt.lends, id) {
+                node.flags.insert(NodeFlags::STALE);
+            }
             continue;
         }
         if node.flags.color() == NodeFlags::DIRTY {
@@ -1124,6 +1281,9 @@ pub(crate) fn propagate_change(rt: &mut Runtime, changed: NodeId) {
             continue;
         };
         if node.flags.contains(NodeFlags::RUNNING) {
+            if running_elsewhere(&rt.lends, id) {
+                node.flags.insert(NodeFlags::STALE);
+            }
             continue;
         }
         let cur = node.flags.color();
@@ -1303,6 +1463,19 @@ fn recompute_locked(mut rt: MutexGuard<'static, Runtime>, id: NodeId) {
             }
             return;
         }
+        if is_memo && rt.nodes.get(id).is_some_and(|n| n.value_ref().is_none()) {
+            // A reader holds the cell. Wait for another thread's read to end and
+            // start over; this thread's own read further up the stack keeps the
+            // old value and leaves the memo dirty.
+            match borrow_value(&mut rt, id, false) {
+                Borrowed::Lent(cell) => {
+                    let orphan = return_value(&mut rt, id, cell);
+                    debug_assert!(orphan.is_none(), "the lock was held since the borrow");
+                    return recompute_locked(rt, id);
+                }
+                Borrowed::Shared(_) | Borrowed::Conflict | Borrowed::Gone => return,
+            }
+        }
 
         if has_children {
             dispose_children(&mut rt, id, &mut grave);
@@ -1322,6 +1495,16 @@ fn recompute_locked(mut rt: MutexGuard<'static, Runtime>, id: NodeId) {
                 _ => unreachable!(),
             }
         };
+        {
+            // Readers on other threads wait for a memo's new value instead of
+            // finding the cell missing, and a write from another thread during
+            // the run can tell that it came from elsewhere (see `STALE`).
+            rt.lends.push(Lend {
+                node: id,
+                thread,
+                shared: None,
+            });
+        }
         let prev = replace_current_observer_for(&mut rt, thread, Some(id));
         (taken, prev)
     };
@@ -1341,6 +1524,8 @@ fn recompute_locked(mut rt: MutexGuard<'static, Runtime>, id: NodeId) {
 
     let mut rt = RUNTIME.lock();
     replace_current_observer_for(&mut rt, thread, prev);
+    end_lend(&mut rt, id);
+    let mut stale = false;
     let (existed, needs_sweep) = if let Some(n) = rt.nodes.get_mut(id) {
         match (taken, &mut n.kind) {
             (TakenCompute::Memo(c, v), NodeKind::Memo { compute, value, .. }) => {
@@ -1353,8 +1538,11 @@ fn recompute_locked(mut rt: MutexGuard<'static, Runtime>, id: NodeId) {
             _ => {}
         }
         n.flags.remove(NodeFlags::RUNNING);
-        // A panicked compute stays dirty so the next pull retries it.
-        n.flags.set_color(if outcome.is_ok() {
+        stale = n.flags.contains(NodeFlags::STALE);
+        n.flags.remove(NodeFlags::STALE);
+        // A panicked compute stays dirty so the next pull retries it, and so
+        // does one that read a source another thread changed meanwhile.
+        n.flags.set_color(if outcome.is_ok() && !stale {
             NodeFlags::CLEAN
         } else {
             NodeFlags::DIRTY
@@ -1380,8 +1568,11 @@ fn recompute_locked(mut rt: MutexGuard<'static, Runtime>, id: NodeId) {
         bump_global_version(&mut rt);
         propagate_change(&mut rt, id);
     }
+    if existed && stale {
+        rerun_stale(&mut rt, id, changed);
+    }
     drop(rt);
-    if existed && changed {
+    if existed && (changed || stale) {
         notify_change();
     }
     // The previous run's children drop now: the node is no longer RUNNING and no

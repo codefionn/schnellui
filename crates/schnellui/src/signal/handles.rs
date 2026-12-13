@@ -2,6 +2,63 @@
 
 use super::*;
 
+/// Why [`read_value`] could not read a cell.
+pub(crate) enum ReadFailure {
+    Gone,
+    /// The same thread is writing the value (or recomputing the memo) further
+    /// up its stack.
+    Conflict,
+}
+
+impl ReadFailure {
+    pub(crate) fn panic(self, what: &str) -> ! {
+        match self {
+            ReadFailure::Gone => panic!("{what} on a disposed node"),
+            ReadFailure::Conflict => {
+                panic!("{what} while this thread is updating or computing the same value")
+            }
+        }
+    }
+}
+
+/// Runs `f` on a signal's or memo's value with the lock (`rt`) released. A
+/// value another thread holds is waited for, and one this thread already reads
+/// further up its stack is shared, so `f` may read the same value again.
+pub(crate) fn read_value<R>(
+    mut rt: MutexGuard<'static, Runtime>,
+    id: NodeId,
+    f: impl FnOnce(&(dyn Any + Send + Sync)) -> R,
+) -> Result<R, ReadFailure> {
+    match borrow_value(&mut rt, id, true) {
+        Borrowed::Lent(cell) => {
+            drop(rt);
+            let result = catch_unwind(AssertUnwindSafe(|| f(&*cell)));
+            let orphan = return_value(&mut RUNTIME.lock(), id, cell);
+            drop(orphan);
+            match result {
+                Ok(value) => Ok(value),
+                Err(payload) => resume_unwind(payload),
+            }
+        }
+        Borrowed::Shared(cell) => {
+            drop(rt);
+            // SAFETY: `borrow_value` hands out a shared cell only to the thread
+            // that lent it, whose outer read still holds the box.
+            Ok(f(unsafe { cell.get() }))
+        }
+        Borrowed::Conflict => Err(ReadFailure::Conflict),
+        Borrowed::Gone => Err(ReadFailure::Gone),
+    }
+}
+
+/// The value in a memo's cell.
+fn memo_value<T: 'static>(cell: &(dyn Any + Send + Sync)) -> &T {
+    cell.downcast_ref::<Option<T>>()
+        .expect("Memo cell type mismatch")
+        .as_ref()
+        .expect("Memo read before first computation")
+}
+
 /// A reactive value cell. `Copy` handle carrying only a [`NodeId`] (SOUL §3.1).
 pub struct Signal<T: 'static> {
     pub(crate) id: NodeId,
@@ -28,7 +85,8 @@ impl<T: Send + Sync + 'static> Signal<T> {
     where
         T: Clone,
     {
-        self.try_get().expect("Signal::get on a disposed node")
+        self.read_clone()
+            .unwrap_or_else(|failure| failure.panic("Signal::get"))
     }
 
     /// Non-panicking read: `None` if the owning scope was disposed (SOUL §3.1 —
@@ -37,37 +95,42 @@ impl<T: Send + Sync + 'static> Signal<T> {
     where
         T: Clone,
     {
+        self.read_clone().ok()
+    }
+
+    fn read_clone(self) -> Result<T, ReadFailure>
+    where
+        T: Clone,
+    {
         let mut rt = RUNTIME.lock();
-        let node = track_read_and_get(&mut rt, self.id)?;
-        node.value_ref()
-            .and_then(|v| v.downcast_ref::<T>())
-            .cloned()
+        let Some(node) = track_read_and_get(&mut rt, self.id) else {
+            return Err(ReadFailure::Gone);
+        };
+        if let Some(cell) = node.value_ref() {
+            return cell.downcast_ref::<T>().cloned().ok_or(ReadFailure::Gone);
+        }
+        // The cell is lent out: wait for it, or share this thread's own read.
+        read_value(rt, self.id, |cell| {
+            cell.downcast_ref::<T>()
+                .expect("Signal type mismatch")
+                .clone()
+        })
     }
 
     /// Reads by reference through a closure without cloning `T`. The value is
     /// lifted out of the arena and the lock released **before** `f` runs, so `f`
     /// may freely re-enter the runtime (§3.1 borrow-safety — never hold the lock
     /// across user code).
+    ///
+    /// `f` may read this signal again. Panics after disposal and when `f` runs
+    /// inside a transaction on this signal.
     pub fn with<R>(self, f: impl FnOnce(&T) -> R) -> R {
-        let cell = {
-            let mut rt = RUNTIME.lock();
-            track_read(&mut rt, self.id);
-            rt.nodes
-                .get_mut(self.id)
-                .and_then(|n| n.take_value())
-                .expect("Signal::with on a disposed node")
-        };
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let v = cell.downcast_ref::<T>().expect("Signal type mismatch");
-            f(v)
-        }));
-        if let Some(n) = RUNTIME.lock().nodes.get_mut(self.id) {
-            n.put_value(cell);
-        }
-        match result {
-            Ok(value) => value,
-            Err(payload) => resume_unwind(payload),
-        }
+        let mut rt = RUNTIME.lock();
+        track_read(&mut rt, self.id);
+        read_value(rt, self.id, |cell| {
+            f(cell.downcast_ref::<T>().expect("Signal type mismatch"))
+        })
+        .unwrap_or_else(|failure| failure.panic("Signal::with"))
     }
 
     /// Reads the current value by reference without recording a dependency.
@@ -84,21 +147,10 @@ impl<T: Send + Sync + 'static> Signal<T> {
     /// Reads the current value by reference without recording a dependency, or
     /// returns `None` when the signal has been disposed.
     pub fn try_peek<R>(self, reader: impl FnOnce(&T) -> R) -> Option<R> {
-        let cell = {
-            let mut rt = RUNTIME.lock();
-            rt.nodes.get_mut(self.id).and_then(|n| n.take_value())
-        }?;
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let v = cell.downcast_ref::<T>().expect("Signal type mismatch");
-            reader(v)
-        }));
-        if let Some(n) = RUNTIME.lock().nodes.get_mut(self.id) {
-            n.put_value(cell);
-        }
-        match result {
-            Ok(value) => Some(value),
-            Err(payload) => resume_unwind(payload),
-        }
+        read_value(RUNTIME.lock(), self.id, |cell| {
+            reader(cell.downcast_ref::<T>().expect("Signal type mismatch"))
+        })
+        .ok()
     }
 
     /// Alias for [`Signal::peek`] that makes the dependency behavior explicit.
@@ -119,6 +171,24 @@ impl<T: Send + Sync + 'static> Signal<T> {
     /// `Copy`-typed signal `set` allocates nothing.
     pub fn set(self, value: T) {
         let mut rt = RUNTIME.lock();
+        if rt
+            .nodes
+            .get(self.id)
+            .is_some_and(|node| node.value_ref().is_none())
+        {
+            // The cell is lent out. Wait for another thread to hand it back; a
+            // write from inside this thread's own read or update is dropped.
+            match borrow_value(&mut rt, self.id, false) {
+                Borrowed::Lent(cell) => {
+                    let orphan = return_value(&mut rt, self.id, cell);
+                    if orphan.is_some() {
+                        drop(rt);
+                        return;
+                    }
+                }
+                Borrowed::Shared(_) | Borrowed::Conflict | Borrowed::Gone => return,
+            }
+        }
         let node = match rt.nodes.get_mut(self.id) {
             Some(n) => n,
             _ => return,
@@ -155,7 +225,9 @@ impl<T: Send + Sync + 'static> Signal<T> {
     /// **PUSH** via in-place mutation. Always fires (mutation is assumed to change);
     /// callers wanting change-suppression use an `equals`-gated signal (SOUL §3.1).
     /// The value box is lifted out (its allocation reused) so mutation runs without
-    /// the lock and cannot re-enter under it.
+    /// the lock and cannot re-enter under it. Another thread's read or update of
+    /// the same signal is waited for; one by this thread further up its stack
+    /// is a bug and panics, as a second `RefCell` borrow would.
     pub fn update(self, f: impl FnOnce(&mut T)) {
         let _ = self.try_transaction(f);
     }
@@ -173,21 +245,25 @@ impl<T: Send + Sync + 'static> Signal<T> {
     }
 
     /// Mutates the value in place and returns the closure's result, or returns
-    /// `None` without calling `f` after disposal.
+    /// `None` without calling `f` after disposal. Panics, like
+    /// [`Signal::update`], when this thread already reads or updates the signal.
     pub fn try_transaction<R>(self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         let mut taken: Box<T> = {
             let mut rt = RUNTIME.lock();
-            let node = match rt.nodes.get_mut(self.id) {
-                Some(n) => n,
-                _ => return None,
-            };
-            let any = node.take_value().expect("signal value already borrowed");
-            any.downcast::<T>().expect("Signal type mismatch")
+            match borrow_value(&mut rt, self.id, false) {
+                Borrowed::Lent(any) => any.downcast::<T>().expect("Signal type mismatch"),
+                Borrowed::Gone => return None,
+                Borrowed::Shared(_) | Borrowed::Conflict => {
+                    drop(rt);
+                    panic!("Signal updated while this thread is reading or updating it")
+                }
+            }
         };
 
         let result = catch_unwind(AssertUnwindSafe(|| f(&mut taken)));
 
         let mut rt = RUNTIME.lock();
+        end_lend(&mut rt, self.id);
         let restored = if let Some(node) = rt.nodes.get_mut(self.id) {
             node.put_value(taken);
             node.version = node.version.wrapping_add(1);
@@ -249,36 +325,24 @@ impl<T: 'static> Memo<T> {
     {
         let mut rt = settle(self.id);
         let node = track_read_and_get(&mut rt, self.id)?;
-        node.value_ref()
-            .and_then(|v| v.downcast_ref::<Option<T>>())
-            .and_then(|opt| opt.clone())
+        if let Some(cell) = node.value_ref() {
+            return cell.downcast_ref::<Option<T>>().and_then(|opt| opt.clone());
+        }
+        // The cell is lent out (a recompute on another thread, say).
+        read_value(rt, self.id, |cell| {
+            cell.downcast_ref::<Option<T>>().and_then(|opt| opt.clone())
+        })
+        .ok()
+        .flatten()
     }
 
     /// Reads by reference through a closure without cloning `T`. Settles the memo,
     /// lifts the cell out, releases the lock, then runs `f` (§3.1 borrow-safety).
     pub fn with<R>(self, f: impl FnOnce(&T) -> R) -> R {
-        let cell = {
-            let mut rt = settle(self.id);
-            track_read(&mut rt, self.id);
-            rt.nodes
-                .get_mut(self.id)
-                .and_then(|n| n.take_value())
-                .expect("Memo::with on a disposed node")
-        };
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let opt = cell
-                .downcast_ref::<Option<T>>()
-                .expect("Memo cell type mismatch");
-            let val = opt.as_ref().expect("Memo read before first computation");
-            f(val)
-        }));
-        if let Some(n) = RUNTIME.lock().nodes.get_mut(self.id) {
-            n.put_value(cell);
-        }
-        match result {
-            Ok(value) => value,
-            Err(payload) => resume_unwind(payload),
-        }
+        let mut rt = settle(self.id);
+        track_read(&mut rt, self.id);
+        read_value(rt, self.id, |cell| f(memo_value::<T>(cell)))
+            .unwrap_or_else(|failure| failure.panic("Memo::with"))
     }
 
     /// Reads the settled cached value without recording a dependency.
@@ -294,24 +358,10 @@ impl<T: 'static> Memo<T> {
     /// Reads the settled cached value without recording a dependency, or returns
     /// `None` after disposal.
     pub fn try_peek<R>(self, reader: impl FnOnce(&T) -> R) -> Option<R> {
-        let cell = {
-            let mut rt = settle(self.id);
-            rt.nodes.get_mut(self.id).and_then(|n| n.take_value())
-        }?;
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let opt = cell
-                .downcast_ref::<Option<T>>()
-                .expect("Memo cell type mismatch");
-            let val = opt.as_ref().expect("Memo read before first computation");
-            reader(val)
-        }));
-        if let Some(n) = RUNTIME.lock().nodes.get_mut(self.id) {
-            n.put_value(cell);
-        }
-        match result {
-            Ok(value) => Some(value),
-            Err(payload) => resume_unwind(payload),
-        }
+        read_value(settle(self.id), self.id, |cell| {
+            reader(memo_value::<T>(cell))
+        })
+        .ok()
     }
 
     /// Alias for [`Memo::peek`] that makes the dependency behavior explicit.
