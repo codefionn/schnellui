@@ -366,13 +366,23 @@ pub(crate) fn apply(
                     Attribute::Grow => flex.grow = Some(number),
                     Attribute::Shrink => flex.shrink = Some(number),
                     Attribute::Basis => flex.basis = Some(number),
-                    _ => panic!("unsupported numeric reactive property"),
+                    _ => return wrong_type(attr, value),
                 }
                 layout.set_flex(id, flex);
             }
             scene.mark_dirty(id, DirtyFlags::LAYOUT);
         }
-        _ => panic!("reactive property value has the wrong type"),
+        _ => wrong_type(attr, value),
+    }
+}
+
+/// A producer returned the wrong kind of value for its property, such as a
+/// number for `color`. The value is dropped, and the first such mistake is
+/// reported once, so a typo in a closure attribute does not end the program.
+fn wrong_type(attr: Attribute, value: AttributeValue) {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("schnellui: ignoring {value:?} for the reactive property {attr:?}, which takes another type");
     }
 }
 
@@ -524,7 +534,7 @@ fn apply_font(
     value: AttributeValue,
 ) {
     let AttributeValue::Number(size) = value else {
-        panic!("font size requires a number");
+        return wrong_type(Attribute::FontSize, value);
     };
     let wrapped = runtime.with(|rt| {
         let mut rt = rt.borrow_mut();
