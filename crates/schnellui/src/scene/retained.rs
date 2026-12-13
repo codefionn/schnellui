@@ -720,15 +720,35 @@ impl Scene {
         self.paint.entry(id).unwrap().or_default()
     }
 
+    /// `len` scratch primitives for a write to a removed node, dropped unseen.
+    fn dead_primitives(&mut self, len: usize) -> &mut [Primitive] {
+        let prims = &mut self.dead_paint.primitives;
+        prims.clear();
+        prims.resize(
+            len,
+            Primitive::SolidRect {
+                rect: Rect::default(),
+                color: Color::default(),
+                corner_radius: 0.0,
+            },
+        );
+        prims
+    }
+
     /// Mutable access to primitives `range` of a node, for an edit that keeps the
     /// primitive count. Marks the node paint-dirty and records `range`, so a
     /// renderer can re-encode just those primitives (see
     /// [`Scene::paint_dirty_ranges`]). If the node was already paint-dirty through
     /// any other path this frame, it stays whole-node dirty.
     ///
+    /// A removed node's id hands out scratch primitives, as [`Scene::paint_mut`] does.
+    ///
     /// # Panics
     /// When `range` is outside the node's primitive list.
     pub fn paint_range_mut(&mut self, id: WidgetId, range: Range<usize>) -> &mut [Primitive] {
+        if !self.tree.contains_key(id) {
+            return &mut self.dead_primitives(range.end)[range];
+        }
         let whole = self.dirty_flags(id).contains(DirtyFlags::PAINT);
         let rec = range.start as u32..range.end as u32;
         match self.paint_ranges.get_mut(id) {
@@ -769,6 +789,11 @@ impl Scene {
         second: Range<usize>,
     ) -> (&mut [Primitive], &mut [Primitive]) {
         debug_assert!(first.end <= second.start);
+        if !self.tree.contains_key(id) {
+            let prims = self.dead_primitives(second.end);
+            let (head, tail) = prims.split_at_mut(second.start);
+            return (&mut head[first], &mut tail[..second.len()]);
+        }
         for range in [&first, &second] {
             if range.is_empty() {
                 continue;

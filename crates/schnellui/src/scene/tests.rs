@@ -1207,3 +1207,23 @@ fn writes_to_a_removed_node_leave_no_entries() {
     assert!(scene.a11y(old).is_none());
     assert!(scene.paint(old).is_none());
 }
+
+#[test]
+fn range_writes_to_a_removed_node_are_dropped() {
+    let mut scene = Scene::new();
+    let root = scene.insert(WidgetKind::Column, None);
+    scene.set_root(root);
+    let old = scene.insert(WidgetKind::Text, Some(root));
+    let _ = scene.remove_subtree(old);
+    scene.clear_dirty();
+    let new = scene.insert(WidgetKind::Text, Some(root));
+    scene.clear_dirty();
+
+    assert_eq!(scene.paint_range_mut(old, 2..5).len(), 3);
+    let (first, second) = scene.paint_two_ranges_mut(old, 0..1, 3..6);
+    assert_eq!((first.len(), second.len()), (1, 3));
+
+    assert!(scene.dirty_flags(old).is_empty());
+    assert!(scene.dirty_flags(new).is_empty());
+    assert!(scene.paint_dirty_ranges(old).is_none());
+}
