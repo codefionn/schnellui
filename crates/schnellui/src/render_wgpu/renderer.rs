@@ -413,8 +413,7 @@ impl SurfaceDevice {
     /// Configures the surface at `width × height` **physical** pixels and returns
     /// the renderer. Call it on the window's thread.
     pub fn attach(self, width: u32, height: u32) -> SurfaceRenderer {
-        let width = width.max(1);
-        let height = height.max(1);
+        let (width, height) = surface_extent(&self.core.device, width, height);
         let SurfaceDevice {
             surface,
             core,
@@ -450,6 +449,14 @@ impl SurfaceDevice {
             clear: Color::default(),
         }
     }
+}
+
+/// A swapchain size wgpu accepts: at least 1 and at most the device's 2D
+/// texture limit on each side. A window can be larger than that limit, for
+/// example one spread over several high-DPI monitors.
+fn surface_extent(device: &wgpu::Device, width: u32, height: u32) -> (u32, u32) {
+    let max = device.limits().max_texture_dimension_2d.max(1);
+    (width.clamp(1, max), height.clamp(1, max))
 }
 
 impl SurfaceRenderer {
@@ -526,12 +533,13 @@ impl SurfaceRenderer {
     }
 
     /// Reconfigures the swapchain to a new **physical** size (on a window resize).
-    /// A zero dimension is clamped to 1 (a minimized window keeps a valid surface).
+    /// A zero dimension is clamped to 1 (a minimized window keeps a valid surface),
+    /// and one past the device's texture size limit to that limit, since wgpu
+    /// rejects a larger swapchain with a panic.
     /// No-op when the size is unchanged, so the render-time size reconcile (SOUL §8)
     /// can call it every frame without re-creating the swapchain in the steady state.
     pub fn resize(&mut self, width: u32, height: u32) {
-        let width = width.max(1);
-        let height = height.max(1);
+        let (width, height) = surface_extent(&self.core.device, width, height);
         if width == self.width && height == self.height {
             return;
         }
