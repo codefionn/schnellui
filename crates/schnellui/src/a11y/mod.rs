@@ -1244,7 +1244,11 @@ impl ActionRouter {
         handler: impl FnMut(&ActionContext<'_>) + 'static,
     ) {
         let tag = action as u8;
-        let list = self.handlers.entry(id).unwrap().or_default();
+        // A removed widget's id has no slot to take a handler.
+        let Some(list) = self.handlers.entry(id) else {
+            return;
+        };
+        let list = list.or_default();
         if let Some(slot) = list.iter_mut().find(|(t, _)| *t == tag) {
             slot.1 = Box::new(handler);
         } else {

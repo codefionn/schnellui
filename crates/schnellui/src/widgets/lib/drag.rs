@@ -1036,7 +1036,11 @@ pub(crate) fn with_handlers<R>(
     id: WidgetId,
     f: impl FnOnce(&mut Handlers) -> R,
 ) -> R {
-    runtime.with(|rt| f(rt.borrow_mut().handlers.entry(id).unwrap().or_default()))
+    runtime.with(|rt| match rt.borrow_mut().handlers.entry(id) {
+        Some(slot) => f(slot.or_default()),
+        // A removed widget's id: what is registered for it goes nowhere.
+        None => f(&mut Handlers::default()),
+    })
 }
 
 // ---------------------------------------------------------------------------
