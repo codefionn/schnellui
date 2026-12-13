@@ -691,6 +691,68 @@ pub(crate) fn transfer_content_drag(
     capture.active.then_some(capture.last)
 }
 
+/// A content drag in progress, pressed or already moving, copied before a
+/// subtree replacement purges its branch. The purge ends a drag whose source
+/// or drop target goes with the branch; [`resume_content_drag`] puts it back.
+#[derive(Clone, Copy)]
+pub(crate) struct HeldContentDrag(DragPointerCapture);
+
+impl HeldContentDrag {
+    pub(crate) fn source(self) -> WidgetId {
+        self.0.source
+    }
+}
+
+pub(crate) fn hold_content_drag(runtime: &Runtime) -> Option<HeldContentDrag> {
+    runtime.with(|rt| rt.borrow().drag_pointer.map(HeldContentDrag))
+}
+
+/// Whether a press on `id` itself starts a content drag, as [`begin_drag`]
+/// finds one.
+pub(crate) fn is_content_drag_source(runtime: &Runtime, id: WidgetId) -> bool {
+    runtime.with(|rt| {
+        let rt = rt.borrow();
+        rt.handlers
+            .get(id)
+            .is_some_and(|handlers| handlers.drag_start.is_some())
+            || rt.tab_reorder_items.contains_key(id)
+            || is_active_rich_link(&rt, id)
+    })
+}
+
+/// Puts back a drag that a subtree replacement's purge ended, on `source`:
+/// the same source, or its counterpart in the rebuilt branch. A press that
+/// has not crossed the drag threshold stays one, so its release still clicks.
+/// The drop preview went with the purge, so a moving drag starts over no
+/// target. Returns where the pointer last was when the drag had started
+/// moving, for [`update_drag`] to find the target under it once the branch
+/// is laid out. Does nothing while a drag is still held.
+pub(crate) fn resume_content_drag(
+    runtime: &Runtime,
+    scene: &mut Scene,
+    held: HeldContentDrag,
+    source: WidgetId,
+) -> Option<Point> {
+    let resumed = runtime.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        if rt.drag_pointer.is_some() {
+            return false;
+        }
+        rt.drag_pointer = Some(DragPointerCapture {
+            source,
+            hovered: None,
+            ..held.0
+        });
+        true
+    });
+    if !resumed || !held.0.active {
+        return None;
+    }
+    // The purge gave the faded glyphs back; the source in hand fades again.
+    lay_veil(runtime, scene, source);
+    Some(held.0.last)
+}
+
 /// Returns the widget runtime's current pointer-capture state for diagnostics.
 ///
 /// The snapshot is observational: it does not dispatch, mutate, or retain a

@@ -389,3 +389,139 @@ fn a_keyboard_hand_off_lands_on_a_control_tab_can_reach() {
     // Not the Build tab, which Tab skips.
     assert_eq!(focused_name(&next).as_deref(), Some("Archive Build"));
 }
+
+/// The last reorder a strip reported: from and to.
+type Reorders = Rc<Cell<Option<(usize, usize)>>>;
+
+/// The tab strip of `active`, its tabs titled with `round` when `retitle`.
+fn rebuilt_strip(
+    active: &Rc<Cell<usize>>,
+    reorders: &Reorders,
+    round: u32,
+    retitle: bool,
+) -> Column {
+    use schnellui::widgets::{Tab, TabBar};
+    let mut bar = TabBar::new().on_reorder({
+        let reorders = reorders.clone();
+        move |from, to| reorders.set(Some((from, to)))
+    });
+    for index in 0..3 {
+        let title = if retitle && round > 0 {
+            format!("Shell {index} ({round})")
+        } else {
+            format!("Shell {index}")
+        };
+        let active = active.clone();
+        bar = bar.child(
+            Tab::new(title)
+                .selected(active.get() == index)
+                .on_select(move || active.set(index)),
+        );
+    }
+    Column::new().child(bar)
+}
+
+/// A strip whose branch the app replaces, as a terminal's changed title
+/// does, whenever `pending` is set.
+fn rebuilt_strip_host(retitle: bool) -> (HeadlessHost, Rc<Cell<usize>>, Reorders, Rc<Cell<bool>>) {
+    use crate::structural_update::{SubtreeReplacement, WindowUpdate};
+    let active = Rc::new(Cell::new(0));
+    let reorders = Rc::new(Cell::new(None));
+    let pending = Rc::new(Cell::new(false));
+    let slot = ComponentRef::new();
+    let mut app = App::mount_with_size(
+        Column::new().child(rebuilt_strip(&active, &reorders, 0, retitle).with_ref(slot)),
+        480,
+        200,
+    );
+    app.apply_reduced_motion(true);
+    app.frame();
+    let mut host = HeadlessHost::new(app);
+    let (a, r, p) = (active.clone(), reorders.clone(), pending.clone());
+    let mut round = 0;
+    host.set_remount(move |_, _| {
+        if !p.replace(false) {
+            return None;
+        }
+        round += 1;
+        Some(WindowUpdate::subtree(SubtreeReplacement::new(
+            slot,
+            rebuilt_strip(&a, &r, round, retitle),
+            "title",
+        )))
+    });
+    (host, active, reorders, pending)
+}
+
+fn shell_tab_center(host: &HeadlessHost, index: usize) -> Point {
+    let scene = host.app().scene();
+    let prefix = format!("Shell {index}");
+    let id = scene
+        .preorder()
+        .find(|&id| {
+            scene.a11y(id).is_some_and(|a| {
+                Role::from_u16(a.role) == Role::Tab
+                    && a.name
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with(&prefix))
+            })
+        })
+        .expect("the strip shows the tab");
+    let rect = scene.layout(id).expect("laid out").rect;
+    Point {
+        x: rect.x + rect.width / 2.0,
+        y: rect.y + rect.height / 2.0,
+    }
+}
+
+/// Sequence (terminal tabs): a shell prints a new title while the user clicks
+/// another tab, and the app rebuilds the strip's branch between the press
+/// and the release. A tab of a reorderable strip clicks on release, and the
+/// rebuild ended the press it held, so the click did nothing. The press now
+/// carries on from the tab's counterpart, by its name or, retitled, by its
+/// place in the strip.
+#[test]
+fn a_tab_click_survives_its_strip_rebuilt_under_the_press() {
+    for retitle in [false, true] {
+        let (mut host, active, _, pending) = rebuilt_strip_host(retitle);
+        let before = host.remounts();
+        let at = shell_tab_center(&host, 2);
+        host.pointer_move(at);
+        pending.set(true);
+        host.press(PointerButton::Left);
+        assert_eq!(
+            host.remounts(),
+            before + 1,
+            "the strip was rebuilt under the press"
+        );
+        host.release(PointerButton::Left);
+        assert_eq!(active.get(), 2, "retitled: {retitle}");
+    }
+}
+
+/// A tab dragged along its strip while the strip is rebuilt still drops
+/// where it is let go.
+#[test]
+fn a_tab_drag_survives_its_strip_rebuilt_mid_drag() {
+    for retitle in [false, true] {
+        let (mut host, _, reorders, pending) = rebuilt_strip_host(retitle);
+        let from = shell_tab_center(&host, 0);
+        host.press_at(from, PointerButton::Left);
+        host.pointer_move(Point {
+            x: from.x + 12.0,
+            y: from.y,
+        });
+        pending.set(true);
+        host.pointer_move(Point {
+            x: from.x + 14.0,
+            y: from.y,
+        });
+        let to = shell_tab_center(&host, 2);
+        host.pointer_move(Point {
+            x: to.x + 4.0,
+            y: to.y,
+        });
+        host.release(PointerButton::Left);
+        assert_eq!(reorders.get(), Some((0, 2)), "retitled: {retitle}");
+    }
+}

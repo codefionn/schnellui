@@ -315,6 +315,29 @@ impl App {
         Some((role, name, nth))
     }
 
+    /// Where `id` stands among the nodes of `nodes` with its kind and role:
+    /// those values, its index among them and how many there are.
+    fn place_in(
+        &self,
+        nodes: &[scene::WidgetId],
+        id: scene::WidgetId,
+    ) -> Option<(WidgetKind, u16, usize, usize)> {
+        let kind = self.scene.node(id)?.kind;
+        let role = self.scene.a11y(id)?.role;
+        let peers = || {
+            nodes
+                .iter()
+                .filter(|peer| self.same_place_kind(**peer, kind, role))
+        };
+        let nth = peers().position(|peer| *peer == id)?;
+        Some((kind, role, nth, peers().count()))
+    }
+
+    fn same_place_kind(&self, id: scene::WidgetId, kind: WidgetKind, role: u16) -> bool {
+        self.scene.node(id).is_some_and(|node| node.kind == kind)
+            && self.scene.a11y(id).is_some_and(|a| a.role == role)
+    }
+
     /// Moves the open context menu onto the counterpart, in the branch at
     /// `new_root`, of the control it opened from: by `reference`, else by
     /// `likeness`. A counterpart whose menu has other rows opens it anew once
@@ -546,6 +569,19 @@ impl App {
             );
             self.notify_focused_widget_transition(previous);
         }
+        // A press or drag held on a control of the branch carries on from the
+        // control's counterpart, found as focus finds it, else at the same
+        // place among the branch's controls of its kind and role, for a tab
+        // whose title changed. A tab clicks on release, so without this a
+        // branch rebuilt under the press swallowed the click.
+        let held_drag = schnellui::widgets::hold_content_drag(&self.widgets).map(|held| {
+            let source = held.source();
+            let place = removed_nodes
+                .contains(&source)
+                .then(|| self.place_in(&removed_nodes, source))
+                .flatten();
+            (held, identity(self, source), place)
+        });
         schnellui::widgets::purge_nodes(&self.widgets, &mut self.scene, &removed_nodes);
         self.layout.remove_nodes(&removed_nodes);
         let removed = self
@@ -617,6 +653,38 @@ impl App {
             }
             if let Some((reference, likeness)) = source {
                 self.follow_context_menu(new_root, reference, likeness);
+            }
+        }
+        if let Some((held, identity, place)) = held_drag {
+            let drag_source = |app: &Self, id: scene::WidgetId| {
+                schnellui::widgets::is_content_drag_source(&app.widgets, id)
+            };
+            let source = match identity {
+                None => Some(held.source()).filter(|id| self.scene.node(*id).is_some()),
+                Some((reference, likeness)) => self
+                    .counterpart_in(new_root, reference, likeness, drag_source)
+                    .or_else(|| {
+                        let (kind, role, nth, count) = place?;
+                        let peers: Vec<_> = self
+                            .scene
+                            .subtree_nodes(new_root)
+                            .into_iter()
+                            .filter(|id| self.same_place_kind(*id, kind, role))
+                            .collect();
+                        (peers.len() == count)
+                            .then(|| peers[nth])
+                            .filter(|id| drag_source(self, *id))
+                    }),
+            };
+            if let Some(source) = source {
+                if let Some(point) = schnellui::widgets::resume_content_drag(
+                    &self.widgets,
+                    &mut self.scene,
+                    held,
+                    source,
+                ) {
+                    self.redrive_content_drag = Some(point);
+                }
             }
         }
         self.note_opened_modal(focus_before, &known);
