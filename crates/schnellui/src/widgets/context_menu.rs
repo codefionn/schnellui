@@ -1237,7 +1237,10 @@ fn lay_out_menu(
             let semantics = scene.a11y_mut(id);
             semantics.role = Role::MenuItem.as_u16();
             semantics.name = Some(item.label.clone());
-            semantics.state = 0;
+            // A row laid out again (the menu refitted to a resized window, or
+            // moved onto a rebuilt control) keeps the keyboard's focus.
+            let focused = semantics.state & StateFlags::FOCUSED.0;
+            semantics.state = if item.enabled { focused } else { 0 };
             if item.enabled {
                 // Focus lets the keyboard walk the rows.
                 semantics.actions = ActionFlags::CLICK.0 | ActionFlags::FOCUS.0;
@@ -1437,10 +1440,17 @@ pub fn retarget_context_menu(
         return false;
     }
     open.source = source;
-    let lifted = crate::widgets::lift_decorations(runtime, scene, open.root);
+    let mut lifted = crate::widgets::lift_decorations(runtime, scene, open.root);
     lay_out_menu(
         runtime, scene, shaper, atlas, &open, &contents, viewport, scale,
     );
+    // A row the keyboard was on that can no longer run (Cut once the
+    // selection is gone) gave up focus, and its ring does not come back.
+    lifted.drop_ring_unless(|id| {
+        scene
+            .a11y(id)
+            .is_some_and(|a| StateFlags(a.state).contains(StateFlags::FOCUSED))
+    });
     crate::widgets::restore_decorations(runtime, scene, lifted);
     // The rows that act, in the order of `open.items`: the new menu's may keep it open
     // where the old one's did not.

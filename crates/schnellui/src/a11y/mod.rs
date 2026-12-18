@@ -154,6 +154,9 @@ roles! {
     /// A section heading. Native renderers mark the view as an accessibility
     /// heading.
     Heading = 32 => Heading, "heading", "heading";
+    /// The movable edge between two panes. Its value is where the edge sits
+    /// in the range it may move, in percent; arrows move it.
+    Splitter = 33 => Splitter, "splitter", "splitter";
 }
 
 impl Role {

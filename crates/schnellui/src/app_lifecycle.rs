@@ -104,11 +104,16 @@ impl App {
         } else {
             self.size.height
         };
+        let changed = (w, h) != (self.size.width, self.size.height);
         self.size = Size {
             width: w,
             height: h,
         };
         self.laid_out = false;
+        // An open menu was placed to fit the old window; a smaller one can
+        // leave it hanging past an edge.
+        self.refit_context_menu |=
+            changed && schnellui::widgets::context_menu_is_open(&self.widgets);
     }
 
     /// The injected logical clock (SOUL §7.3 — `now == 0`).
@@ -850,6 +855,17 @@ impl App {
                 && self.scene.layout_epoch() != self.layout_consumed_epoch)
     }
 
+    /// Runs the frame passes now when a reveal waits for layout (an edit that
+    /// resized a text area). A key or a wheel that lands before the next
+    /// frame then scrolls from where the reveal puts the viewport, as it does
+    /// when a frame comes between them; otherwise the reveal runs after it
+    /// and takes the scroll back.
+    pub(crate) fn settle_pending_reveal(&mut self) {
+        if schnellui::widgets::pending_reveal(&self.widgets).is_some() {
+            let _ = self.settle_frame();
+        }
+    }
+
     /// Runs the retained passes while keeping the resulting dirty channels alive.
     /// The native host uses this narrow seam to publish AccessKit changes and
     /// present pixels before retiring the frame; headless callers use [`App::frame`].
@@ -1069,6 +1085,28 @@ impl App {
         // Layout slides paint to new origins but never resizes a hover wash or
         // focus ring that was sized before it; lay those again where the
         // decorated paint changed size.
+        if self.refit_context_menu && self.laid_out {
+            self.refit_context_menu = false;
+            if let Some((source, _, _)) =
+                schnellui::widgets::open_context_menu_anchor(&self.widgets)
+            {
+                // The same rows, laid out again for the new window, so the
+                // keyboard's row and hover stay; a menu that cannot be laid
+                // out again closes.
+                let ok = schnellui::widgets::retarget_context_menu(
+                    &self.widgets,
+                    &mut self.scene,
+                    &mut self.text,
+                    &mut self.atlas,
+                    source,
+                    self.size,
+                    self.scale,
+                );
+                if !ok {
+                    let _ = self.dismiss_context_menu();
+                }
+            }
+        }
         if let Some((source, anchor, can_paste)) =
             self.reopen_context_menu.take_if(|_| self.laid_out)
         {
@@ -1112,8 +1150,14 @@ impl App {
 
         // Spotlights follow their targets: after layout, scroll offsets and the
         // widget repaints above, so the hole is where the target is drawn.
-        if activity.has(FrameActivity::SPOTLIGHTS) {
-            schnellui::widgets::update_spotlights(&self.widgets, &mut self.scene, &mut self.text);
+        if activity.has(FrameActivity::SPOTLIGHTS)
+            && schnellui::widgets::update_spotlights(&self.widgets, &mut self.scene, &mut self.text)
+        {
+            // A callout placed just now moved under a resting pointer too, so
+            // hover goes to what is under it after the move, and a ring or
+            // wash on a control inside it is laid for where it now is.
+            let _ = self.refresh_resting_hover();
+            schnellui::widgets::relay_moved_decorations(&self.widgets, &mut self.scene);
         }
 
         // Widget repaints above re-emit primitives in theme colours; put bound

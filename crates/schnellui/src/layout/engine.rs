@@ -57,6 +57,12 @@ pub struct LayoutEngine {
     /// rich text, wrapping text areas). Only these are offered to the [`DynMeasure`]
     /// hook; every other leaf is measured by its registered fixed [`MeasureFn`].
     width_aware: SecondaryMap<WidgetId, ()>,
+    /// The smallest and largest height each width-aware leaf answered a
+    /// definite width with in the current layout pass (see [`Self::run_taffy`]).
+    provisional: SecondaryMap<WidgetId, (f32, f32)>,
+    /// Width-aware leaves a second pass answers at this width: the one they
+    /// were finally laid out at in the first.
+    pins: SecondaryMap<WidgetId, f32>,
     /// The geometry last written to the scene for each node (Taffy size, padding and
     /// border plus the absolute origin). `write_boxes` compares against it so a node
     /// whose placement did not move costs one comparison and nothing below it is
@@ -118,6 +124,8 @@ impl LayoutEngine {
             responsive: SecondaryMap::new(),
             responsive_visible: SecondaryMap::new(),
             width_aware: SecondaryMap::new(),
+            provisional: SecondaryMap::new(),
+            pins: SecondaryMap::new(),
             placed: SecondaryMap::new(),
             touched: Vec::new(),
             path: SecondaryMap::new(),
@@ -864,11 +872,69 @@ impl LayoutEngine {
         available: taffy::Size<taffy::AvailableSpace>,
         measurer: &mut Option<DynMeasure>,
     ) {
+        self.provisional.clear();
+        self.taffy_pass(root, available, measurer);
+        // Taffy sizes a flex item whose width is not settled yet (an item of a
+        // column that is not stretched, which CSS sizes at fit-content) by
+        // laying its content out at the available width. When the item then
+        // comes out wider, a wrapping leaf in it is laid out at the wider width
+        // and is shorter than the height its ancestors were sized for. Such a
+        // leaf answered a definite width with a height other than the one it
+        // has at its final width; a second pass answers it at its final width,
+        // so every height agrees.
+        self.pins.clear();
+        for (wid, &(low, high)) in self.provisional.iter() {
+            let Some(&node) = self.map.get(wid) else {
+                continue;
+            };
+            let Ok(layout) = self.taffy.layout(node) else {
+                continue;
+            };
+            let width = layout.size.width;
+            let Some(at_final) = measurer.as_mut().and_then(|m| {
+                m(
+                    wid,
+                    Size {
+                        width,
+                        height: f32::INFINITY,
+                    },
+                )
+            }) else {
+                continue;
+            };
+            let height = on_grid(at_final.height);
+            if (low - height).abs() > 0.5 || (high - height).abs() > 0.5 {
+                self.pins.insert(wid, width);
+            }
+        }
+        if self.pins.is_empty() {
+            return;
+        }
+        for (wid, _) in self.pins.iter() {
+            if let Some(&node) = self.map.get(wid) {
+                let _ = self.taffy.mark_dirty(node);
+            }
+        }
+        self.taffy_pass(root, available, measurer);
+        self.pins.clear();
+    }
+
+    /// One Taffy layout of `root`. Records the heights each width-aware leaf
+    /// answers a definite width with in [`Self::provisional`], and answers a pinned leaf
+    /// ([`Self::pins`]) with its height at the pinned width.
+    fn taffy_pass(
+        &mut self,
+        root: taffy::NodeId,
+        available: taffy::Size<taffy::AvailableSpace>,
+        measurer: &mut Option<DynMeasure>,
+    ) {
         // Disjoint field borrows: the measure closure needs `measures`, the compute
         // needs `taffy`. Never hold anything across the closure that Taffy touches.
         let taffy = &mut self.taffy;
         let measures = &mut self.measures;
         let width_aware = &self.width_aware;
+        let provisional = &mut self.provisional;
+        let pins = &self.pins;
         let _ = taffy.compute_layout_with_measure(
             root,
             available,
@@ -881,24 +947,50 @@ impl LayoutEngine {
                         let measured = match ctx {
                             Some(wid) => {
                                 let wid = *wid;
+                                let aware =
+                                    !width_aware.is_empty() && width_aware.contains_key(wid);
                                 let aw = resolve_available(known.width, space.width);
                                 let ah = resolve_available(known.height, space.height);
                                 let avail = Size {
                                     width: aw,
                                     height: ah,
                                 };
-                                let out = measurer
-                                    .as_mut()
-                                    .filter(|_| {
-                                        !width_aware.is_empty() && width_aware.contains_key(wid)
-                                    })
-                                    .and_then(|m| m(wid, avail))
-                                    .or_else(|| {
-                                        measures.get_mut(wid).map(|m| match m {
-                                            Measure::Fixed(sz) => *sz,
-                                            Measure::Fn(f) => f(avail),
+                                let mut measure = |avail: Size| {
+                                    measurer
+                                        .as_mut()
+                                        .filter(|_| aware)
+                                        .and_then(|m| m(wid, avail))
+                                        .or_else(|| {
+                                            measures.get_mut(wid).map(|m| match m {
+                                                Measure::Fixed(sz) => *sz,
+                                                Measure::Fn(f) => f(avail),
+                                            })
                                         })
-                                    });
+                                };
+                                let mut out = measure(avail);
+                                if aware {
+                                    let definite = known.width.is_some()
+                                        || matches!(
+                                            space.width,
+                                            taffy::AvailableSpace::Definite(_)
+                                        );
+                                    if let Some(h) =
+                                        out.filter(|_| definite).map(|s| on_grid(s.height))
+                                    {
+                                        let seen = provisional.get(wid).copied().unwrap_or((h, h));
+                                        provisional.insert(wid, (seen.0.min(h), seen.1.max(h)));
+                                    }
+                                    if let (Some(&pin), Some(sz)) = (pins.get(wid), out.as_mut()) {
+                                        if (pin - aw).abs() > 0.01 {
+                                            if let Some(at_pin) = measure(Size {
+                                                width: pin,
+                                                height: ah,
+                                            }) {
+                                                sz.height = at_pin.height;
+                                            }
+                                        }
+                                    }
+                                }
                                 match out {
                                     Some(s) => taffy::Size {
                                         width: on_grid(s.width),

@@ -866,6 +866,10 @@ pub fn dispatch_slider_pointer(
 /// actually moved; a slider already at the targeted end is a no-op. A disabled or
 /// non-slider target returns `false`.
 pub fn dispatch_adjust(runtime: &Runtime, scene: &mut Scene, id: WidgetId, adjust: Adjust) -> bool {
+    // A splitter steps its line the same way.
+    if let Some(moved) = adjust_splitter(runtime, scene, id, adjust) {
+        return moved;
+    }
     if !matches!(scene.node(id), Some(n) if n.kind == WidgetKind::Slider) {
         return false;
     }

@@ -44,6 +44,21 @@
 //!   under it, and (compared with the step before) a wheel or a resize leaves hover
 //!   on the control now under the pointer, a key that moves focus or edits a field
 //!   leaves it in view, and a theme switch keeps the offsets. See [`scrolling`].
+//! - Input breadth. Besides pointer, key, wheel and resize ops, every
+//!   property mixes in shift and ctrl clicks, ctrl+shift chords, input
+//!   method composition (preedit and commit, including combining marks, emoji
+//!   with modifiers, right-to-left and CJK text), the window losing and
+//!   regaining focus, the window moving to a monitor with another scale
+//!   factor, and aiming at or dragging from any node on screen, not only the
+//!   ones that act. An aim point outside the window is sent as it is: the
+//!   host drops a press that starts there, the way a desktop gives it to
+//!   another window. Copy and cut from a password field must leave the
+//!   clipboard as it was.
+//! - Widget families. Besides the core components, [`families`] mounts a
+//!   combo box, a sign-in form with a password, splitters, a tab strip with a
+//!   dock area, a spotlight tour, modal and alert dialogs, list rows with
+//!   tooltips and menus, status controls (badge, spinner, slider and progress,
+//!   radios, switch), viewport and component breakpoints, and a terminal grid.
 //! - Retained-state checks from `schnellui::testing::fuzz::invariants`, run
 //!   after every step: decoration records match their paint, no decoration is
 //!   sized for paint that moved, and tooltips and floating layers stay inside
@@ -64,6 +79,7 @@
 pub mod clicks;
 pub mod components;
 pub mod curve;
+pub mod families;
 pub mod ops;
 pub mod oracle;
 pub mod scrolling;

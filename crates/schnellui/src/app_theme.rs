@@ -156,14 +156,41 @@ impl App {
         changed
     }
 
+    /// Rebuilds a `mount_themed*` app at another logical→physical scale, as a
+    /// window that moved to a monitor with another scale factor needs: text
+    /// is shaped and glyphs rasterized at the physical size. The logical size
+    /// stays, and state carries over as in a theme rebuild. Returns `false`
+    /// for a one-shot `App::mount*`, which keeps no view factory, and when
+    /// the scale is unchanged.
+    pub fn rescale(&mut self, scale: f32) -> bool {
+        if !(scale.is_finite() && scale > 0.0) || (scale - self.scale).abs() < 1e-6 {
+            return false;
+        }
+        if self.theme_factory.is_none() {
+            return false;
+        }
+        let previous = self.scale;
+        self.scale = scale;
+        let rebuilt = self.rebuild_tree(self.active_theme);
+        if !rebuilt {
+            self.scale = previous;
+        }
+        rebuilt
+    }
+
     pub(crate) fn rebuild_with_theme(&mut self, selected: Theme) -> bool {
+        if self.active_theme == selected {
+            return false;
+        }
+        self.rebuild_tree(selected)
+    }
+
+    /// Builds the tree again from the view factory under `selected` and the
+    /// current scale, and takes over the old tree's state.
+    fn rebuild_tree(&mut self, selected: Theme) -> bool {
         let Some(mut factory) = self.theme_factory.take() else {
             return false;
         };
-        if self.active_theme == selected {
-            self.theme_factory = Some(factory);
-            return false;
-        }
 
         let root = factory();
         // Keep the shaper and atlas: every glyph the old tree rasterized is a

@@ -89,6 +89,16 @@ pub fn all() -> Vec<Component> {
         RICH_TEXT,
         RICH_LINKS,
         CLICK_TARGETS,
+        crate::families::COMBOBOX,
+        crate::families::SIGNIN,
+        crate::families::SPLITTER,
+        crate::families::DOCK,
+        crate::families::TOUR,
+        crate::families::MODAL,
+        crate::families::LIST_ROWS,
+        crate::families::STATUS_CONTROLS,
+        crate::families::RESPONSIVE,
+        crate::families::TERMINAL,
     ]
 }
 
@@ -102,7 +112,10 @@ pub fn named(name: &str) -> Component {
 
 /// Mounts `view` as a themed app, so a theme switch rebuilds it from the
 /// factory as an application's own theme switcher does.
-fn host<V: View + 'static>(view: impl FnMut() -> V + 'static, mount: &Mount) -> HeadlessHost {
+pub(crate) fn host<V: View + 'static>(
+    view: impl FnMut() -> V + 'static,
+    mount: &Mount,
+) -> HeadlessHost {
     let mut app = App::mount_themed_with_size_scaled(
         ThemeMode::Fixed(mount.theme),
         view,
@@ -117,7 +130,7 @@ fn host<V: View + 'static>(view: impl FnMut() -> V + 'static, mount: &Mount) -> 
 
 // --- accessibility helpers -------------------------------------------------
 
-fn walk<'a>(node: &'a A11yNodeDump, out: &mut Vec<&'a A11yNodeDump>) {
+pub(crate) fn walk<'a>(node: &'a A11yNodeDump, out: &mut Vec<&'a A11yNodeDump>) {
     out.push(node);
     for child in &node.children {
         walk(child, out);
@@ -137,11 +150,11 @@ pub fn nodes(app: &App, role: Role) -> Vec<A11yNodeDump> {
         .collect()
 }
 
-fn has(node: &A11yNodeDump, state: &str) -> bool {
+pub(crate) fn has(node: &A11yNodeDump, state: &str) -> bool {
     node.state.iter().any(|s| s == state)
 }
 
-fn widget(app: &App, node: &A11yNodeDump) -> Option<WidgetId> {
+pub(crate) fn widget(app: &App, node: &A11yNodeDump) -> Option<WidgetId> {
     let scene = app.scene();
     let mut stack: Vec<WidgetId> = scene.root().into_iter().collect();
     while let Some(id) = stack.pop() {
@@ -170,18 +183,18 @@ pub fn act(host: &mut HeadlessHost, action: Action, role: Role, name: Option<&st
     done
 }
 
-fn click(host: &mut HeadlessHost, role: Role, name: &str) {
+pub(crate) fn click(host: &mut HeadlessHost, role: Role, name: &str) {
     act(host, Action::Click, role, Some(name));
 }
 
-fn focus(host: &mut HeadlessHost, role: Role, name: Option<&str>) {
+pub(crate) fn focus(host: &mut HeadlessHost, role: Role, name: Option<&str>) {
     if let Some(id) = host.app().find_widget(role, name) {
         host.app_mut().focus(Some(id));
         host.frame();
     }
 }
 
-fn at_most_one(app: &App, role: Role, state: &str) -> Result<(), String> {
+pub(crate) fn at_most_one(app: &App, role: Role, state: &str) -> Result<(), String> {
     let on: Vec<_> = nodes(app, role)
         .into_iter()
         .filter(|n| has(n, state))
@@ -193,7 +206,7 @@ fn at_most_one(app: &App, role: Role, state: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn exactly_one(app: &App, role: Role, state: &str) -> Result<(), String> {
+pub(crate) fn exactly_one(app: &App, role: Role, state: &str) -> Result<(), String> {
     at_most_one(app, role, state)?;
     if !nodes(app, role).iter().any(|n| has(n, state)) {
         return Err(format!("no {role:?} is {state}"));
@@ -201,14 +214,19 @@ fn exactly_one(app: &App, role: Role, state: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn fine(_: &App) -> Result<(), String> {
+pub(crate) fn fine(_: &App) -> Result<(), String> {
     Ok(())
 }
 
 /// Every text field's value is free of control characters other than the
 /// line breaks a text area keeps.
-fn clean_text(app: &App) -> Result<(), String> {
-    for role in [Role::TextInput, Role::MultilineTextInput] {
+pub(crate) fn clean_text(app: &App) -> Result<(), String> {
+    for role in [
+        Role::TextInput,
+        Role::MultilineTextInput,
+        Role::PasswordInput,
+        Role::ComboBox,
+    ] {
         for node in nodes(app, role) {
             let value = node.value.unwrap_or_default();
             let bad = value
@@ -534,7 +552,7 @@ pub const TABLE: Component = Component {
 
 // --- text fields -----------------------------------------------------------
 
-fn retype(host: &mut HeadlessHost, role: Role, name: Option<&str>, text: &str) {
+pub(crate) fn retype(host: &mut HeadlessHost, role: Role, name: Option<&str>, text: &str) {
     focus(host, role, name);
     host.key(&HostKey::SelectAll, false, false);
     host.key(&HostKey::Backspace, false, false);
@@ -637,9 +655,14 @@ fn scroll_canonical(host: &mut HeadlessHost) {
         .and_then(|id| host.app().scene().layout(id))
         .map(|l| l.rect)
     {
+        // The middle of the part the window shows: a pointer outside the
+        // window wheels nothing.
+        let size = host.app().size();
+        let (left, right) = (r.x.max(0.0), r.right().min(size.width));
+        let (top, bottom) = (r.y.max(0.0), r.bottom().min(size.height));
         host.pointer_move(schnellui::scene::Point {
-            x: r.x + r.width / 2.0,
-            y: r.y + r.height / 2.0,
+            x: (left + right) / 2.0,
+            y: (top + bottom) / 2.0,
         });
         for _ in 0..40 {
             host.wheel(-400.0);

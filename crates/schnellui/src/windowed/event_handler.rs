@@ -319,6 +319,15 @@ impl WindowedApp {
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_input(state, button),
             WindowEvent::MouseWheel { delta, .. } => self.on_mouse_wheel(delta),
             WindowEvent::Resized(size) => self.on_resized(size),
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                if let Some(size) = self.on_scale_factor_changed(scale_factor) {
+                    let _ = inner_size_writer.request_inner_size(size);
+                }
+                EventTail::Normal
+            }
             WindowEvent::Moved(position) => self.on_moved(position),
             WindowEvent::HoveredFile(path) => self.on_hovered_file(path),
             WindowEvent::DroppedFile(path) => self.on_dropped_file(path),
@@ -519,6 +528,7 @@ impl WindowedApp {
                 return;
             }
         };
+        self.window_scale = window.scale_factor();
         if let Some(native) = window.theme() {
             let scheme = match native {
                 WinitTheme::Light => crate::ColorScheme::Light,
@@ -661,7 +671,7 @@ impl WindowedApp {
         EventTail::Normal
     }
 
-    fn on_focus_lost(&mut self) -> EventTail {
+    pub(super) fn on_focus_lost(&mut self) -> EventTail {
         let before = self.interaction_snapshot(self.cursor_logical());
         let widget_state = schnellui::widgets::interaction_debug_state(&self.app.widgets);
         if !self.raw_pointer_capture.is_empty()
@@ -703,7 +713,7 @@ impl WindowedApp {
         EventTail::Normal
     }
 
-    fn on_focus_gained(&mut self) -> EventTail {
+    pub(super) fn on_focus_gained(&mut self) -> EventTail {
         let result = self
             .app
             .dispatch_focused_input(FocusedInputEvent::Focus(RawFocusEvent::WindowGained));
@@ -1370,11 +1380,14 @@ impl WindowedApp {
                                 let focused = self.app.focus_after_replacement(id, false);
                                 focused | self.app.dispatch_click(id)
                             } else {
+                                // A submit button's form submits now, not at
+                                // the next frame: two clicks inside one frame
+                                // submit twice, as two clicks a frame apart do.
                                 schnellui::widgets::dispatch_click(
                                     &self.app.widgets.clone(),
                                     self.app.scene_mut(),
                                     id,
-                                )
+                                ) | self.app.run_pending_submit()
                             };
                         }
                     }
@@ -1418,7 +1431,8 @@ impl WindowedApp {
                             &self.app.widgets.clone(),
                             self.app.scene_mut(),
                             id,
-                        ) {
+                        ) | self.app.run_pending_submit()
+                        {
                             if let Some(w) = &self.window {
                                 w.request_redraw();
                             }
@@ -1450,6 +1464,9 @@ impl WindowedApp {
     }
 
     pub(super) fn on_mouse_wheel(&mut self, delta: MouseScrollDelta) -> EventTail {
+        // A reveal an edit queued for the next frame runs first, or it would
+        // run after this wheel and scroll back.
+        self.app.settle_pending_reveal();
         let mut tail = EventTail::Normal;
         let scale = self.app.scale();
         let p = self.cursor_logical();
@@ -1532,6 +1549,54 @@ impl WindowedApp {
             }
         }
         tail
+    }
+
+    /// The window moved to a monitor with another scale factor, or the
+    /// monitor's changed. The app's scale follows by the same ratio: an app
+    /// that can rebuild its tree (a `mount_themed*` app) does so at the new
+    /// scale, and the window system then resizes the window by that ratio, so
+    /// the logical size and the layout stay. An app that cannot rebuild keeps
+    /// its scale; the returned physical size asks the window to keep its size
+    /// in pixels too, so the logical size stays for it as well.
+    pub(super) fn on_scale_factor_changed(
+        &mut self,
+        scale_factor: f64,
+    ) -> Option<PhysicalSize<u32>> {
+        let old = if self.window_scale > 0.0 {
+            self.window_scale
+        } else {
+            f64::from(self.app.scale())
+        };
+        if !(scale_factor.is_finite() && scale_factor > 0.0) {
+            return None;
+        }
+        self.window_scale = scale_factor;
+        if (scale_factor - old).abs() < 1e-9 {
+            return None;
+        }
+        self.dpi_ratio *= scale_factor / old;
+        let target = self.app.scale() * (scale_factor / old) as f32;
+        let _ = self.app.dismiss_context_menu();
+        if !self.app.rescale(target) {
+            let size = self.app.size();
+            let scale = self.app.scale();
+            return Some(PhysicalSize::new(
+                (size.width * scale).round().max(1.0) as u32,
+                (size.height * scale).round().max(1.0) as u32,
+            ));
+        }
+        if let Some(r) = &mut self.renderer {
+            r.set_scale(self.app.scale());
+            r.set_clear_color(self.app.clear_color());
+            r.invalidate_atlases();
+            self.glyph_atlas_id = self.app.atlas.id();
+        }
+        let _ = self.app.settle_frame();
+        self.accessibility_full_update_pending = true;
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+        None
     }
 
     pub(super) fn on_resized(&mut self, size: PhysicalSize<u32>) -> EventTail {

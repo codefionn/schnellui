@@ -118,6 +118,9 @@ pub(crate) struct SplitterState {
     on_resize: Option<Box<dyn FnMut(f32) + 'static>>,
 }
 
+/// How far an arrow key or an accessibility increment moves a splitter.
+const SPLITTER_STEP: f32 = 10.0;
+
 /// The grip's length along the line and its thickness across it.
 const GRIP_LENGTH: f32 = 40.0;
 const GRIP_THICKNESS: f32 = 4.0;
@@ -214,6 +217,10 @@ pub(crate) fn emit_splitter(
     let lit = hovered || offset.is_some();
     let paint = scene.paint_mut(id);
     paint.primitives.clear();
+    paint.origin = Some(Point {
+        x: rect.x,
+        y: rect.y,
+    });
     push_splitter_line(
         &mut paint.primitives,
         rect,
@@ -354,16 +361,65 @@ pub(crate) fn splitter_cursor(runtime: &Runtime, id: WidgetId) -> Option<CursorI
 /// Ends a splitter's drag: the guide goes and `on_resize` hears the distance.
 pub(crate) fn release_splitter(runtime: &Runtime, scene: &mut Scene, id: WidgetId, offset: f32) {
     emit_splitter(runtime, scene, id, None);
+    move_splitter(runtime, scene, id, offset);
+}
+
+/// Whether splitter `id` stands between panes side by side, so Left and
+/// Right move it; `None` when `id` is no splitter.
+pub(crate) fn splitter_is_vertical(runtime: &Runtime, id: WidgetId) -> Option<bool> {
+    runtime.with(|rt| Some(rt.borrow().handlers.get(id)?.splitter.as_ref()?.vertical))
+}
+
+/// Moves splitter `id` from the keyboard or an accessibility action: a
+/// step is [`SPLITTER_STEP`] on (right or down), and the ends are the ends
+/// of its range. `None` when `id` is no splitter; else whether it moved.
+pub(crate) fn adjust_splitter(
+    runtime: &Runtime,
+    scene: &mut Scene,
+    id: WidgetId,
+    adjust: crate::widgets::Adjust,
+) -> Option<bool> {
+    let (back, on) =
+        runtime.with(|rt| Some(rt.borrow().handlers.get(id)?.splitter.as_ref()?.range))?;
+    let offset = match adjust {
+        crate::widgets::Adjust::Steps(n) => (SPLITTER_STEP * n as f32).clamp(-back, on),
+        crate::widgets::Adjust::ToMin => -back,
+        crate::widgets::Adjust::ToMax => on,
+    };
+    Some(move_splitter(runtime, scene, id, offset))
+}
+
+/// The accessible value of a splitter with `range` left to move: where the
+/// line sits in the whole range, in percent.
+fn splitter_value(range: (f32, f32)) -> String {
+    let whole = range.0 + range.1;
+    let percent = if whole > 0.0 {
+        range.0 / whole * 100.0
+    } else {
+        50.0
+    };
+    format!("{}%", percent.round())
+}
+
+/// Moves splitter `id` `offset` on (back when negative): `on_resize` hears
+/// the distance, and the range left to move and the accessible value follow
+/// the line, so a second move before the owner builds the splitter again
+/// stays inside the first range. Returns whether it moved.
+fn move_splitter(runtime: &Runtime, scene: &mut Scene, id: WidgetId, offset: f32) -> bool {
     if offset == 0.0 {
-        return;
+        return false;
     }
-    let callback = runtime.with(|rt| {
-        rt.borrow_mut()
-            .handlers
-            .get_mut(id)
-            .and_then(|handlers| handlers.splitter.as_mut())
-            .and_then(|state| state.on_resize.take())
+    let taken = runtime.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        let state = rt.handlers.get_mut(id)?.splitter.as_mut()?;
+        state.range = (state.range.0 + offset, (state.range.1 - offset).max(0.0));
+        Some((state.on_resize.take(), state.range))
     });
+    let Some((callback, range)) = taken else {
+        return false;
+    };
+    scene.a11y_mut(id).value = Some(splitter_value(range));
+    scene.mark_dirty(id, DirtyFlags::A11Y);
     if let Some(mut callback) = callback {
         callback(offset);
         runtime.with(|rt| {
@@ -377,6 +433,7 @@ pub(crate) fn release_splitter(runtime: &Runtime, scene: &mut Scene, id: WidgetI
             }
         });
     }
+    true
 }
 
 impl View for Splitter {
@@ -384,9 +441,17 @@ impl View for Splitter {
         let this = *self;
         let id = ctx.scene.insert(WidgetKind::Icon, parent);
         {
+            // A separator that moves (WAI-ARIA window splitter): focusable,
+            // valued, and moved by arrows and Increment / Decrement.
             let semantics = ctx.scene.a11y_mut(id);
-            semantics.role = Role::Group.as_u16();
+            semantics.role = Role::Splitter.as_u16();
             semantics.name = Some(this.name.into_owned());
+            semantics.value = Some(splitter_value(this.state.range));
+            let mut actions = ActionFlags::default();
+            actions.insert(ActionFlags::FOCUS);
+            actions.insert(ActionFlags::INCREMENT);
+            actions.insert(ActionFlags::DECREMENT);
+            semantics.actions = actions.0;
         }
         let size = this.size;
         ctx.layout.set_measure(id, Box::new(move |_available| size));
@@ -401,9 +466,11 @@ impl View for Splitter {
             handlers.drag_start = Some(Box::new(|| {}));
             handlers.splitter = Some(this.state);
         });
-        // Before layout the line sits at the box's own origin; layout moves it.
+        // Before layout the line sits at the box's own origin; layout moves it
+        // by that origin, so the line keeps its place in the middle of the box.
+        let paint = ctx.scene.paint_mut(id);
         push_splitter_line(
-            &mut ctx.scene.paint_mut(id).primitives,
+            &mut paint.primitives,
             Rect::new(0.0, 0.0, size.width, size.height),
             vertical,
             thickness,
@@ -411,6 +478,7 @@ impl View for Splitter {
             grip,
             0.0,
         );
+        paint.origin = Some(Point { x: 0.0, y: 0.0 });
         id
     }
 }

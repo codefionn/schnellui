@@ -669,6 +669,14 @@ struct WindowedApp {
     last_remount: Option<(String, &'static str)>,
     /// initial window size in physical pixels (logical × scale).
     init_phys: PhysicalSize<u32>,
+    /// The window system's scale factor for the window's monitor, as last
+    /// reported; 0 until the window exists, when the app's own scale stands
+    /// in for it. A change rescales the app by the same ratio.
+    window_scale: f64,
+    /// How far the window's scale factor has moved since the app was
+    /// mounted (the current factor over the first). A replacement tree, built
+    /// at the scale its hook knows, is rescaled by it.
+    dpi_ratio: f64,
     /// optional auto-exit deadline (SOUL §8 smoke-test hook).
     deadline: Option<Instant>,
     /// Next paced redraw deadline, reset when the mounted app disables it.

@@ -3082,6 +3082,90 @@ mod undo_redo {
     }
 
     #[test]
+    fn a_password_selection_is_not_copied() {
+        let mut app = App::mount(widgets::PasswordInput::new("hunter2"));
+        app.frame();
+        let id = app.find_widget(Role::PasswordInput, None).unwrap();
+        app.focus(Some(id));
+        assert!(app.dispatch_key(UiKey::SelectAll));
+        assert_eq!(app.selected_text(), None, "copy and cut take nothing");
+        assert!(
+            app.dispatch_key(UiKey::Backspace),
+            "the selection is still there"
+        );
+        assert_eq!(value(&app, id), "");
+    }
+
+    /// A wrapping area in a column wider than its scroll viewport is measured
+    /// at the viewport's width as well as its own. An edit that keeps its own
+    /// height still relayouts, or the content box keeps the rows the old text
+    /// wrapped to at the other width and the scroll range is too long.
+    /// A scroll's content that a wide control makes wider than the viewport
+    /// is laid out at that width, and a wrapping area in it is too. Taffy
+    /// sizes the content's height at the viewport's width first; the content
+    /// box must still end at its last child, not a row lower.
+    #[test]
+    fn content_wider_than_its_viewport_is_as_tall_as_its_children() {
+        use widgets::{Button, Pad, Scroll, Text, WrapMode};
+        let mut app = App::mount_with_size(
+            Scroll::new().fill().scrollbar(true).child(
+                Pad::all(12.0).child(
+                    Column::new()
+                        .gap(8.0)
+                        .child(Text::new("Notes"))
+                        .child(
+                            TextArea::new("a first line\nond")
+                                .rows(2)
+                                .wrap(WrapMode::Word),
+                        )
+                        .child(Button::new("A rather wide button")),
+                ),
+            ),
+            120,
+            181,
+        );
+        app.frame();
+        let s = app.scene();
+        let scroll = s.root().unwrap();
+        let pad = s.node(scroll).unwrap().children[0];
+        let column = s.node(pad).unwrap().children[0];
+        let (pad, column) = (s.layout(pad).unwrap().rect, s.layout(column).unwrap().rect);
+        assert!(pad.width > 120.0, "the content is wider than the viewport");
+        assert_eq!(pad.height, column.height + 24.0);
+    }
+
+    #[test]
+    fn an_edit_relayouts_an_area_measured_at_another_width() {
+        use widgets::{Button, Pad, Scroll, Text, WrapMode};
+        let view = |text: &str| {
+            Scroll::new().fill().scrollbar(true).child(
+                Pad::all(12.0).child(
+                    Column::new()
+                        .gap(8.0)
+                        .child(Text::new("Notes"))
+                        .child(TextArea::new(text).rows(2).wrap(WrapMode::Word))
+                        .child(Button::new("A rather wide button")),
+                ),
+            )
+        };
+        let content = |app: &App| {
+            let scroll = app.scene().root().unwrap();
+            let pad = app.scene().node(scroll).unwrap().children[0];
+            app.scene().layout(pad).unwrap().rect.height
+        };
+        let mut used = App::mount_with_size(view("a first line\nond"), 120, 181);
+        used.frame();
+        let id = used.find_widget(Role::MultilineTextInput, None).unwrap();
+        used.focus(Some(id));
+        assert!(used.dispatch_key(UiKey::SelectAll));
+        type_text(&mut used, "x");
+        used.frame();
+        let mut fresh = App::mount_with_size(view("x"), 120, 181);
+        fresh.frame();
+        assert_eq!(content(&used), content(&fresh));
+    }
+
+    #[test]
     fn a_new_edit_clears_the_redo_stack() {
         for area in [false, true] {
             let (mut app, id) = if area { area_app("") } else { input_app("") };
@@ -4837,6 +4921,80 @@ fn a_ring_on_a_control_flush_with_the_window_bottom_stays_inside_it() {
 }
 
 #[test]
+fn a_splitter_moves_from_the_keyboard_and_assistive_technology() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use schnellui::scene::{Color, Size};
+    use schnellui::widgets::{Button, Column, Row, Splitter};
+
+    let moved = Rc::new(RefCell::new(Vec::new()));
+    let view = Row::new()
+        .size(300.0, 100.0)
+        .child(Button::new("Left pane"))
+        .child(
+            Splitter::new(
+                "Resize panes",
+                Size {
+                    width: 6.0,
+                    height: 100.0,
+                },
+                true,
+            )
+            .line(2.0, Color::rgb(1, 2, 3), Color::rgb(200, 0, 0))
+            .range(40.0, 60.0)
+            .on_resize({
+                let moved = moved.clone();
+                move |distance| moved.borrow_mut().push(distance)
+            }),
+        )
+        .child(Column::new().size(100.0, 100.0));
+    let mut app = App::mount_with_size(view, 300, 100);
+    app.frame();
+    let id = app
+        .find_widget(Role::Splitter, Some("Resize panes"))
+        .unwrap();
+    let value = |app: &App| app.scene().a11y(id).unwrap().value.clone().unwrap();
+    assert_eq!(value(&app), "40%");
+    assert!(app.dispatch_key(UiKey::Tab { shift: false }));
+    assert!(app.dispatch_key(UiKey::Tab { shift: false }));
+    assert_eq!(app.focused_widget(), Some(id), "Tab reaches the splitter");
+    assert!(app.dispatch_key(UiKey::Right {
+        shift: false,
+        ctrl: false
+    }));
+    assert!(
+        !app.dispatch_key(UiKey::Down { shift: false }),
+        "a side-by-side splitter takes Left and Right"
+    );
+    assert_eq!(value(&app), "50%");
+    assert!(app.dispatch_key(UiKey::End {
+        shift: false,
+        ctrl: false
+    }));
+    assert!(
+        !app.dispatch_key(UiKey::Right {
+            shift: false,
+            ctrl: false
+        }),
+        "at the end of its range"
+    );
+    let request = |action| accesskit_action::ActionRequest {
+        action,
+        target_tree: accesskit_reexport::TreeId::ROOT,
+        target_node: schnellui::a11y::to_access_id(id),
+        data: None,
+    };
+    assert!(app.dispatch_action(&request(accesskit_action::Action::Decrement)));
+    assert!(app.dispatch_key(UiKey::Home {
+        shift: false,
+        ctrl: false
+    }));
+    assert_eq!(value(&app), "0%");
+    assert_eq!(*moved.borrow(), vec![10.0, 50.0, -10.0, -90.0]);
+}
+
+#[test]
 fn a_hovered_splitter_paints_its_line_and_grip_in_the_guide_color() {
     use schnellui::scene::{Color, Point, Primitive, Size};
     use schnellui::widgets::{Column, Row, Splitter};
@@ -4864,7 +5022,9 @@ fn a_hovered_splitter_paints_its_line_and_grip_in_the_guide_color() {
         .child(Column::new().size(100.0, 100.0));
     let mut app = App::mount_with_size(view, 300, 100);
     app.frame();
-    let id = app.find_widget(Role::Group, Some("Resize panes")).unwrap();
+    let id = app
+        .find_widget(Role::Splitter, Some("Resize panes"))
+        .unwrap();
     let rect = app.scene().layout(id).unwrap().rect;
     let colors = |app: &App| -> Vec<Color> {
         app.scene()
@@ -4922,7 +5082,9 @@ fn a_splitter_drag_moves_a_guide_and_reports_the_distance_on_release() {
         );
     let mut app = App::mount_with_size(view, 300, 100);
     app.frame();
-    let id = app.find_widget(Role::Group, Some("Resize panes")).unwrap();
+    let id = app
+        .find_widget(Role::Splitter, Some("Resize panes"))
+        .unwrap();
     let rect = app.scene().layout(id).unwrap().rect;
     let at = Point {
         x: rect.x + rect.width / 2.0,

@@ -714,6 +714,9 @@ pub struct App {
     /// menu places itself on laid-out geometry, so it reopens after the
     /// replacement's first layout.
     reopen_context_menu: Option<(scene::WidgetId, scene::Rect, bool)>,
+    /// The window changed size under an open context menu: the next laid-out
+    /// frame places the menu again inside the new window.
+    refit_context_menu: bool,
     /// The open modal dialogs, lowest first, each with the control that had
     /// focus when it opened. Closing a modal returns focus there. Widget ids
     /// are remapped through the counterpart map on every remount.
@@ -899,6 +902,8 @@ mod tests_navigation;
 #[cfg(test)]
 mod tests_pointer_handoff;
 #[cfg(test)]
+mod tests_pointer_outside;
+#[cfg(test)]
 mod tests_preedit;
 #[cfg(test)]
 mod tests_remount;
@@ -908,6 +913,8 @@ mod tests_remount_viewport;
 mod tests_reveal;
 #[cfg(test)]
 mod tests_rich_links;
+#[cfg(test)]
+mod tests_scale_factor;
 #[cfg(test)]
 mod tests_spotlight;
 #[cfg(test)]

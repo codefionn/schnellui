@@ -52,6 +52,7 @@ impl View for TextArea {
                     highlight: this.highlight,
                     content: Size::default(),
                     last_rect: None,
+                    measured_off_width: false,
                     pointer_origin: None,
                     secondary: SmallVec::new(),
                     cache,
@@ -120,6 +121,12 @@ pub(crate) fn measure_wrapped_area(
         let st = rt.areas.get_mut(id)?;
         if st.wrap == WrapMode::NoWrap || !avail.width.is_finite() || avail.width <= 1.0 {
             return None;
+        }
+        if st
+            .last_rect
+            .is_some_and(|rect| (rect.width - avail.width).abs() > 0.01)
+        {
+            st.measured_off_width = true;
         }
         let phys = phys_size_px(st.size_px, st.scale);
         let inv = 1.0 / norm_scale(st.scale);

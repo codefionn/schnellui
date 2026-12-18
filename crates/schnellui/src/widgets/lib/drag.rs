@@ -551,46 +551,53 @@ fn lay_veil(runtime: &Runtime, scene: &mut Scene, source: WidgetId) {
     {
         return;
     }
-    let mut saved = Vec::new();
-    let mut nodes = scene.subtree_nodes(source);
-    // A tab's close button sits beside it in their shared row; it fades
-    // with the tab, so the whole tab reads as lifted.
-    let row = scene
-        .node(source)
-        .filter(|node| node.kind == WidgetKind::Tab)
-        .and_then(|node| node.parent);
-    if let Some(row) = row {
-        let closes: Vec<WidgetId> = scene
-            .node(row)
-            .map(|node| node.children.iter().copied().collect())
-            .unwrap_or_default();
-        nodes.extend(closes.into_iter().filter(|id| {
-            scene
-                .node(*id)
-                .is_some_and(|node| node.kind == WidgetKind::Button)
-        }));
-    }
-    for id in nodes {
-        let Some(paint) = scene.paint(id) else {
-            continue;
-        };
-        if !paint.primitives.iter().any(|primitive| {
-            matches!(
-                primitive,
-                Primitive::GlyphQuad { .. } | Primitive::Line { .. }
-            )
-        }) {
-            continue;
+    // The veil saves colours by index, under hover, press and focus: a
+    // pressed close button's wash shifts its lines, and the colour a press
+    // gave them is not theirs to keep once the press lifts.
+    under_decorations(runtime, scene, |scene| {
+        let mut saved = Vec::new();
+        let mut nodes = scene.subtree_nodes(source);
+        // A tab's close button sits beside it in their shared row; it fades
+        // with the tab, so the whole tab reads as lifted.
+        let row = scene
+            .node(source)
+            .filter(|node| node.kind == WidgetKind::Tab)
+            .and_then(|node| node.parent);
+        if let Some(row) = row {
+            let closes: Vec<WidgetId> = scene
+                .node(row)
+                .map(|node| node.children.iter().copied().collect())
+                .unwrap_or_default();
+            nodes.extend(closes.into_iter().filter(|id| {
+                scene
+                    .node(*id)
+                    .is_some_and(|node| node.kind == WidgetKind::Button)
+            }));
         }
-        for (index, primitive) in scene.paint_mut(id).primitives.iter_mut().enumerate() {
-            if let Primitive::GlyphQuad { color, .. } | Primitive::Line { color, .. } = primitive {
-                saved.push((id, index, *color));
-                color.a = (u16::from(color.a) * VEIL_KEEP / 256) as u8;
+        for id in nodes {
+            let Some(paint) = scene.paint(id) else {
+                continue;
+            };
+            if !paint.primitives.iter().any(|primitive| {
+                matches!(
+                    primitive,
+                    Primitive::GlyphQuad { .. } | Primitive::Line { .. }
+                )
+            }) {
+                continue;
             }
+            for (index, primitive) in scene.paint_mut(id).primitives.iter_mut().enumerate() {
+                if let Primitive::GlyphQuad { color, .. } | Primitive::Line { color, .. } =
+                    primitive
+                {
+                    saved.push((id, index, *color));
+                    color.a = (u16::from(color.a) * VEIL_KEEP / 256) as u8;
+                }
+            }
+            scene.mark_dirty(id, DirtyFlags::PAINT);
         }
-        scene.mark_dirty(id, DirtyFlags::PAINT);
-    }
-    runtime.with(|rt| rt.borrow_mut().drag_veil = saved);
+        runtime.with(|rt| rt.borrow_mut().drag_veil = saved);
+    });
 }
 
 /// Clears what a drag leaves on the parts of the tree that stay, when its
@@ -623,6 +630,13 @@ pub(super) fn abandon_drag(
 /// Gives back the colors [`lay_veil`] faded, on the nodes still there.
 fn lift_veil(runtime: &Runtime, scene: &mut Scene) {
     let saved = runtime.with(|rt| std::mem::take(&mut rt.borrow_mut().drag_veil));
+    if saved.is_empty() {
+        return;
+    }
+    under_decorations(runtime, scene, |scene| lift_saved_veil(scene, saved));
+}
+
+fn lift_saved_veil(scene: &mut Scene, saved: Vec<(WidgetId, usize, Color)>) {
     for (id, index, original) in saved {
         if scene.node(id).is_none() {
             continue;

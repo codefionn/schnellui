@@ -518,6 +518,35 @@ impl App {
                     return focus_visible | self.dispatch_edit_key(e);
                 }
             }
+            // A focused splitter takes the arrows along its axis and Home and
+            // End (WAI-ARIA window splitter); others go on to the page.
+            Some(_)
+                if focused.is_some_and(|f| {
+                    schnellui::widgets::splitter_is_vertical(&self.widgets, f).is_some()
+                }) =>
+            {
+                let f = focused.expect("focused splitter");
+                let vertical =
+                    schnellui::widgets::splitter_is_vertical(&self.widgets, f).expect("a splitter");
+                let adjust = match key {
+                    UiKey::Right { .. } if vertical => Some(Adjust::Steps(1)),
+                    UiKey::Left { .. } if vertical => Some(Adjust::Steps(-1)),
+                    UiKey::Down { .. } if !vertical => Some(Adjust::Steps(1)),
+                    UiKey::Up { .. } if !vertical => Some(Adjust::Steps(-1)),
+                    UiKey::Home { .. } => Some(Adjust::ToMin),
+                    UiKey::End { .. } => Some(Adjust::ToMax),
+                    _ => None,
+                };
+                if let Some(a) = adjust {
+                    return focus_visible
+                        | schnellui::widgets::dispatch_adjust(
+                            &self.widgets,
+                            &mut self.scene,
+                            f,
+                            a,
+                        );
+                }
+            }
             // A focused slider takes the range keys (browser `<input type=range>`).
             Some(WidgetKind::Slider) => {
                 let adjust = match key {
@@ -636,7 +665,9 @@ impl App {
 
         // Page scrolling — the browser document-scroll fallback. A focused scroll
         // viewport scrolls itself; otherwise the viewport enclosing the focused
-        // widget, else the first viewport in the tree.
+        // widget, else the first viewport in the tree. A reveal an edit queued
+        // for the next frame runs first, or it would scroll back after this.
+        self.settle_pending_reveal();
         let target = if focused_kind == Some(WidgetKind::Scroll) {
             focused
         } else {
@@ -836,6 +867,7 @@ impl App {
     }
 
     /// Returns the selected text in the focused text input or text area.
+    /// A password field gives none, so copy and cut take nothing from it.
     pub fn selected_text(&self) -> Option<String> {
         let id = schnellui::a11y::focused(&self.scene)?;
         schnellui::widgets::selected_text(&self.widgets, &self.scene, id)

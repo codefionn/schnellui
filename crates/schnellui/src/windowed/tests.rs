@@ -464,6 +464,8 @@ fn windowed_host(
         init_phys: PhysicalSize::new(400, 500),
         deadline: None,
         interval_deadline: None,
+        window_scale: 0.0,
+        dpi_ratio: 1.0,
         animation_deadline: None,
         modifiers: ModifiersState::default(),
         control_pressed: false,

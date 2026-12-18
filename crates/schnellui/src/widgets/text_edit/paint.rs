@@ -242,6 +242,8 @@ pub(crate) fn emit_text_input_paint(
         return Size::default();
     };
 
+    /// Text in the field's own font, whose line sets a non-empty field's height.
+    const LINE_PROBE: &str = "Ag";
     let inv = 1.0 / norm_scale(scale);
     let phys = phys_size_px(size_px, scale);
     // A composition shows in the field's own text, in place of the primary
@@ -258,8 +260,13 @@ pub(crate) fn emit_text_input_paint(
         width: shaped.width * inv,
         height: shaped.height * inv,
     };
+    // The height ignores which characters the value holds, for the same
+    // reason the width below ignores the value: a fallback font (kana, an
+    // emoji) sets a taller line, and a field mounted holding one would stay
+    // taller than the same field after typing it. The line of the field's
+    // own font sets it.
     let content_h = if text_sz.height > 0.0 {
-        text_sz.height
+        shaper.shape(LINE_PROBE, phys, None).height * inv
     } else {
         size_px * EMPTY_LINE_RATIO
     };

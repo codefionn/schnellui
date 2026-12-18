@@ -48,6 +48,11 @@ pub(crate) fn decoration_relay_diff(runtime: &Runtime, scene: &mut Scene) -> Opt
     }
     for (id, old) in ids.iter().zip(before) {
         let new = scene.paint(*id).map(|p| p.primitives.clone());
+        // A hidden node paints nothing, and its decoration waits for it to
+        // show again before it is laid for where it shows.
+        if !scene.is_effectively_visible(*id) {
+            continue;
+        }
         // Geometry only: a wash is tinted against the fill under it, and a
         // selection that changes that fill while hovered retints on relay.
         let shape = |prims: &Vec<Primitive>| -> Vec<Primitive> {
@@ -251,10 +256,18 @@ pub(crate) fn placement_faults(runtime: &Runtime, scene: &Scene, view: Rect) -> 
     while let Some(id) = stack.pop() {
         let Some(node) = scene.node(id) else { continue };
         stack.extend(node.children.iter().copied());
+        // A dock area's drop zones and their chips lie over the area itself
+        // and go where it goes, past the window too when the window is
+        // smaller than the area; nothing places them.
+        let dock_zone = matches!(
+            scene.overlay_level(id),
+            super::layout::ZONE_PREVIEW_OVERLAY_LEVEL | super::layout::ZONE_LABEL_OVERLAY_LEVEL
+        );
         if id == root
             || !scene.is_overlay(id)
             || !scene.is_visible(id)
             || scene.overlay_level(id) == TOOLTIP_OVERLAY_LEVEL
+            || dock_zone
         {
             continue;
         }

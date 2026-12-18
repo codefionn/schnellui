@@ -708,6 +708,13 @@ impl WindowedApp {
             controller.set_wake(new_app.redraw_signal());
         }
         self.app = new_app;
+        // The hook built the replacement at the scale it knows; it follows
+        // the monitor the window has moved to since, as the tree it replaced
+        // did.
+        if (self.dpi_ratio - 1.0).abs() > 1e-9 {
+            let target = self.app.scale() * self.dpi_ratio as f32;
+            let _ = self.app.rescale(target);
+        }
         // A drag target of the old tree continues on its counterpart; one
         // without a counterpart is gone, and the release clicks nothing.
         self.drag_text = drag_text;
@@ -2139,6 +2146,8 @@ pub fn run(
         init_phys: PhysicalSize::new(pw, ph),
         deadline: autoclose_deadline(),
         interval_deadline: None,
+        window_scale: 0.0,
+        dpi_ratio: 1.0,
         animation_deadline: None,
         modifiers: ModifiersState::default(),
         control_pressed: false,
@@ -2231,6 +2240,8 @@ pub(crate) fn run_headless(
         init_phys: PhysicalSize::new(pw, ph),
         deadline: autoclose_deadline(),
         interval_deadline: None,
+        window_scale: 0.0,
+        dpi_ratio: 1.0,
         animation_deadline: None,
         modifiers: ModifiersState::default(),
         control_pressed: false,

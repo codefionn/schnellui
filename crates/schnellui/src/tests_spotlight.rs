@@ -641,3 +641,50 @@ fn the_derived_scrim_is_black_on_a_dark_theme_and_the_text_colour_on_a_light_one
         Color::rgba(light.text.r, light.text.g, light.text.b, 150)
     );
 }
+
+#[test]
+fn a_callout_taller_than_its_window_scrolls_to_a_control_that_takes_focus() {
+    let target = ComponentRef::new();
+    let mut app = App::mount_with_size(
+        corner(target, |spotlight| {
+            spotlight
+                .title("Save often")
+                .message("A short note about this control, long enough to wrap.")
+                .child(Button::new("Next"))
+        }),
+        120,
+        80,
+    );
+    app.frame();
+    let next = app.find_widget(Role::Button, Some("Next")).unwrap();
+    let viewport = app.find_widget(Role::ScrollView, None).unwrap();
+    let window = Rect::new(0.0, 0.0, 120.0, 80.0);
+    let bottom = |app: &App| app.scene().layout(next).unwrap().rect.bottom();
+    assert!(
+        bottom(&app) > window.bottom(),
+        "the button starts below the window"
+    );
+    for _ in 0..4 {
+        if app.focused_widget() == Some(next) {
+            break;
+        }
+        app.dispatch_key(UiKey::Tab { shift: false });
+        app.frame();
+    }
+    assert_eq!(app.focused_widget(), Some(next), "Tab reaches the button");
+    let offset: f32 = app
+        .scene()
+        .a11y(viewport)
+        .and_then(|a| a.value.as_deref())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let viewport_rect = app.scene().layout(viewport).unwrap().rect;
+    // The viewport may be shorter than the button; it shows what it can.
+    let shown = app.scene().layout(next).unwrap().rect;
+    assert!(
+        shown.y - offset < viewport_rect.bottom() && shown.bottom() - offset > viewport_rect.y,
+        "the callout scrolled the button into view"
+    );
+    assert!(viewport_rect.bottom() <= window.bottom());
+}

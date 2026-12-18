@@ -144,6 +144,7 @@ impl App {
             theme_transition_duration: Duration::ZERO,
             theme_transition: None,
             reopen_context_menu: None,
+            refit_context_menu: false,
             modal_openers: Vec::new(),
             keyboard_modality: true,
             region_returns: Vec::new(),

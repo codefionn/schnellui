@@ -108,6 +108,11 @@ pub(crate) struct AreaState {
     /// ([`reemit_moved_areas`]): when layout hands the node a new box (an edit
     /// grew it), paint is re-emitted at the laid-out rect.
     last_rect: Option<Rect>,
+    /// Layout measured this wrapping area at a width other than the one it
+    /// is painted at (a parent sizing itself before it settles the area's
+    /// width). Taffy keeps that answer, and it depends on the text even when
+    /// the painted size does not, so the next text change has to relayout.
+    pub(crate) measured_off_width: bool,
     /// Selection unit captured by the current pointer gesture.
     pointer_origin: Option<PointerOrigin>,
     /// Additional VS Code-style selections/carets.
@@ -1655,8 +1660,10 @@ fn commit_area_change(
             scene.mark_dirty(id, DirtyFlags::PAINT);
             // An added/removed line or a new widest line changes the measured
             // size — flag LAYOUT so Taffy re-runs (SOUL §8.1 dirty channels).
+            // A wrapping area measured at another width can change that
+            // measure without changing this one.
             let after = runtime.with(|rt| rt.borrow().areas.get(id).map(|st| st.content));
-            if before != after {
+            if before != after || measured_off_width(runtime, id) {
                 scene.mark_dirty(id, DirtyFlags::LAYOUT);
             }
             if let Some(value) = scene.a11y(id).and_then(|a| a.value.as_deref()) {
@@ -1902,6 +1909,19 @@ pub(crate) fn drop_area_preedit(runtime: &crate::widgets::Runtime, id: WidgetId)
     })
 }
 
+/// Whether a text change of area `id` must relayout although its painted size
+/// stayed: layout keeps a measure of it at another width (see
+/// [`AreaState::measured_off_width`]). Taking the answer clears it; the
+/// relayout measures again and sets it again if it still needs to.
+fn measured_off_width(runtime: &crate::widgets::Runtime, id: WidgetId) -> bool {
+    runtime.with(|rt| {
+        rt.borrow_mut()
+            .areas
+            .get_mut(id)
+            .is_some_and(|st| std::mem::take(&mut st.measured_off_width))
+    })
+}
+
 /// Ends an area's composition and repaints the real text, so the line table
 /// and paint are current again before the caller acts on them.
 fn end_area_preedit(
@@ -1931,7 +1951,7 @@ fn repaint_composed_area(
     emit_text_area_paint(runtime, scene, shaper, atlas, id);
     scene.mark_dirty(id, DirtyFlags::PAINT);
     let after = runtime.with(|rt| rt.borrow().areas.get(id).map(|st| st.content));
-    if before != after {
+    if before != after || measured_off_width(runtime, id) {
         scene.mark_dirty(id, DirtyFlags::LAYOUT);
     }
 }

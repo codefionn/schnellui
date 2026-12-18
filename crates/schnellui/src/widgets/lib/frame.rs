@@ -728,15 +728,28 @@ pub fn fit_text_fields(
         };
         // The field's frame is its first primitive.
         let painted = scene.paint(id).and_then(|pd| match pd.primitives.first() {
-            Some(Primitive::SolidRect { rect, .. }) => Some((rect.width, rect.height)),
+            Some(Primitive::SolidRect { rect, .. }) => Some(*rect),
             _ => None,
         });
-        if painted
-            .is_none_or(|(w, h)| (w - rect.width).abs() < 0.01 && (h - rect.height).abs() < 0.01)
-        {
+        let Some(scale) = runtime.with(|rt| rt.borrow().edits.get(id).map(|e| norm_scale(e.scale)))
+        else {
             continue;
-        }
-        if !runtime.with(|rt| rt.borrow().edits.contains_key(id)) {
+        };
+        // Its glyph rows were rounded to device pixels where the paint was
+        // emitted. A slide by a whole number of device pixels keeps them as a
+        // fresh paint at the new place would round them; any other slide
+        // rounds them anew from a different start, a device pixel off from
+        // where the field paints them after its next edit or focus.
+        let off_grid = |delta: f32| {
+            let device = delta * scale;
+            (device - device.round()).abs() > 0.01
+        };
+        if painted.is_none_or(|p| {
+            (p.width - rect.width).abs() < 0.01
+                && (p.height - rect.height).abs() < 0.01
+                && !off_grid(rect.x - p.x)
+                && !off_grid(rect.y - p.y)
+        }) {
             continue;
         }
         // The emit lays hover, press and focus again itself. Doing it twice

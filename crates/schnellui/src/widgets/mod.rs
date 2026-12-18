@@ -694,11 +694,12 @@ fn hover_tooltip_origin(
     let prefer_below = side == TooltipSide::Below;
     let y = if below_fits && (prefer_below || !above_fits) {
         below
-    } else if above_fits {
-        above
     } else {
-        above.clamp(top, (bottom - tooltip.height).max(top))
+        above
     };
+    // A target past the window's edge (a row the window cut off) leaves no
+    // side that fits; the tooltip still stays in the window.
+    let y = y.clamp(top, (bottom - tooltip.height).max(top));
 
     Point { x, y }
 }
@@ -1140,8 +1141,19 @@ pub(crate) fn resize_slider_paint(
     if scene.node(id).map(|node| node.kind) != Some(WidgetKind::Slider) {
         return false;
     }
+    // A hover, press or focus halo is inserted before the rail: skip the
+    // washes, or the halo's width reads as the rail's and a slider that has
+    // the right width paints again under its decorations.
+    let washes = crate::widgets::decoration_washes(runtime, id);
     let painted = match scene.paint(id) {
-        Some(pd) => match (pd.origin, pd.primitives.first()) {
+        Some(pd) => match (
+            pd.origin,
+            pd.primitives
+                .iter()
+                .enumerate()
+                .find(|(i, _)| !washes.contains(i))
+                .map(|(_, p)| p),
+        ) {
             (Some(origin), Some(Primitive::SolidRect { rect, .. })) => {
                 // The rail is inset by half the thumb at both ends.
                 let inset = rect.x - origin.x;
@@ -1170,7 +1182,11 @@ pub(crate) fn resize_slider_paint(
     let disabled = scene
         .a11y(id)
         .is_some_and(|a| StateFlags(a.state).contains(StateFlags::DISABLED));
+    // The paint starts over, so decorations on it come off first and go back
+    // on the new primitives, or their records point at the wrong ones.
+    let lifted = crate::widgets::lift_decorations(runtime, scene, id);
     emit_slider_paint(runtime, scene, id, frac, disabled);
+    crate::widgets::restore_decorations(runtime, scene, lifted);
     true
 }
 
@@ -1618,6 +1634,12 @@ struct AppliedInteraction {
     /// the ring was held inside. A window resized under a control moves them
     /// without moving the control.
     clip_sides: (f32, f32),
+    /// The top and bottom a ring outside any scroll view was held inside:
+    /// the window's, which a resize moves past a control that stays put.
+    clip_rows: (f32, f32),
+    /// Whether the target showed when the decoration was laid. One laid on
+    /// a hidden target is laid again when it shows.
+    visible: bool,
 }
 
 /// The retained widget-interaction data owned by one [`Runtime`].

@@ -106,6 +106,13 @@ pub struct HeadlessHost {
     /// Which of left and right is held. A real pointer never presses a held
     /// button again or releases one that is up.
     held: [bool; 2],
+    /// Which held buttons went down while the pointer was outside the window.
+    /// That press, the moves until its release and the release itself belong
+    /// to whatever was under the pointer, so the window sees none of them.
+    away: [bool; 2],
+    /// Where the pointer went while a button pressed outside the window was
+    /// held: the window learns of it when that button is released.
+    away_at: Option<Point>,
     /// Virtual time. The app's clock is pinned to it before every frame, so
     /// animations and theme transitions advance only through
     /// [`HeadlessHost::advance`].
@@ -126,6 +133,8 @@ impl HeadlessHost {
         HeadlessHost {
             theme,
             held: [false; 2],
+            away: [false; 2],
+            away_at: None,
             now: Instant::now(),
             batching: false,
             route: PointerRoute::Handlers,
@@ -163,6 +172,8 @@ impl HeadlessHost {
                 ),
                 deadline: None,
                 interval_deadline: None,
+                window_scale: 0.0,
+                dpi_ratio: 1.0,
                 animation_deadline: None,
                 modifiers: ModifiersState::default(),
                 control_pressed: false,
@@ -323,8 +334,8 @@ impl HeadlessHost {
         self.settle();
     }
 
-    /// `p` moved inside the window, since a real pointer never reports a
-    /// point outside it.
+    /// `p` moved inside the window. A drag the window holds goes on past its
+    /// edge; the host reports it at the edge.
     fn inside(&self, p: Point) -> Point {
         let size = self.host.app.size();
         Point {
@@ -333,9 +344,53 @@ impl HeadlessHost {
         }
     }
 
-    /// Moves the pointer to a logical point. Points outside the window are
-    /// clamped to its edge, since a real pointer never reports one.
+    /// Whether `p` lies outside the window.
+    fn outside(&self, p: Point) -> bool {
+        let size = self.host.app.size();
+        !(p.x >= 0.0 && p.y >= 0.0 && p.x < size.width && p.y < size.height)
+    }
+
+    /// Whether the window holds a button it saw go down.
+    fn window_holds_press(&self) -> bool {
+        (0..2).any(|b| self.held[b] && !self.away[b])
+    }
+
+    /// The window system reports a new scale factor for the window's monitor,
+    /// as when the window moves to another monitor. The host starts out
+    /// taking the app's own scale for the monitor's. Then the window system
+    /// resizes the window: by the ratio of the factors, or to the size in
+    /// pixels the host asks it to keep.
+    pub fn scale_factor_changed(&mut self, factor: f64) {
+        let size = self.host.app.size();
+        let physical = match self.host.on_scale_factor_changed(factor) {
+            Some(keep) => keep,
+            None => {
+                let scale = self.host.app.scale();
+                PhysicalSize::new(
+                    (size.width * scale).round().max(1.0) as u32,
+                    (size.height * scale).round().max(1.0) as u32,
+                )
+            }
+        };
+        let _ = self.host.on_resized(physical);
+        self.settle();
+    }
+
+    /// Moves the pointer to a logical point. A point outside the window is
+    /// the pointer leaving it, unless the window holds a press, which then
+    /// follows the pointer to the window's edge. While a button pressed
+    /// outside the window is held, nothing reaches the window.
     pub fn pointer_move(&mut self, p: Point) {
+        if self.away.contains(&true) {
+            self.away_at = Some(p);
+            return;
+        }
+        if self.outside(p) && !self.window_holds_press() {
+            if self.pointer().is_some() {
+                self.pointer_leave();
+            }
+            return;
+        }
         let p = self.inside(p);
         if self.route == PointerRoute::Debug {
             self.debug(DebugCommand::PointerMove(DebugPoint { x: p.x, y: p.y }));
@@ -359,9 +414,14 @@ impl HeadlessHost {
         self.settle();
     }
 
-    /// Presses a button. Pressing one that is already held does nothing.
+    /// Presses a button. Pressing one that is already held does nothing,
+    /// and a press with the pointer outside the window does not reach it.
     pub fn press(&mut self, button: PointerButton) {
         if std::mem::replace(&mut self.held[button as usize], true) {
+            return;
+        }
+        if self.away.contains(&true) || self.pointer().is_none() {
+            self.away[button as usize] = true;
             return;
         }
         if self.route == PointerRoute::Debug {
@@ -377,9 +437,19 @@ impl HeadlessHost {
         self.settle();
     }
 
-    /// Releases a button. Releasing one that is up does nothing.
+    /// Releases a button. Releasing one that is up does nothing, and
+    /// releasing one pressed outside the window does not reach it.
     pub fn release(&mut self, button: PointerButton) {
         if !std::mem::replace(&mut self.held[button as usize], false) {
+            return;
+        }
+        if std::mem::replace(&mut self.away[button as usize], false) {
+            // The pointer comes back to the window where it now is.
+            if !self.away.contains(&true) {
+                if let Some(p) = self.away_at.take() {
+                    self.pointer_move(p);
+                }
+            }
             return;
         }
         if self.route == PointerRoute::Debug {
@@ -401,7 +471,7 @@ impl HeadlessHost {
         if self.held[button as usize] {
             return;
         }
-        if self.route == PointerRoute::Debug {
+        if self.route == PointerRoute::Debug && !self.outside(p) && !self.away.contains(&true) {
             let p = self.inside(p);
             self.held[button as usize] = true;
             self.debug(DebugCommand::PointerPress(DebugPress {
@@ -421,7 +491,10 @@ impl HeadlessHost {
         if !self.held[button as usize] {
             return;
         }
-        if self.route == PointerRoute::Debug {
+        if self.route == PointerRoute::Debug
+            && !self.away[button as usize]
+            && !self.away.contains(&true)
+        {
             let p = self.inside(p);
             self.held[button as usize] = false;
             self.debug(DebugCommand::PointerRelease(DebugPress {
@@ -437,9 +510,14 @@ impl HeadlessHost {
 
     /// A left click at `p`: the debug `click-at` command, or a move, a press
     /// and a release. Does nothing while the left button is held. Returns
-    /// whether the click was delivered, which it is wherever the point is.
+    /// whether the click was delivered, which it is wherever the point is in
+    /// the window and nowhere outside it.
     pub fn click_at(&mut self, p: Point) -> bool {
         if self.held[PointerButton::Left as usize] {
+            return false;
+        }
+        if self.outside(p) || self.away.contains(&true) {
+            self.pointer_move(p);
             return false;
         }
         if self.route == PointerRoute::Debug {
@@ -459,8 +537,17 @@ impl HeadlessHost {
         if self.held[button as usize] {
             return;
         }
-        let (from, to) = (self.inside(from), self.inside(to));
         let steps = steps.clamp(1, 1000);
+        if self.outside(from) || self.away.contains(&true) {
+            // Pressed outside: the drag is another window's.
+            self.pointer_move(from);
+            self.press(button);
+            self.pointer_move(to);
+            self.release(button);
+            return;
+        }
+        // The window holds the press, so the pointer follows it to the edge.
+        let to = self.inside(to);
         if self.route == PointerRoute::Debug {
             self.debug(DebugCommand::PointerDrag(DebugDrag {
                 x1: from.x,
@@ -629,6 +716,36 @@ impl HeadlessHost {
     /// where a double click would otherwise depend on the speed.
     pub fn forget_clicks(&mut self) {
         self.host.last_text_click = None;
+    }
+
+    /// The text on the in-memory clipboard, `None` while it is empty.
+    pub fn clipboard_text(&self) -> Option<String> {
+        match &self.host.clipboard {
+            HostClipboard::Memory(text) => text.clone(),
+            HostClipboard::Native(_) => None,
+        }
+    }
+
+    /// The window gains (`true`) or loses keyboard focus, as the window's
+    /// `Focused` event reports when another window is raised over it.
+    pub fn window_focus(&mut self, focused: bool) {
+        let _ = if focused {
+            self.host.on_focus_gained()
+        } else {
+            self.host.on_focus_lost()
+        };
+        self.settle();
+    }
+
+    /// Holds Shift and Ctrl down (or lets them go) for the pointer input that
+    /// follows, as the window's `ModifiersChanged` event reports them.
+    pub fn set_modifiers(&mut self, shift: bool, ctrl: bool) {
+        let mut state = ModifiersState::empty();
+        state.set(ModifiersState::SHIFT, shift);
+        state.set(ModifiersState::CONTROL, ctrl);
+        self.host.modifiers = state;
+        self.host.shift_pressed = shift;
+        self.host.control_pressed = ctrl;
     }
 
     /// Draws a frame with no input, even while batching.

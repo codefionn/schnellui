@@ -414,7 +414,18 @@ impl View for Spotlight {
                         ..FlexChild::default()
                     },
                 );
-                let content = ctx.scene.insert(WidgetKind::Column, Some(callout));
+                // Content taller than the window scrolls inside the callout,
+                // so every control in it stays in reach.
+                let viewport = Box::new(crate::widgets::Scroll::new()).build(ctx, Some(callout));
+                // Not a tab stop of its own: Tab goes to the controls in it, and
+                // focusing one scrolls it into view.
+                let actions = ctx.scene.a11y(viewport).map_or(0, |a| a.actions);
+                ctx.scene.a11y_mut(viewport).actions =
+                    actions & !crate::widgets::ActionFlags::FOCUS.0;
+                let mut viewport_style = ContainerStyle::new(Container::Scroll);
+                viewport_style.align = Align::Stretch;
+                ctx.layout.set_container(viewport, viewport_style);
+                let content = ctx.scene.insert(WidgetKind::Column, Some(viewport));
                 ctx.scene.a11y_mut(content).role = Role::Group.as_u16();
                 let mut content_style = ContainerStyle::new(Container::Column);
                 content_style.gap = look.map_or(CALLOUT_GAP, |look| look.gap);

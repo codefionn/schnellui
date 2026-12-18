@@ -124,6 +124,68 @@ pub enum Op {
     ThemeFade(usize, u32),
     /// Copy, cut or paste, as the clipboard shortcuts do.
     Clipboard(ClipboardAction),
+    /// A left click on the `n`th actionable widget with Shift and Ctrl held
+    /// as given: extending a selection, adding to one.
+    ModClick {
+        n: u8,
+        corner: bool,
+        shift: bool,
+        ctrl: bool,
+    },
+    /// The same click at a fixed point, as fractions of the window.
+    ModClickAt {
+        x: f32,
+        y: f32,
+        shift: bool,
+        ctrl: bool,
+    },
+    /// A key with Ctrl and Shift held (Ctrl+Shift+arrows select by word).
+    ShiftChord(HostKey),
+    /// An input-method event: composing text, committing it, cancelling.
+    Ime(ImeOp),
+    /// The window loses (`false`) or regains keyboard focus, as when
+    /// another window is raised over it mid-gesture.
+    WindowFocus(bool),
+    /// The window system reports a new scale factor, as when the window is
+    /// moved to another monitor; the host starts on the app's own scale.
+    ScaleFactor(f32),
+    /// Point at the centre of the `n`th node on screen (wrapping), whether
+    /// or not it acts: a label, a splitter, a dialog's title bar, a scrim.
+    AimAny {
+        n: u8,
+    },
+    /// A left-button drag from the centre of the `n`th node on screen to a
+    /// point of the window, in `steps` equal moves: tab reorders, splitter
+    /// and dialog drags, text selection across controls.
+    DragAny {
+        n: u8,
+        to: (f32, f32),
+        steps: u8,
+    },
+}
+
+/// What an input method sends.
+#[derive(Clone, Copy, Debug)]
+pub enum ImeOp {
+    Enable,
+    Disable,
+    /// Composing text, with the cursor or selected range inside it in bytes.
+    Preedit(&'static str, Option<(usize, usize)>),
+    Commit(&'static str),
+}
+
+impl ImeOp {
+    fn event(self) -> schnellui::RawImeEvent {
+        match self {
+            ImeOp::Enable => schnellui::RawImeEvent::Enabled,
+            ImeOp::Disable => schnellui::RawImeEvent::Disabled,
+            ImeOp::Preedit(text, cursor) => schnellui::RawImeEvent::Preedit {
+                text: text.to_owned(),
+                cursor,
+            },
+            ImeOp::Commit(text) => schnellui::RawImeEvent::Commit(text.to_owned()),
+        }
+    }
 }
 
 /// Where on a scrollbar a pointer is aimed.
@@ -236,10 +298,79 @@ fn key() -> impl Strategy<Value = HostKey> {
         Just(HostKey::PageDown),
         Just(HostKey::Escape),
         Just(HostKey::SelectAll),
+        Just(HostKey::Undo),
+        Just(HostKey::Redo),
         // Typed text as the window host delivers it: it never passes a
-        // control character on as text.
-        prop_oneof![Just("x"), Just("W"), Just(" "), Just("é")]
-            .prop_map(|text| HostKey::Text(text.to_owned())),
+        // control character on as text. Besides single letters, a key can
+        // deliver a cluster (a decomposed accent, an emoji with a skin
+        // tone), right-to-left letters and wide CJK ones.
+        prop_oneof![
+            8 => prop_oneof![Just("x"), Just("W"), Just(" "), Just("é")],
+            1 => prop_oneof![
+                Just("e\u{301}"),
+                Just("👍🏽"),
+                Just("שלום"),
+                Just("中文"),
+                Just("ab"),
+                Just("\u{200d}"),
+            ],
+        ]
+        .prop_map(|text| HostKey::Text(text.to_owned())),
+    ]
+}
+
+/// What an input method sends while a person composes text: a growing
+/// preedit with its cursor, a selected clause, an empty preedit that
+/// cancels, a commit, and the method turned on and off.
+fn ime() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        1 => Just(ImeOp::Enable),
+        1 => Just(ImeOp::Disable),
+        2 => Just(ImeOp::Preedit("k", Some((1, 1)))),
+        2 => Just(ImeOp::Preedit("かな", Some((6, 6)))),
+        1 => Just(ImeOp::Preedit("かな漢字", Some((6, 12)))),
+        1 => Just(ImeOp::Preedit("ab", None)),
+        2 => Just(ImeOp::Preedit("", None)),
+        2 => Just(ImeOp::Commit("仮名")),
+        1 => Just(ImeOp::Commit("é")),
+    ]
+    .prop_map(Op::Ime)
+}
+
+/// A click with Shift, Ctrl or both held.
+fn mod_click() -> impl Strategy<Value = Op> {
+    (
+        any::<u8>(),
+        any::<bool>(),
+        prop_oneof![Just((true, false)), Just((false, true)), Just((true, true))],
+    )
+        .prop_map(|(n, corner, (shift, ctrl))| Op::ModClick {
+            n,
+            corner,
+            shift,
+            ctrl,
+        })
+}
+
+/// Ops that only some of the properties replay, mixed into all of them: a
+/// modified click, a Ctrl+Shift chord, input-method events, the window
+/// losing focus, and pointing at or dragging from anything on screen.
+fn extra() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        2 => any::<u8>().prop_map(|n| Op::AimAny { n }),
+        2 => (any::<u8>(), (0.0f32..1.0, 0.0f32..1.0), 1u8..8)
+            .prop_map(|(n, to, steps)| Op::DragAny { n, to, steps }),
+        2 => mod_click(),
+        1 => prop_oneof![
+            Just(HostKey::Left),
+            Just(HostKey::Right),
+            Just(HostKey::Home),
+            Just(HostKey::End),
+        ]
+        .prop_map(Op::ShiftChord),
+        3 => ime(),
+        1 => any::<bool>().prop_map(Op::WindowFocus),
+        1 => prop_oneof![Just(1.0f32), Just(1.25), Just(1.5), Just(2.0)].prop_map(Op::ScaleFactor),
     ]
 }
 
@@ -272,6 +403,7 @@ pub fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Blur),
         1 => (0..THEMES.len()).prop_map(Op::Theme),
         1 => clipboard(),
+        3 => extra(),
     ]
 }
 
@@ -308,6 +440,7 @@ pub fn pace_op() -> impl Strategy<Value = Op> {
         3 => scroll_input_fixed(),
         1 => Just(Op::Blur),
         1 => clipboard(),
+        2 => extra(),
     ]
 }
 
@@ -412,6 +545,27 @@ pub fn aim_point(app: &App, n: u8, corner: bool) -> Option<Point> {
     })
 }
 
+/// The centre of the `n`th node on screen with a box (wrapping), acting or
+/// not. `None` when nothing is laid out.
+pub fn any_point(app: &App, n: u8) -> Option<Point> {
+    let targets = on_screen(app, false);
+    let size = app.size();
+    let window = schnellui::scene::Rect::new(0.0, 0.0, size.width, size.height);
+    let boxes: Vec<_> = targets
+        .into_iter()
+        .filter_map(|id| app.scene().layout(id).map(|l| l.rect))
+        .filter(|r| !r.intersect(&window).is_empty())
+        .collect();
+    if boxes.is_empty() {
+        return None;
+    }
+    let r = boxes[n as usize % boxes.len()];
+    Some(Point {
+        x: r.x + r.width / 2.0,
+        y: r.y + r.height / 2.0,
+    })
+}
+
 /// `op` with its target resolved against what `app` shows now: an `Aim`
 /// becomes a `Wander` and a `Click` a `ClickAt`, so every host that replays
 /// the result points at the same place whatever its own layout says. `None`
@@ -441,6 +595,33 @@ pub fn pinned(app: &App, op: &Op) -> Option<Op> {
         Op::TapOn { n, corner } => {
             let p = aim_point(app, n, corner)?;
             Op::Tap(p.x / size.width, p.y / size.height)
+        }
+        Op::AimAny { n } => {
+            let p = any_point(app, n)?;
+            Op::Wander(p.x / size.width, p.y / size.height)
+        }
+        Op::DragAny { n, to, steps } => {
+            let p = any_point(app, n)?;
+            Op::Drag {
+                from: (p.x / size.width, p.y / size.height),
+                to,
+                steps,
+                button: PointerButton::Left,
+            }
+        }
+        Op::ModClick {
+            n,
+            corner,
+            shift,
+            ctrl,
+        } => {
+            let p = aim_point(app, n, corner)?;
+            Op::ModClickAt {
+                x: p.x / size.width,
+                y: p.y / size.height,
+                shift,
+                ctrl,
+            }
         }
         Op::DragFrom {
             n,
@@ -488,7 +669,7 @@ fn spot(host: &HeadlessHost, fx: f32, fy: f32) -> Point {
 /// Replays one op. `plain` hosts get the undecorated version of a theme.
 pub fn apply(host: &mut HeadlessHost, op: &Op, mounted: (u32, u32), plain: bool) {
     match op {
-        Op::TapOn { .. } | Op::DragFrom { .. } => {
+        Op::TapOn { .. } | Op::DragFrom { .. } | Op::AimAny { .. } | Op::DragAny { .. } => {
             if let Some(op) = pinned(host.app(), op) {
                 apply(host, &op, mounted, plain);
             }
@@ -555,6 +736,28 @@ pub fn apply(host: &mut HeadlessHost, op: &Op, mounted: (u32, u32), plain: bool)
                 *count,
             );
         }
+        Op::ModClick {
+            n,
+            corner,
+            shift,
+            ctrl,
+        } => {
+            if let Some(p) = aim_point(host.app(), *n, *corner) {
+                host.set_modifiers(*shift, *ctrl);
+                fast_click(host, p, PointerButton::Left, 1);
+                host.set_modifiers(false, false);
+            }
+        }
+        Op::ModClickAt { x, y, shift, ctrl } => {
+            let p = spot(host, *x, *y);
+            host.set_modifiers(*shift, *ctrl);
+            fast_click(host, p, PointerButton::Left, 1);
+            host.set_modifiers(false, false);
+        }
+        Op::ShiftChord(key) => host.key(key, true, true),
+        Op::Ime(ime) => host.ime(ime.event()),
+        Op::WindowFocus(focused) => host.window_focus(*focused),
+        Op::ScaleFactor(factor) => host.scale_factor_changed(f64::from(*factor)),
         Op::Leave => host.pointer_leave(),
         Op::Key(key, shift) => host.key(key, *shift, false),
         Op::Chord(key) => host.key(key, false, true),
@@ -671,9 +874,16 @@ pub fn apply(host: &mut HeadlessHost, op: &Op, mounted: (u32, u32), plain: bool)
 /// clears focus, so no hover, press or focus decoration should remain.
 pub fn quiesce(host: &mut HeadlessHost) {
     host.set_batching(false);
+    host.window_focus(true);
     host.release(PointerButton::Left);
     host.release(PointerButton::Right);
     host.pointer_leave();
+    // An unfinished composition is the input method's, not the app's: end it
+    // as a person who gives up on it does.
+    host.ime(schnellui::RawImeEvent::Preedit {
+        text: String::new(),
+        cursor: None,
+    });
     host.key(&HostKey::Escape, false, false);
     host.app_mut().dismiss_context_menu();
     host.blur();

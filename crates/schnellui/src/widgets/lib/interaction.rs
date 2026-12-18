@@ -239,14 +239,22 @@ fn decoration_geometry(runtime: &Runtime, scene: &Scene, id: WidgetId) -> Option
 /// viewport, which its ring outlines whatever the content paints. The two
 /// are kept apart because content taller than the viewport would hide a
 /// viewport change inside their union.
-fn decoration_extent(
-    runtime: &Runtime,
-    scene: &Scene,
-    id: WidgetId,
-) -> Option<(Rect, Option<Rect>, (f32, f32))> {
+fn decoration_extent(runtime: &Runtime, scene: &Scene, id: WidgetId) -> Option<DecorationExtent> {
     let (geometry, _) = decoration_geometry(runtime, scene, id)?;
-    Some((geometry, scroll_viewport(scene, id), clip_sides(scene, id)))
+    Some((
+        geometry,
+        scroll_viewport(scene, id),
+        clip_sides(scene, id),
+        fixed_clip_rows(scene, id),
+        scene.is_effectively_visible(id),
+    ))
 }
+
+/// What [`decoration_extent`] compares: paint bounds, a scroll view's
+/// viewport, the clip's sides and rows, and whether the target shows. A
+/// decoration laid while its target was hidden was sized from a box that
+/// paints nothing, so showing it again lays the decoration again.
+type DecorationExtent = (Rect, Option<Rect>, (f32, f32), (f32, f32), bool);
 
 /// The left and right edges of the clip `id` paints under, in its layout
 /// space. An outset ring steps in to them, so a clip that moves while the
@@ -589,13 +597,20 @@ pub(crate) fn relay_moved_decorations(runtime: &Runtime, scene: &mut Scene) {
     let targets = runtime.with(|rt| {
         let rt = rt.borrow();
         [&rt.hover, &rt.active, &rt.ring].map(|d| {
-            d.as_ref()
-                .map(|d| (d.target, (d.bounds, d.viewport, d.clip_sides)))
+            d.as_ref().map(|d| {
+                (
+                    d.target,
+                    (d.bounds, d.viewport, d.clip_sides, d.clip_rows, d.visible),
+                )
+            })
         })
     });
     let mut relaid: [Option<WidgetId>; 3] = [None; 3];
     for (slot, (target, extent)) in targets.into_iter().flatten().enumerate() {
-        if relaid.contains(&Some(target)) {
+        // A hidden control (a breakpoint took it out) paints nothing, and its
+        // box says nothing about where it shows again: its decoration keeps
+        // the extent it was sized from until it shows.
+        if relaid.contains(&Some(target)) || !scene.is_effectively_visible(target) {
             continue;
         }
         let moved = decoration_extent(runtime, scene, target).is_some_and(|now| now != extent);
@@ -642,6 +657,14 @@ pub(crate) struct LiftedDecorations {
     ring: Option<WidgetId>,
     active: Option<WidgetId>,
     hover: Option<WidgetId>,
+}
+
+impl LiftedDecorations {
+    /// Forgets the lifted focus ring unless `keep` says its target still
+    /// holds focus: the repaint took focus from it.
+    pub(crate) fn drop_ring_unless(&mut self, keep: impl FnOnce(WidgetId) -> bool) {
+        self.ring = self.ring.filter(|&id| keep(id));
+    }
 }
 
 /// Takes hover, press and focus decoration off, for a repaint of `id` and the
@@ -1539,6 +1562,8 @@ fn apply_interaction_style(
         bounds: geometry,
         viewport: scroll_viewport(scene, id),
         clip_sides: clip_sides(scene, id),
+        clip_rows: fixed_clip_rows(scene, id),
+        visible: scene.is_effectively_visible(id),
     })
 }
 

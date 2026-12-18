@@ -162,6 +162,16 @@ timing_properties!(
     rich_text,
     rich_links,
     click_targets,
+    combobox,
+    signin,
+    splitter,
+    dock,
+    tour,
+    modal,
+    list_rows,
+    status,
+    responsive,
+    terminal,
 );
 
 // A virtual list measures its rows as it mounts them and keeps its viewport
@@ -198,6 +208,16 @@ mod pace {
         rich_text,
         rich_links,
         click_targets,
+        combobox,
+        signin,
+        splitter,
+        dock,
+        tour,
+        modal,
+        list_rows,
+        status,
+        responsive,
+        terminal,
     );
 }
 
@@ -227,5 +247,15 @@ mod click {
         rich_text,
         rich_links,
         click_targets,
+        combobox,
+        signin,
+        splitter,
+        dock,
+        tour,
+        modal,
+        list_rows,
+        status,
+        responsive,
+        terminal,
     );
 }

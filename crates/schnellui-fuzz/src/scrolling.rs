@@ -384,6 +384,19 @@ impl Watch {
         if seen {
             return Ok(());
         }
+        // A control already in full view, ring and all, stays where it is: a
+        // reveal keeps a row of air around a control it has to move, not
+        // around one it need not (`reveal_widget`).
+        if kind != Some(WidgetKind::TextArea) {
+            if let Some(rect) = scene.layout(id).map(|l| l.rect) {
+                let reach = schnellui::widgets::focus_ring_reach(scene, id);
+                let top = rect.y - reach + offset.y;
+                let bottom = rect.bottom() + reach + offset.y;
+                if top >= clip.y - EPS && bottom <= clip.bottom() + EPS {
+                    return Ok(());
+                }
+            }
+        }
         // A window frame clips its content and nothing scrolls it into view
         // (open design item #19), so a control the frame cuts off is not a
         // reveal fault. A control inside the frame but outside a viewport is.

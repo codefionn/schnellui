@@ -297,9 +297,9 @@ impl View for DropTip {
 }
 
 /// The layer of a dock zone's chip: over the panes, under popups and tooltips.
-const ZONE_LABEL_OVERLAY_LEVEL: u8 = 5;
+pub(crate) const ZONE_LABEL_OVERLAY_LEVEL: u8 = 5;
 /// The layer of a dock zone's wash: under its chip.
-const ZONE_PREVIEW_OVERLAY_LEVEL: u8 = 4;
+pub(crate) const ZONE_PREVIEW_OVERLAY_LEVEL: u8 = 4;
 
 /// A padded single-child container (SOUL §8.1).
 pub struct Pad {

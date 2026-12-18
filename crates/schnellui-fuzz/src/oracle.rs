@@ -25,8 +25,46 @@ pub enum Ink {
     Line([i32; 5], [u8; 4]),
 }
 
-fn tenth(v: f32) -> i32 {
-    (v * 10.0).round() as i32
+/// A coordinate in hundredths of a logical pixel. Paint that slid by
+/// layout deltas carries float drift of a few millionths, so two inks count
+/// as the same when their coordinates are within [`SLACK`] of each other.
+fn hundredth(v: f32) -> i32 {
+    (v * 100.0).round() as i32
+}
+
+/// How far (in hundredths of a pixel) two coordinates of one ink may differ.
+const SLACK: i32 = 2;
+
+fn near(a: &Ink, b: &Ink) -> bool {
+    fn close(a: &[i32], b: &[i32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= SLACK)
+    }
+    match (a, b) {
+        (Ink::Fill(p, c), Ink::Fill(q, d)) => c == d && close(p, q),
+        (Ink::Stroke(p, c), Ink::Stroke(q, d)) => c == d && close(p, q),
+        (Ink::Glyph(p, c), Ink::Glyph(q, d)) => c == d && close(p, q),
+        (Ink::Image(p, c), Ink::Image(q, d)) => c == d && close(p, q),
+        (Ink::Line(p, c), Ink::Line(q, d)) => c == d && close(p, q),
+        _ => false,
+    }
+}
+
+fn same_inks(a: Option<&Ink>, b: Option<&Ink>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => near(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn same_node(a: Option<&(String, Vec<Ink>)>, b: Option<&(String, Vec<Ink>)>) -> bool {
+    match (a, b) {
+        (Some((ka, pa)), Some((kb, pb))) => {
+            ka == kb && pa.len() == pb.len() && pa.iter().zip(pb).all(|(x, y)| near(x, y))
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn ink(p: &Primitive) -> Ink {
@@ -38,11 +76,11 @@ fn ink(p: &Primitive) -> Ink {
             corner_radius,
         } => Ink::Fill(
             [
-                tenth(rect.x),
-                tenth(rect.y),
-                tenth(rect.width),
-                tenth(rect.height),
-                tenth(corner_radius),
+                hundredth(rect.x),
+                hundredth(rect.y),
+                hundredth(rect.width),
+                hundredth(rect.height),
+                hundredth(corner_radius),
             ],
             rgba(color),
         ),
@@ -53,30 +91,30 @@ fn ink(p: &Primitive) -> Ink {
             width,
         } => Ink::Stroke(
             [
-                tenth(rect.x),
-                tenth(rect.y),
-                tenth(rect.width),
-                tenth(rect.height),
-                tenth(corner_radius),
-                tenth(width),
+                hundredth(rect.x),
+                hundredth(rect.y),
+                hundredth(rect.width),
+                hundredth(rect.height),
+                hundredth(corner_radius),
+                hundredth(width),
             ],
             rgba(color),
         ),
         Primitive::GlyphQuad { rect, color, .. } => Ink::Glyph(
             [
-                tenth(rect.x),
-                tenth(rect.y),
-                tenth(rect.width),
-                tenth(rect.height),
+                hundredth(rect.x),
+                hundredth(rect.y),
+                hundredth(rect.width),
+                hundredth(rect.height),
             ],
             rgba(color),
         ),
         Primitive::ImageQuad { rect, tint, .. } => Ink::Image(
             [
-                tenth(rect.x),
-                tenth(rect.y),
-                tenth(rect.width),
-                tenth(rect.height),
+                hundredth(rect.x),
+                hundredth(rect.y),
+                hundredth(rect.width),
+                hundredth(rect.height),
             ],
             rgba(tint),
         ),
@@ -87,11 +125,11 @@ fn ink(p: &Primitive) -> Ink {
             color,
         } => Ink::Line(
             [
-                tenth(from.x),
-                tenth(from.y),
-                tenth(to.x),
-                tenth(to.y),
-                tenth(width),
+                hundredth(from.x),
+                hundredth(from.y),
+                hundredth(to.x),
+                hundredth(to.y),
+                hundredth(width),
             ],
             rgba(color),
         ),
@@ -191,7 +229,7 @@ pub fn semantics(app: &App) -> A11yTreeDump {
 pub fn diff(label_a: &str, a: &Snapshot, label_b: &str, b: &Snapshot) -> Option<String> {
     for i in 0..a.len().max(b.len()) {
         let (x, y) = (a.get(i), b.get(i));
-        if x == y {
+        if same_node(x, y) {
             continue;
         }
         let mut lines = String::new();
@@ -200,7 +238,7 @@ pub fn diff(label_a: &str, a: &Snapshot, label_b: &str, b: &Snapshot) -> Option<
                 return Some(format!("node {i}: {label_a} has {kx}, {label_b} has {ky}"));
             }
             for j in 0..px.len().max(py.len()) {
-                if px.get(j) != py.get(j) {
+                if !same_inks(px.get(j), py.get(j)) {
                     lines.push_str(&format!(
                         "  [{j}] {label_a}: {:?}\n      {label_b}: {:?}\n",
                         px.get(j),
@@ -289,7 +327,25 @@ fn run_op(
     when: &str,
 ) -> Result<(), String> {
     let watch = Watch::before(host, op);
+    // Copy and cut never take a password out of its field.
+    let guarded = matches!(
+        op,
+        Op::Clipboard(crate::ClipboardAction::Copy | crate::ClipboardAction::Cut)
+    ) && host.app().focused_widget().is_some_and(|id| {
+        host.app().scene().a11y(id).is_some_and(|a| {
+            schnellui::a11y::Role::from_u16(a.role) == schnellui::a11y::Role::PasswordInput
+        })
+    });
+    let clipboard = guarded.then(|| host.clipboard_text());
     apply(host, op, mounted, plain);
+    if let Some(before) = clipboard {
+        let after = host.clipboard_text();
+        if after != before {
+            return Err(format!(
+                "{when}: a password field put {after:?} on the clipboard (it held {before:?})"
+            ));
+        }
+    }
     check(component, host, when)?;
     watch.after(host, op).map_err(|e| format!("{when}: {e}"))
 }
@@ -325,6 +381,11 @@ pub fn twin(component: &Component, mount: Mount, ops: &[Op]) -> Result<(), Strin
         quiesce(&mut decorated);
         quiesce(&mut plain);
         check(component, &mut decorated, "after quiescing")?;
+        // A modal dialog keeps focus inside it, so blurring cannot clear it
+        // there and the focus decoration rightly stays on.
+        if decorated.app().focused_widget().is_some() {
+            return Ok(());
+        }
         match diff(
             "decorated",
             &snapshot(decorated.app()),
@@ -358,9 +419,12 @@ pub fn history(component: &Component, mount: Mount, ops: &[Op]) -> Result<(), St
         canonical(&mut used);
         quiesce(&mut used);
         let size = used.app().size();
+        // A scale-factor change rescales the used app; the fresh one is
+        // mounted at the scale it ended on.
         let mut fresh = (component.mount)(&Mount {
             theme,
             size: (size.width as u32, size.height as u32),
+            scale: used.app().scale(),
             ..mount
         });
         if (size.width, size.height) != (fresh.app().size().width, fresh.app().size().height) {
@@ -428,11 +492,15 @@ pub fn resize(
         }
         quiesce(&mut host);
         quiesce(&mut plain);
-        if let Some(d) = diff(
-            "decorated",
-            &snapshot(host.app()),
-            "plain",
-            &snapshot(plain.app()),
+        // A focus a modal dialog holds on to keeps its decoration.
+        if let (None, Some(d)) = (
+            host.app().focused_widget(),
+            diff(
+                "decorated",
+                &snapshot(host.app()),
+                "plain",
+                &snapshot(plain.app()),
+            ),
         ) {
             return Err(format!("a decoration outlived the resize: {d}"));
         }
@@ -440,6 +508,7 @@ pub fn resize(
         let mut fresh = (component.mount)(&Mount {
             theme,
             size: (w as u32, h as u32),
+            scale: host.app().scale(),
             ..mount
         });
         if grip.is_some() {
@@ -449,6 +518,10 @@ pub fn resize(
             canonical(&mut host);
             quiesce(&mut host);
             canonical(&mut fresh);
+            quiesce(&mut fresh);
+        } else {
+            // The resized host was quiesced above, and Escape closes what a
+            // component may start with open (a dialog, a tour step).
             quiesce(&mut fresh);
         }
         if let Some(d) = semantics_diff("resized", host.app(), "fresh", fresh.app()) {
@@ -517,10 +590,23 @@ pub fn animation(component: &Component, mount: Mount, ops: &[Op]) -> Result<(), 
                 // drag, a deferred remount). Keep presses and theme changes
                 // apart here; `twin` covers presses during a fade, where
                 // both hosts rebuild on the same frames.
-                Op::Press(_) | Op::Click { .. } | Op::ClickAt { .. } if moving.theme_fading() => {
+                Op::Press(_)
+                | Op::Click { .. }
+                | Op::ClickAt { .. }
+                | Op::ModClick { .. }
+                | Op::ModClickAt { .. }
+                | Op::DragAny { .. }
+                | Op::DragFrom { .. }
+                | Op::Drag { .. }
+                    if moving.theme_fading() =>
+                {
                     continue
                 }
-                Op::Aim { .. } | Op::Click { .. } => [&moving, &still]
+                Op::Aim { .. }
+                | Op::Click { .. }
+                | Op::ModClick { .. }
+                | Op::AimAny { .. }
+                | Op::DragAny { .. } => [&moving, &still]
                     .into_iter()
                     .find_map(|host| pinned(host.app(), op))
                     .unwrap_or_else(|| op.clone()),

@@ -389,7 +389,9 @@ pub fn selected_text(
         }
         Some(WidgetKind::TextInput) if !is_disabled(scene, id) => runtime.with(|rt| {
             let rt = rt.borrow();
-            let state = rt.edits.get(id)?;
+            // A password never leaves its field: copy and cut take nothing
+            // from it, as in a browser.
+            let state = rt.edits.get(id).filter(|state| !state.password)?;
             selection_text(&state.value, state.caret, state.anchor, &state.secondary)
         }),
         _ => None,
