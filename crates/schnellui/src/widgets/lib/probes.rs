@@ -209,7 +209,24 @@ pub(crate) fn hover_disagrees(
     } else {
         hover_target_at(runtime, scene, hit)
     };
-    let shown = runtime.with(|rt| rt.borrow().hover.as_ref().map(|hover| hover.target));
+    let (shown, ring) = runtime.with(|rt| {
+        let rt = rt.borrow();
+        (
+            rt.hover.as_ref().map(|hover| hover.target),
+            rt.ring.as_ref().map(|ring| ring.target),
+        )
+    });
+    // The keyboard's row of an open menu wears the hover wash under its ring
+    // already, so the pointer resting on it lays no hover of its own.
+    let ringed_row = expected.is_some_and(|id| {
+        ring == Some(id)
+            && scene
+                .a11y(id)
+                .is_some_and(|a| Role::from_u16(a.role) == Role::MenuItem)
+    });
+    if ringed_row && shown.is_none() {
+        return None;
+    }
     (expected != shown).then(|| {
         format!(
             "pointer at {pointer:?} is over {hit:?}: hover belongs on {expected:?} ({:?}) but is on {shown:?} ({:?})",

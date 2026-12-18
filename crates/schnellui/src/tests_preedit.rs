@@ -501,34 +501,46 @@ fn a_scrolled_field_reveals_the_preedit_cursor() {
 }
 
 #[test]
-fn a_remount_clears_the_preedit_and_keeps_the_value() {
+fn a_remount_keeps_the_preedit_and_the_value() {
+    // The input method does not know the tree was rebuilt (a theme switch, a
+    // theme fade's every frame): its composition goes on over the
+    // replacement, and the commit lands where it would have without one.
     for kind in KINDS {
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let mut app = App::mount_themed(theme::LIGHT, {
-            let seen = seen.clone();
-            move || Column::new().child(view(kind, "ab", seen.clone()))
-        });
-        app.frame();
-        let id = app.find_widget(role(kind), None).unwrap();
-        app.focus(Some(id));
-        let mut f = Rig {
-            app,
-            id,
-            kind,
-            seen,
+        let mount = |seen: Rc<RefCell<Vec<String>>>| {
+            let mut app = App::mount_themed(theme::LIGHT, {
+                let seen = seen.clone();
+                move || Column::new().child(view(kind, "ab", seen.clone()))
+            });
+            app.frame();
+            let id = app.find_widget(role(kind), None).unwrap();
+            app.focus(Some(id));
+            app.frame();
+            Rig {
+                app,
+                id,
+                kind,
+                seen,
+            }
         };
+        let mut calm = mount(Rc::new(RefCell::new(Vec::new())));
+        calm.preedit("にほ", Some((6, 6)));
+        calm.commit("日本");
+
+        let mut f = mount(Rc::new(RefCell::new(Vec::new())));
         f.preedit("にほ", Some((6, 6)));
         assert_eq!(f.glyphs().len(), 4, "{kind:?}: composing");
         assert!(f.app.set_theme(theme::DARK));
         f.app.frame();
-        let id = f.app.find_widget(role(kind), None).unwrap();
-        let prims = f.app.scene().paint(id).unwrap().primitives.clone();
+        f.id = f.app.find_widget(role(kind), None).unwrap();
         assert_eq!(
-            f.app.scene().a11y(id).unwrap().value.as_deref(),
-            Some("ab"),
-            "{kind:?}"
+            f.value(),
+            "ab",
+            "{kind:?}: the composition is not the value"
         );
-        assert_eq!(glyph_rects(&prims).len(), 2, "{kind:?}: only `ab` is drawn");
+        assert_eq!(f.glyphs().len(), 4, "{kind:?}: still composing");
+        f.commit("日本");
+        assert_eq!(f.value(), calm.value(), "{kind:?}");
+        assert_eq!(*f.seen.borrow(), *calm.seen.borrow(), "{kind:?}");
     }
 }
 

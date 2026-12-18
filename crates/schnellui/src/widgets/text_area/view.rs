@@ -1685,8 +1685,16 @@ pub(crate) fn reemit_moved_areas(
             Some(b) if !b.rect.is_empty() => b.rect,
             _ => continue,
         };
-        let last = runtime.with(|rt| rt.borrow().areas.get(id).and_then(|st| st.last_rect));
-        if last == Some(rect) {
+        // Layout may have measured a wrapping area at widths it did not end
+        // at. Its box is unchanged, but the line table now holds shapes and
+        // rows for one of those widths, and the caret, the reveal and pointer
+        // hits read that table. Shape it again for the box it has.
+        let (last, reshaped) = runtime.with(|rt| {
+            rt.borrow().areas.get(id).map_or((None, false), |st| {
+                (st.last_rect, st.cache.rows_stale || st.cache.shape_dirty)
+            })
+        });
+        if last == Some(rect) && !reshaped {
             continue; // box unchanged ⇒ paint already anchored there
         }
         emit_text_area_paint(runtime, scene, shaper, atlas, id);

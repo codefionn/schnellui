@@ -674,3 +674,76 @@ mod decorations_after_a_tiny_resize {
         );
     }
 }
+
+/// A resize moves an open menu so the pointer rests on the row the keys
+/// hold. That row wears the hover wash under its ring already and takes no
+/// hover of its own, which the hover oracle must not count as hover left
+/// behind.
+#[test]
+fn the_keyboard_row_of_a_menu_under_a_resting_pointer_is_not_left_hover() {
+    use schnellui_fuzz::components::{self, Mount};
+    use schnellui_fuzz::ops::Op;
+    use schnellui_fuzz::{oracle, serial, HostKey, PointerButton, THEMES};
+
+    let _serial = serial();
+    let mount = Mount {
+        theme: THEMES[0],
+        size: (360, 240),
+        scale: 1.0,
+        animate: false,
+    };
+    let click = |n, corner, button, count| Op::Click {
+        n,
+        corner,
+        button,
+        count,
+    };
+    let ops = [
+        Op::Resize(0.876, 0.2),
+        click(0, false, PointerButton::Left, 2),
+        click(0, true, PointerButton::Right, 1),
+        click(70, true, PointerButton::Right, 1),
+        Op::Key(HostKey::Up, false),
+        Op::Aim {
+            n: 236,
+            corner: false,
+        },
+        Op::Resize(0.911, 1.043),
+    ];
+    assert_eq!(
+        oracle::twin(&components::named("text_area"), mount, &ops),
+        Ok(())
+    );
+}
+
+/// In a window too small to hold a tour's callout beside its target, the
+/// callout lies over the target. The pointer then hits the callout, which the
+/// hit oracle must count as a layer covering the control, not as a miss.
+#[test]
+fn a_callout_laid_over_its_target_covers_it() {
+    use schnellui_fuzz::components::{self, Mount};
+    use schnellui_fuzz::ops::Op;
+    use schnellui_fuzz::{oracle, serial, PointerButton, THEMES};
+
+    let _serial = serial();
+    let mount = Mount {
+        theme: THEMES[4],
+        size: (520, 340),
+        scale: 1.0,
+        animate: false,
+    };
+    let ops = [
+        Op::Resize(0.2, 0.495),
+        Op::Press(PointerButton::Left),
+        Op::Click {
+            n: 5,
+            corner: true,
+            button: PointerButton::Left,
+            count: 2,
+        },
+    ];
+    assert_eq!(
+        oracle::history(&components::named("tour"), mount, &ops),
+        Ok(())
+    );
+}

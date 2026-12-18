@@ -617,3 +617,192 @@ fn arrows_walk_the_buttons_of_a_list() {
     assert!(app.dispatch_key(UiKey::Up { shift: false }));
     assert_eq!(app.focused_widget(), Some(first), "Up goes back");
 }
+
+/// A wrapping text area whose top a scroll cut off, focused by Tab right after
+/// a relayout that leaves its box as it was (a window resized to its own size,
+/// a scale factor that did not change). The reveal waits for that layout and
+/// must find the caret row where it would without the wait. On the way, layout
+/// measured the area with and without the scrollbar's gutter and left its row
+/// table describing the other width.
+#[test]
+fn a_wrapped_area_focused_before_a_same_size_relayout_reveals_its_caret_row() {
+    use schnellui::widgets::{Pad, Text, WrapMode};
+
+    let mount = || {
+        let mut page = Column::new()
+            .gap(8.0)
+            .child(Text::new("Notes"))
+            .child(
+                TextArea::new("a first line\nand a second")
+                    .rows(2)
+                    .wrap(WrapMode::Word),
+            )
+            .child(Button::new("Save"));
+        for tag in ["red", "green", "blue", "gold"] {
+            page = page.child(Button::new(format!("Tag {tag}")));
+        }
+        let mut app = App::mount_with_size(
+            Column::new()
+                .fill()
+                .child(
+                    Scroll::new()
+                        .fill()
+                        .scrollbar(true)
+                        .child(Pad::all(12.0).child(page)),
+                )
+                .child(Pad::all(6.0).child(Text::new("Footer"))),
+            300,
+            200,
+        );
+        app.frame();
+        // Nothing focused: Down scrolls the page.
+        assert!(app.dispatch_key(UiKey::Down { shift: false }));
+        app
+    };
+    let mut drawn = mount();
+    drawn.frame();
+    drawn.resize(300.0, 200.0);
+    drawn.frame();
+    assert!(drawn.dispatch_key(UiKey::Tab { shift: false }));
+    drawn.frame();
+
+    let mut waiting = mount();
+    waiting.resize(300.0, 200.0);
+    assert!(waiting.dispatch_key(UiKey::Tab { shift: false }));
+    waiting.frame();
+
+    let area = waiting.find_widget(Role::MultilineTextInput, None).unwrap();
+    assert_eq!(waiting.focused_widget(), Some(area));
+    assert_eq!(
+        offset(&waiting, scroll_of(&waiting)),
+        offset(&drawn, scroll_of(&drawn)),
+        "the reveal read a stale row table"
+    );
+}
+
+/// The window shrinks and Page Down arrives before the next frame. The page
+/// is the viewport the window has now, not the one it had: the same as when
+/// a frame came between them.
+#[test]
+fn page_down_right_after_a_resize_pages_by_the_new_viewport() {
+    let mount = || {
+        let mut app = App::mount_with_size(Scroll::new().fill().child(buttons(20)), 320, 220);
+        app.frame();
+        app
+    };
+    let mut drawn = mount();
+    drawn.resize(320.0, 90.0);
+    drawn.frame();
+    assert!(drawn.dispatch_key(UiKey::PageDown));
+    drawn.frame();
+
+    let mut waiting = mount();
+    waiting.resize(320.0, 90.0);
+    assert!(waiting.dispatch_key(UiKey::PageDown));
+    waiting.frame();
+
+    assert!(offset(&drawn, scroll_of(&drawn)) < 90.0);
+    assert_eq!(
+        offset(&waiting, scroll_of(&waiting)),
+        offset(&drawn, scroll_of(&drawn)),
+        "Page Down paged by the viewport of the last frame"
+    );
+}
+
+/// An input-method commit lands in a text area and queues a reveal of its
+/// caret for the next frame; an assistive scroll action arrives before that
+/// frame. The action scrolls from where the reveal puts the viewport, as it
+/// does when a frame comes between them, and the reveal does not take the
+/// scroll back afterwards.
+#[test]
+fn an_accesskit_scroll_after_an_edit_is_not_taken_back_by_its_reveal() {
+    use crate::RawImeEvent;
+    use schnellui::widgets::{Pad, Text, WrapMode};
+
+    let mount = || {
+        let mut page = Column::new()
+            .gap(8.0)
+            .child(Text::new("Notes"))
+            .child(
+                TextArea::new("a first line\nand a second")
+                    .rows(2)
+                    .wrap(WrapMode::Word),
+            )
+            .child(Button::new("Save"));
+        for tag in ["red", "green", "blue", "gold"] {
+            page = page.child(Button::new(format!("Tag {tag}")));
+        }
+        let mut app = App::mount_with_size(
+            Column::new()
+                .fill()
+                .child(
+                    Scroll::new()
+                        .fill()
+                        .scrollbar(true)
+                        .child(Pad::all(12.0).child(page)),
+                )
+                .child(Pad::all(6.0).child(Text::new("Footer"))),
+            300,
+            200,
+        );
+        app.frame();
+        assert!(app.dispatch_key(UiKey::Down { shift: false }));
+        app.frame();
+        assert!(app.dispatch_key(UiKey::Tab { shift: false }));
+        app.frame();
+        app
+    };
+    let scroll_down = |app: &mut App| {
+        let request = accesskit_action::ActionRequest {
+            action: accesskit_action::Action::ScrollDown,
+            target_tree: accesskit_reexport::TreeId::ROOT,
+            target_node: schnellui::a11y::to_access_id(scroll_of(app)),
+            data: None,
+        };
+        app.dispatch_action(&request)
+    };
+
+    let mut drawn = mount();
+    drawn.dispatch_ime(RawImeEvent::Commit("仮名".into()));
+    drawn.frame();
+    assert!(scroll_down(&mut drawn));
+    drawn.frame();
+
+    let mut waiting = mount();
+    waiting.dispatch_ime(RawImeEvent::Commit("仮名".into()));
+    assert!(scroll_down(&mut waiting));
+    waiting.frame();
+
+    assert_eq!(
+        offset(&waiting, scroll_of(&waiting)),
+        offset(&drawn, scroll_of(&drawn)),
+        "the edit's reveal took the scroll back"
+    );
+}
+
+/// A page scrolled to its end, then the window shrinks and a wheel notch
+/// arrives before the next frame. The wheel moves the viewport the window
+/// has now and stops at its end, the same as when a frame came between them.
+#[test]
+fn a_wheel_right_after_a_resize_stops_at_the_new_end() {
+    use crate::windowed::headless::{HeadlessHost, HostKey};
+
+    let run = |batched: bool| {
+        let mut host = HeadlessHost::new(App::mount_with_size(
+            Scroll::new().fill().child(buttons(20)),
+            300,
+            220,
+        ));
+        host.frame();
+        host.pointer_move(schnellui::scene::Point { x: 4.0, y: 4.0 });
+        host.key(&HostKey::Tab, false, false);
+        host.key(&HostKey::End, false, false);
+        host.set_batching(batched);
+        host.resize(60.0, 44.0);
+        host.wheel(1.0);
+        host.set_batching(false);
+        let app = host.app();
+        offset(app, scroll_of(app))
+    };
+    assert_eq!(run(true), run(false), "the wheel read the last frame's end");
+}

@@ -1465,8 +1465,10 @@ impl WindowedApp {
 
     pub(super) fn on_mouse_wheel(&mut self, delta: MouseScrollDelta) -> EventTail {
         // A reveal an edit queued for the next frame runs first, or it would
-        // run after this wheel and scroll back.
-        self.app.settle_pending_reveal();
+        // run after this wheel and scroll back. A resize or a rebuild not laid
+        // out yet is laid out first, so the wheel finds the viewport where it
+        // is and stops at the end it has now.
+        self.app.settle_before_scroll();
         let mut tail = EventTail::Normal;
         let scale = self.app.scale();
         let p = self.cursor_logical();
@@ -1592,6 +1594,11 @@ impl WindowedApp {
             self.glyph_atlas_id = self.app.atlas.id();
         }
         let _ = self.app.settle_frame();
+        // The rebuilt app knows no pointer yet, and the cursor's logical
+        // position moved with the scale: hover goes to what is under it now,
+        // or the next layout change has no resting pointer to refresh.
+        let pointer = self.resting_pointer();
+        let _ = self.app.update_pointer_proximity(pointer);
         self.accessibility_full_update_pending = true;
         if let Some(w) = &self.window {
             w.request_redraw();

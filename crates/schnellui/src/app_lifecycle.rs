@@ -371,9 +371,17 @@ impl App {
             return;
         }
         let anchor = schnellui::widgets::open_context_menu_anchor(&self.widgets);
+        let opener = schnellui::widgets::context_menu_opener(&self.widgets);
+        let row = self.focused_context_menu_row_index();
         let _ = schnellui::widgets::dismiss_context_menu(&self.widgets, &mut self.scene);
         if let (Some(source), Some((_, anchor, can_paste))) = (counterpart, anchor) {
-            self.reopen_context_menu = Some((source, anchor, can_paste));
+            self.reopen_context_menu = Some(ReopenMenu {
+                source,
+                anchor,
+                can_paste,
+                opener,
+                row,
+            });
         }
     }
 
@@ -855,13 +863,16 @@ impl App {
                 && self.scene.layout_epoch() != self.layout_consumed_epoch)
     }
 
-    /// Runs the frame passes now when a reveal waits for layout (an edit that
-    /// resized a text area). A key or a wheel that lands before the next
-    /// frame then scrolls from where the reveal puts the viewport, as it does
-    /// when a frame comes between them; otherwise the reveal runs after it
-    /// and takes the scroll back.
-    pub(crate) fn settle_pending_reveal(&mut self) {
-        if schnellui::widgets::pending_reveal(&self.widgets).is_some() {
+    /// Runs the frame passes now when a scroll by wheel, keys or an
+    /// accessibility action would read what the last frame left. A reveal
+    /// waiting for layout (an edit that resized a text area) runs first, so the
+    /// scroll moves from where it puts the viewport, as it does when a frame
+    /// comes between them; otherwise the reveal runs after it and takes the
+    /// scroll back. Geometry a resize or a rebuild changed is laid out, so the
+    /// scroll finds the viewport where it is, pages by its height and stops
+    /// at the end it has now.
+    pub(crate) fn settle_before_scroll(&mut self) {
+        if self.layout_pending() || schnellui::widgets::pending_reveal(&self.widgets).is_some() {
             let _ = self.settle_frame();
         }
     }
@@ -1107,10 +1118,8 @@ impl App {
                 }
             }
         }
-        if let Some((source, anchor, can_paste)) =
-            self.reopen_context_menu.take_if(|_| self.laid_out)
-        {
-            let _ = self.open_context_menu_anchored(source, anchor, can_paste);
+        if let Some(menu) = self.reopen_context_menu.take_if(|_| self.laid_out) {
+            self.reopen_menu(menu);
         }
         if let Some(point) = self.redrive_content_drag.take_if(|_| self.laid_out) {
             let _ = self.update_drag(point);

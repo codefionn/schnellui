@@ -709,11 +709,10 @@ pub struct App {
     active_theme: Theme,
     theme_transition_duration: Duration,
     theme_transition: Option<ActiveThemeTransition>,
-    /// A context menu that was open on a control when the tree was rebuilt:
-    /// its source's counterpart, the rect it hangs from and whether it offered Paste. The
-    /// menu places itself on laid-out geometry, so it reopens after the
+    /// A context menu that was open on a control when the tree was rebuilt.
+    /// The menu places itself on laid-out geometry, so it reopens after the
     /// replacement's first layout.
-    reopen_context_menu: Option<(scene::WidgetId, scene::Rect, bool)>,
+    reopen_context_menu: Option<ReopenMenu>,
     /// The window changed size under an open context menu: the next laid-out
     /// frame places the menu again inside the new window.
     refit_context_menu: bool,
@@ -791,6 +790,21 @@ struct DialogGeometry {
     anchor: Option<Point>,
     width: Option<f32>,
     height: Option<f32>,
+}
+
+/// A context menu to open again after a rebuild, as it was.
+#[derive(Clone, Copy, Debug)]
+struct ReopenMenu {
+    /// The counterpart of the control it opened from.
+    source: WidgetId,
+    /// The rect it hangs from, in window coordinates.
+    anchor: scene::Rect,
+    /// Whether it offered Paste.
+    can_paste: bool,
+    /// The counterpart of the control focus goes back to when it closes.
+    opener: Option<WidgetId>,
+    /// The enabled row that held focus, counted from the top.
+    row: Option<usize>,
 }
 
 /// A modal dialog panel and the control focused when it opened.

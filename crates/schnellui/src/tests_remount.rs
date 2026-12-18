@@ -1028,6 +1028,69 @@ fn an_open_context_menu_survives_a_rebuild_that_keeps_its_source() {
     assert_eq!(said.get(), 1, "the carried menu's row still acts");
 }
 
+/// Walk an open menu from the keyboard, then let a theme switch rebuild the
+/// tree. The keyboard stays on the same row, and closing the menu still
+/// hands focus back to the field it opened from.
+#[test]
+fn a_menu_row_keeps_focus_across_a_theme_rebuild() {
+    use schnellui::widgets::{Column, ContextMenu, ContextMenuItem, TextInput};
+
+    let view = || {
+        Column::new().child(
+            TextInput::new("note").label("Note").context_menu(
+                ContextMenu::new()
+                    .item(ContextMenuItem::new("Shout").on_select(|| {}))
+                    .item(ContextMenuItem::new("Whisper").on_select(|| {})),
+            ),
+        )
+    };
+    let mut app =
+        App::mount_themed_with_size_scaled(ThemeMode::Fixed(theme::LIGHT), view, 300, 200, 1.0);
+    app.frame();
+    let field = app.find_widget(Role::TextInput, Some("Note")).unwrap();
+    app.focus(Some(field));
+    let r = app.scene().layout(field).unwrap().rect;
+    assert!(app.open_context_menu(
+        field,
+        schnellui::scene::Point {
+            x: r.x + 10.0,
+            y: r.y + 5.0,
+        },
+        false,
+    ));
+    app.frame();
+    app.dispatch_key(UiKey::End {
+        shift: false,
+        ctrl: false,
+    });
+    app.frame();
+    let whisper = app.find_widget(Role::MenuItem, Some("Whisper")).unwrap();
+    assert_eq!(app.focused_widget(), Some(whisper));
+
+    assert!(app.set_theme(theme::DARK));
+    app.frame();
+    assert!(
+        app.context_menu_is_open(),
+        "a theme rebuild closed the menu"
+    );
+    let whisper = app.find_widget(Role::MenuItem, Some("Whisper")).unwrap();
+    assert_eq!(
+        app.focused_widget(),
+        Some(whisper),
+        "the keyboard left its row"
+    );
+
+    app.dispatch_key(UiKey::Escape);
+    app.frame();
+    assert!(!app.context_menu_is_open());
+    let field = app.find_widget(Role::TextInput, Some("Note")).unwrap();
+    assert_eq!(
+        app.focused_widget(),
+        Some(field),
+        "closing the menu lost the field"
+    );
+}
+
 /// Press a dialog's title, drag it a little, switch the theme (instant, or
 /// a fade frame rebuilding the tree), and keep dragging. The dialog follows
 /// the pointer all the way, as it does when no rebuild lands mid-drag.

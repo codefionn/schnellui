@@ -623,6 +623,10 @@ pub fn pinned(app: &App, op: &Op) -> Option<Op> {
                 ctrl,
             }
         }
+        Op::AimBar { n, part } => {
+            let p = bar_point(app, n, part)?;
+            Op::Wander(p.x / size.width, p.y / size.height)
+        }
         Op::DragFrom {
             n,
             corner,
@@ -640,6 +644,28 @@ pub fn pinned(app: &App, op: &Op) -> Option<Op> {
         }
         ref other => other.clone(),
     })
+}
+
+/// The point on the thumb or track of the `n`th native scrollbar on screen
+/// (wrapping) that `part` names. A part the thumb leaves no room for falls
+/// back to the thumb.
+fn bar_point(app: &App, n: u8, part: BarPart) -> Option<Point> {
+    let bars = scrollbars(app);
+    if bars.is_empty() {
+        return None;
+    }
+    let bar = bars[n as usize % bars.len()];
+    let (track, thumb) = (bar.track, bar.thumb);
+    let x = track.x + track.width / 2.0;
+    let y = match part {
+        BarPart::Thumb => thumb.y + thumb.height / 2.0,
+        BarPart::Above if thumb.y > track.y + 2.0 => (track.y + thumb.y) / 2.0,
+        BarPart::Below if thumb.bottom() < track.bottom() - 2.0 => {
+            (thumb.bottom() + track.bottom()) / 2.0
+        }
+        _ => thumb.y + thumb.height / 2.0,
+    };
+    Some(Point { x, y })
 }
 
 /// Moves to `p` and clicks `count` times there, all inside one display frame.
@@ -778,22 +804,9 @@ pub fn apply(host: &mut HeadlessHost, op: &Op, mounted: (u32, u32), plain: bool)
             );
         }
         Op::AimBar { n, part } => {
-            let bars = scrollbars(host.app());
-            if bars.is_empty() {
-                return;
+            if let Some(p) = bar_point(host.app(), *n, *part) {
+                host.pointer_move(p);
             }
-            let bar = bars[*n as usize % bars.len()];
-            let (track, thumb) = (bar.track, bar.thumb);
-            let x = track.x + track.width / 2.0;
-            let y = match part {
-                BarPart::Thumb => thumb.y + thumb.height / 2.0,
-                BarPart::Above if thumb.y > track.y + 2.0 => (track.y + thumb.y) / 2.0,
-                BarPart::Below if thumb.bottom() < track.bottom() - 2.0 => {
-                    (thumb.bottom() + track.bottom()) / 2.0
-                }
-                _ => thumb.y + thumb.height / 2.0,
-            };
-            host.pointer_move(Point { x, y });
         }
         Op::DragBar { n, to, drift } => {
             let bars = scrollbars(host.app());

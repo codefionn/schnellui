@@ -603,6 +603,7 @@ pub fn animation(component: &Component, mount: Mount, ops: &[Op]) -> Result<(), 
                     continue
                 }
                 Op::Aim { .. }
+                | Op::AimBar { .. }
                 | Op::Click { .. }
                 | Op::ModClick { .. }
                 | Op::AimAny { .. }

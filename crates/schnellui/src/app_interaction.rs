@@ -667,7 +667,9 @@ impl App {
         // viewport scrolls itself; otherwise the viewport enclosing the focused
         // widget, else the first viewport in the tree. A reveal an edit queued
         // for the next frame runs first, or it would scroll back after this.
-        self.settle_pending_reveal();
+        // A page is the viewport's height in the window as it is now, so a
+        // resize or a rebuild that has not been laid out yet is laid out first.
+        self.settle_before_scroll();
         let target = if focused_kind == Some(WidgetKind::Scroll) {
             focused
         } else {
@@ -1174,6 +1176,30 @@ impl App {
         schnellui::widgets::set_context_menu_opener(&self.widgets, opener);
         let rows = schnellui::widgets::context_menu_enabled_rows(&self.widgets, &self.scene);
         rows.first().is_some_and(|&row| self.focus(Some(row)))
+    }
+
+    /// Where the open menu's focused row sits among its enabled rows, if a
+    /// row holds focus.
+    pub(crate) fn focused_context_menu_row_index(&self) -> Option<usize> {
+        let row = self.focused_context_menu_row()?;
+        schnellui::widgets::context_menu_enabled_rows(&self.widgets, &self.scene)
+            .iter()
+            .position(|&id| id == row)
+    }
+
+    /// Opens a menu a rebuild closed, as it was: on the source's counterpart,
+    /// returning focus to the same control, with the keyboard on the same row.
+    pub(crate) fn reopen_menu(&mut self, menu: ReopenMenu) {
+        if !self.open_context_menu_anchored(menu.source, menu.anchor, menu.can_paste) {
+            return;
+        }
+        if let Some(opener) = menu.opener.filter(|&id| self.scene.node(id).is_some()) {
+            schnellui::widgets::set_context_menu_opener(&self.widgets, opener);
+        }
+        let rows = schnellui::widgets::context_menu_enabled_rows(&self.widgets, &self.scene);
+        if let Some(&row) = menu.row.and_then(|i| rows.get(i)) {
+            let _ = self.focus(Some(row));
+        }
     }
 
     /// The open menu row that holds focus, if any.

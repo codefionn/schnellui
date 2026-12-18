@@ -114,10 +114,17 @@ pub fn hits_follow_paint(app: &App) -> Result<(), String> {
     }
     let scene = app.scene();
     // Floating layers (a context menu, a dialog, a popup) cover what is under
-    // them: the pointer then hits the layer.
+    // them: the pointer then hits the layer. So does a tour's callout, which
+    // a window too small to hold it beside its target lays over the target.
     let layers: Vec<WidgetId> = scene
         .preorder()
-        .filter(|id| scene.is_overlay(*id) && scene.is_visible(*id))
+        .filter(|id| {
+            (scene.is_overlay(*id)
+                || scene
+                    .node(*id)
+                    .is_some_and(|n| n.kind == WidgetKind::SpotlightCallout))
+                && scene.is_visible(*id)
+        })
         .collect();
     for id in actionable(app) {
         // A viewport is a container: the pointer hits what is inside it.

@@ -180,6 +180,11 @@ impl App {
         });
 
         let previous_menu = schnellui::widgets::open_context_menu_anchor(&previous.widgets);
+        // The menu's rows are not part of the view, so focus on one of them
+        // has no counterpart. Keep where it was and where it goes back to.
+        let previous_menu_opener =
+            previous_menu.and_then(|_| schnellui::widgets::context_menu_opener(&previous.widgets));
+        let previous_menu_row = previous.focused_context_menu_row_index();
         let mut stateful_nodes = Vec::new();
         let mut authored_candidates: Vec<WidgetId> = Vec::new();
         let mut has_dialogs = false;
@@ -244,6 +249,7 @@ impl App {
                 .iter()
                 .copied()
                 .chain(modal_ids)
+                .chain(previous_menu_opener)
                 .chain(previous_nav_start.map(|start| start.widget))
                 .chain(previous_reveal),
         );
@@ -298,6 +304,19 @@ impl App {
                 ring_visible
             };
             Some(RemountFocus {
+                target,
+                ring_visible,
+            })
+        });
+
+        // Focus on a row of an open menu waits on the menu's opener until the
+        // menu opens again and puts it back on the same row. A menu that does
+        // not open again closed, and focus stays where closing it sends it.
+        let restored = restored.or_else(|| {
+            let (_, ring_visible) = previous_focus?;
+            previous_menu_row?;
+            let target = counterparts.get(previous_menu_opener?)?;
+            takes_focus(&self.scene, target).then_some(RemountFocus {
                 target,
                 ring_visible,
             })
@@ -431,7 +450,13 @@ impl App {
         // open where it was. Otherwise a theme fade or a background remount
         // would close it under the pointer a frame after it opened.
         self.reopen_context_menu = previous_menu.and_then(|(source, anchor, can_paste)| {
-            Some((counterparts.get(source)?, anchor, can_paste))
+            Some(ReopenMenu {
+                source: counterparts.get(source)?,
+                anchor,
+                can_paste,
+                opener: previous_menu_opener.and_then(|id| counterparts.get(id)),
+                row: previous_menu_row,
+            })
         });
         // A scrollbar thumb held across the rebuild stays held on the
         // counterpart of its viewport.

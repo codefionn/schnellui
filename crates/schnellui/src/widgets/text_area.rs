@@ -615,6 +615,18 @@ impl AreaState {
         true
     }
 
+    /// Ends the composition and hands it back, so a rebuild can show it again
+    /// over the replacement: the real value and selection come back here.
+    fn take_preedit(&mut self) -> Option<Preedit> {
+        let c = self.compose.as_ref()?;
+        let preedit = Preedit {
+            text: self.value[c.lo..c.lo + c.len].to_owned(),
+            cursor: c.cursor,
+        };
+        self.clear_preedit();
+        Some(preedit)
+    }
+
     /// Ends the composition: the real value and selection come back. `false`
     /// when none showed.
     pub(crate) fn clear_preedit(&mut self) -> bool {
@@ -1090,7 +1102,7 @@ pub(crate) fn inherit_area_selection(
             let Some(prev) = prev_rt.areas.get_mut(previous_id) else {
                 return false;
             };
-            prev.clear_preedit();
+            let preedit = prev.take_preedit();
             runtime.with(|rt| {
                 let mut rt = rt.borrow_mut();
                 let Some(curr) = rt.areas.get_mut(id) else {
@@ -1111,15 +1123,20 @@ pub(crate) fn inherit_area_selection(
                 if !prev.history.is_empty() {
                     curr.history = std::mem::take(&mut prev.history);
                 }
+                if let Some(preedit) = &preedit {
+                    curr.set_preedit(preedit);
+                }
                 true
             })
         });
     }
     let previous = previous_runtime.with(|rt| {
         rt.borrow_mut().areas.get_mut(previous_id).map(|state| {
-            // The replacement tree starts without a composition.
-            state.clear_preedit();
+            // The composition is set aside and shown again over the
+            // replacement's restored selection.
+            let preedit = state.take_preedit();
             (
+                preedit,
                 state.value.clone(),
                 state.caret,
                 state.anchor,
@@ -1131,7 +1148,9 @@ pub(crate) fn inherit_area_selection(
             )
         })
     });
-    let Some((value, caret, anchor, secondary, size_px, scale, goal_x, history)) = previous else {
+    let Some((preedit, value, caret, anchor, secondary, size_px, scale, goal_x, history)) =
+        previous
+    else {
         return false;
     };
     runtime.with(|rt| {
@@ -1156,6 +1175,9 @@ pub(crate) fn inherit_area_selection(
         // visit finds the history already taken.
         if !history.is_empty() {
             state.history = history;
+        }
+        if let Some(preedit) = &preedit {
+            state.set_preedit(preedit);
         }
         true
     })

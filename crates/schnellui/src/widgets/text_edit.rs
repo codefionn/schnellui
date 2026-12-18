@@ -230,6 +230,11 @@ pub(crate) fn copy_edit_selection(curr: &mut EditState, prev: &mut EditState) ->
     if !prev.history.is_empty() {
         curr.history = std::mem::take(&mut prev.history);
     }
+    // An input method that was composing goes on composing: it does not know
+    // the tree was rebuilt, and its next event continues this composition.
+    if prev.preedit.is_some() {
+        curr.preedit = prev.preedit.take();
+    }
     true
 }
 
@@ -271,6 +276,7 @@ pub(crate) fn inherit_edit_selection(
                 state.label_progress,
                 state.scroll_x,
                 std::mem::take(&mut state.history),
+                state.preedit.take(),
             )
         })
     });
@@ -284,6 +290,7 @@ pub(crate) fn inherit_edit_selection(
         label_progress,
         scroll_x,
         history,
+        preedit,
     )) = previous
     else {
         return false;
@@ -312,6 +319,9 @@ pub(crate) fn inherit_edit_selection(
         // visit finds the history already taken.
         if !history.is_empty() {
             state.history = history;
+        }
+        if preedit.is_some() {
+            state.preedit = preedit;
         }
         true
     })
