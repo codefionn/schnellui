@@ -387,6 +387,26 @@ fn a_preedit_wraps_a_text_area_row_at_the_right_edge() {
     assert!(shrunk < grown, "the box shrinks back");
 }
 
+/// Focus leaving a text area ends its composition, and the box takes the
+/// height of the real text again, as it does when the input method clears
+/// the composition itself.
+#[test]
+fn blur_gives_a_text_area_the_height_of_its_real_text_back() {
+    let text = "こんにちは世界のみなさん";
+    let mut f = rig_in(Kind::Wrapped, "word word word", 190, DEFAULT_THEME);
+    let before = f.app.scene().layout(f.id).unwrap().rect.height;
+    f.preedit(text, Some((text.len(), text.len())));
+    assert!(f.app.scene().layout(f.id).unwrap().rect.height > before);
+    f.app.focus(None);
+    f.app.frame();
+    assert_eq!(f.value(), "word word word");
+    assert_eq!(
+        f.app.scene().layout(f.id).unwrap().rect.height,
+        before,
+        "the box keeps the composition's rows"
+    );
+}
+
 fn layered_theme() -> Theme {
     let style = |r: u8| InteractionStyle {
         background: Some(Color::rgba(r, 40, 90, 0x50)),

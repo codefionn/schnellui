@@ -626,35 +626,8 @@ fn arrows_walk_the_buttons_of_a_list() {
 /// table describing the other width.
 #[test]
 fn a_wrapped_area_focused_before_a_same_size_relayout_reveals_its_caret_row() {
-    use schnellui::widgets::{Pad, Text, WrapMode};
-
     let mount = || {
-        let mut page = Column::new()
-            .gap(8.0)
-            .child(Text::new("Notes"))
-            .child(
-                TextArea::new("a first line\nand a second")
-                    .rows(2)
-                    .wrap(WrapMode::Word),
-            )
-            .child(Button::new("Save"));
-        for tag in ["red", "green", "blue", "gold"] {
-            page = page.child(Button::new(format!("Tag {tag}")));
-        }
-        let mut app = App::mount_with_size(
-            Column::new()
-                .fill()
-                .child(
-                    Scroll::new()
-                        .fill()
-                        .scrollbar(true)
-                        .child(Pad::all(12.0).child(page)),
-                )
-                .child(Pad::all(6.0).child(Text::new("Footer"))),
-            300,
-            200,
-        );
-        app.frame();
+        let mut app = notes_page();
         // Nothing focused: Down scrolls the page.
         assert!(app.dispatch_key(UiKey::Down { shift: false }));
         app
@@ -709,6 +682,39 @@ fn page_down_right_after_a_resize_pages_by_the_new_viewport() {
     );
 }
 
+/// A short scrolling page with a two-row wrapping text area, laid out once.
+fn notes_page() -> App {
+    use schnellui::widgets::{Pad, Text, WrapMode};
+
+    let mut page = Column::new()
+        .gap(8.0)
+        .child(Text::new("Notes"))
+        .child(
+            TextArea::new("a first line\nand a second")
+                .rows(2)
+                .wrap(WrapMode::Word),
+        )
+        .child(Button::new("Save"));
+    for tag in ["red", "green", "blue", "gold"] {
+        page = page.child(Button::new(format!("Tag {tag}")));
+    }
+    let mut app = App::mount_with_size(
+        Column::new()
+            .fill()
+            .child(
+                Scroll::new()
+                    .fill()
+                    .scrollbar(true)
+                    .child(Pad::all(12.0).child(page)),
+            )
+            .child(Pad::all(6.0).child(Text::new("Footer"))),
+        300,
+        200,
+    );
+    app.frame();
+    app
+}
+
 /// An input-method commit lands in a text area and queues a reveal of its
 /// caret for the next frame; an assistive scroll action arrives before that
 /// frame. The action scrolls from where the reveal puts the viewport, as it
@@ -717,35 +723,9 @@ fn page_down_right_after_a_resize_pages_by_the_new_viewport() {
 #[test]
 fn an_accesskit_scroll_after_an_edit_is_not_taken_back_by_its_reveal() {
     use crate::RawImeEvent;
-    use schnellui::widgets::{Pad, Text, WrapMode};
 
     let mount = || {
-        let mut page = Column::new()
-            .gap(8.0)
-            .child(Text::new("Notes"))
-            .child(
-                TextArea::new("a first line\nand a second")
-                    .rows(2)
-                    .wrap(WrapMode::Word),
-            )
-            .child(Button::new("Save"));
-        for tag in ["red", "green", "blue", "gold"] {
-            page = page.child(Button::new(format!("Tag {tag}")));
-        }
-        let mut app = App::mount_with_size(
-            Column::new()
-                .fill()
-                .child(
-                    Scroll::new()
-                        .fill()
-                        .scrollbar(true)
-                        .child(Pad::all(12.0).child(page)),
-                )
-                .child(Pad::all(6.0).child(Text::new("Footer"))),
-            300,
-            200,
-        );
-        app.frame();
+        let mut app = notes_page();
         assert!(app.dispatch_key(UiKey::Down { shift: false }));
         app.frame();
         assert!(app.dispatch_key(UiKey::Tab { shift: false }));
@@ -805,4 +785,71 @@ fn a_wheel_right_after_a_resize_stops_at_the_new_end() {
         offset(app, scroll_of(app))
     };
     assert_eq!(run(true), run(false), "the wheel read the last frame's end");
+}
+
+/// A composition in a text area queues a reveal of its cursor for the next
+/// frame; Tab moves focus on before that frame. The reveal still shows the
+/// cursor first, as it does when a frame comes between them, and the reveal
+/// of the newly focused control does not replace it.
+#[test]
+fn tab_right_after_a_preedit_keeps_the_preedit_reveal() {
+    use crate::RawImeEvent;
+
+    let run = |framed: bool| {
+        let mut app = notes_page();
+        assert!(app.dispatch_key(UiKey::End {
+            shift: false,
+            ctrl: false,
+        }));
+        app.frame();
+        assert!(app.dispatch_key(UiKey::Tab { shift: false }));
+        app.frame();
+        app.dispatch_key(UiKey::SelectAll);
+        app.frame();
+        app.dispatch_ime(RawImeEvent::Preedit {
+            text: "k".into(),
+            cursor: Some((1, 1)),
+        });
+        if framed {
+            app.frame();
+        }
+        assert!(app.dispatch_key(UiKey::Tab { shift: false }));
+        app.frame();
+        offset(&app, scroll_of(&app))
+    };
+    assert_eq!(run(false), run(true), "the preedit's reveal was dropped");
+}
+
+/// A composition queues a reveal of its cursor for the next frame, and an
+/// assistive "scroll into view" on the viewport arrives before that frame.
+/// The composition's reveal runs first, as it does when a frame comes between
+/// them, rather than giving way to the one the action asks for.
+#[test]
+fn an_accesskit_scroll_into_view_right_after_a_preedit_keeps_its_reveal() {
+    use crate::RawImeEvent;
+
+    let run = |framed: bool| {
+        let mut app = notes_page();
+        assert!(app.dispatch_key(UiKey::Tab { shift: false }));
+        app.frame();
+        app.dispatch_key(UiKey::PageDown);
+        app.frame();
+        app.dispatch_ime(RawImeEvent::Preedit {
+            text: "k".into(),
+            cursor: Some((1, 1)),
+        });
+        if framed {
+            app.frame();
+        }
+        let request = accesskit_action::ActionRequest {
+            action: accesskit_action::Action::ScrollIntoView,
+            target_tree: accesskit_reexport::TreeId::ROOT,
+            target_node: schnellui::a11y::to_access_id(scroll_of(&app)),
+            data: None,
+        };
+        app.dispatch_action(&request);
+        app.frame();
+        offset(&app, scroll_of(&app))
+    };
+    assert_eq!(run(false), run(true), "the preedit's reveal was dropped");
 }

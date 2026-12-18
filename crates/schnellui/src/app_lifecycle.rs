@@ -881,6 +881,13 @@ impl App {
     /// The native host uses this narrow seam to publish AccessKit changes and
     /// present pixels before retiring the frame; headless callers use [`App::frame`].
     pub(crate) fn settle_frame(&mut self) -> bool {
+        let outer = std::mem::replace(&mut self.settling, true);
+        let changed = self.settle_frame_passes();
+        self.settling = outer;
+        changed
+    }
+
+    fn settle_frame_passes(&mut self) -> bool {
         use schnellui::widgets::FrameActivity;
 
         let mut layout_changed = false;

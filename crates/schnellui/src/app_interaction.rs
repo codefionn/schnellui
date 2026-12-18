@@ -18,6 +18,15 @@ impl App {
     /// (see `App::replace_subtree_boxed`). A context menu has no such callback
     /// and is dismissed either way.
     fn focus_with(&mut self, target: Option<scene::WidgetId>, dismiss_dropdowns: bool) -> bool {
+        // An edit or a focus before this one may still wait for layout to show
+        // its control. It shows it first, as it does when a frame comes
+        // between them, rather than giving way to the reveal this focus asks
+        // for, and before leaving the control takes back its composition.
+        if !self.settling
+            && schnellui::widgets::pending_reveal(&self.widgets).is_some_and(|p| Some(p) != target)
+        {
+            let _ = self.settle_frame();
+        }
         self.keyboard_modality = true;
         let previous = self.focused_input_semantics();
         let dismissed = dismiss_dropdowns

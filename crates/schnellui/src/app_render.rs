@@ -278,7 +278,12 @@ impl App {
         // keeps the click behavior.
         // A scroll action moves the viewport as a key does: from where a reveal
         // still waiting for the next frame puts it, by the window's geometry now.
-        if matches!(request.action, Action::ScrollUp | Action::ScrollDown) {
+        // A reveal it asks for would replace one still waiting, so that one
+        // runs first.
+        if matches!(
+            request.action,
+            Action::ScrollUp | Action::ScrollDown | Action::ScrollIntoView
+        ) {
             self.settle_before_scroll();
         }
         let Some(id) = schnellui::a11y::route_action(&self.scene, request) else {

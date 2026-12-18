@@ -1962,7 +1962,7 @@ fn end_area_preedit(
 
 /// Repaints an area after its composition changed, and relayouts when that
 /// changed the size the area measures.
-fn repaint_composed_area(
+pub(crate) fn repaint_composed_area(
     runtime: &crate::widgets::Runtime,
     scene: &mut Scene,
     shaper: &mut TextShaper,

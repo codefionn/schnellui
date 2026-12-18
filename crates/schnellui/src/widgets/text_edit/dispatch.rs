@@ -273,8 +273,14 @@ fn dispatch_focus_with_indicator(
         let state = scene.a11y(o).map_or(0, |a| a.state) & !StateFlags::FOCUSED.0;
         scene.set_a11y_state(o, state);
         // Focus leaving ends a composition; the repaint below shows it gone.
-        drop_preedit_state(runtime, scene, o);
-        repaint_editable(runtime, scene, shaper, atlas, o);
+        // An area grows or shrinks back to the rows of its real text.
+        if drop_preedit_state(runtime, scene, o)
+            && editable_kind(scene, o) == Some(WidgetKind::TextArea)
+        {
+            crate::widgets::text_area::repaint_composed_area(runtime, scene, shaper, atlas, o);
+        } else {
+            repaint_editable(runtime, scene, shaper, atlas, o);
+        }
         crate::widgets::remove_focus_ring(runtime, scene, o);
     }
     if let Some(n) = new {

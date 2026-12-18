@@ -713,6 +713,9 @@ pub struct App {
     /// The menu places itself on laid-out geometry, so it reopens after the
     /// replacement's first layout.
     reopen_context_menu: Option<ReopenMenu>,
+    /// Set while [`App::settle_frame`] runs, so focus that moves inside it
+    /// does not start another frame.
+    settling: bool,
     /// The window changed size under an open context menu: the next laid-out
     /// frame places the menu again inside the new window.
     refit_context_menu: bool,
