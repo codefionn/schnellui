@@ -447,6 +447,22 @@ impl App {
         let focus_before = previous_focus.and_then(|(id, _)| counterparts.get(id));
         self.note_opened_modal(focus_before, &known);
 
+        // Windows keep the stacking the user gave them: a rebuild mounts them
+        // in the order the view lists them, which would put a window raised
+        // by a press or an assistive action back behind the others. Windows
+        // the rebuild opened stay in front of the ones it kept. Restoring
+        // focus raises the window it lands in; that stands only when focus
+        // left the window it was in, as a focus key moving there would.
+        let kept: Vec<_> = previous_windows
+            .iter()
+            .rev()
+            .filter_map(|&(panel, _)| counterparts.get(panel))
+            .collect();
+        let focus_window = previous_focus
+            .and_then(|(id, _)| counterparts.get(id))
+            .and_then(|id| schnellui::widgets::dialog_window_of(&self.scene, id));
+        let restored_target = restored.as_ref().map(|focus| focus.target);
+
         if let Some(focus) = restored {
             let target = focus.target;
             self.restore_focus_after_remount(focus);
@@ -464,7 +480,27 @@ impl App {
             if moved && self.keyboard_modality {
                 schnellui::widgets::request_reveal(&self.widgets, target);
             }
-        } else if self.focused_widget().is_none() {
+        }
+        if kept.len() > 1 {
+            let opened: Vec<_> =
+                schnellui::widgets::dialogs_front_first(&self.widgets, &self.scene)
+                    .into_iter()
+                    .rev()
+                    .map(|(panel, _)| panel)
+                    .filter(|panel| !kept.contains(panel))
+                    .collect();
+            for panel in kept.into_iter().chain(opened) {
+                schnellui::widgets::foreground_dialog_for_widget(&mut self.scene, panel);
+            }
+            let moved_window = restored_target.filter(|&target| {
+                schnellui::widgets::dialog_window_of(&self.scene, target)
+                    .is_some_and(|layer| Some(layer) != focus_window)
+            });
+            if let Some(target) = moved_window {
+                schnellui::widgets::foreground_dialog_for_widget(&mut self.scene, target);
+            }
+        }
+        if restored_target.is_none() && self.focused_widget().is_none() {
             // A starting point that was already waiting survives the remount.
             let carried = previous_nav_start.and_then(|start| {
                 Some(schnellui::widgets::NavStart {

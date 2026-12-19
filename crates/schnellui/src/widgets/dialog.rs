@@ -1101,6 +1101,11 @@ fn pointer_mode_for_layer(
     None
 }
 
+/// The window layer holding `id`, if it is in a dialog.
+pub(crate) fn dialog_window_of(scene: &Scene, id: WidgetId) -> Option<WidgetId> {
+    dialog_layer_for_widget(scene, id)
+}
+
 fn dialog_layer_for_widget(scene: &Scene, id: WidgetId) -> Option<WidgetId> {
     let mut current = Some(id);
     while let Some(node_id) = current {

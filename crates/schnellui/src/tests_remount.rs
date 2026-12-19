@@ -1245,3 +1245,130 @@ fn a_word_drag_goes_on_by_words_across_a_theme_rebuild() {
     }
 }
 
+/// Two windows overlap and the one behind is raised. A theme switch rebuilds
+/// the tree, which lists the windows in their authored order; the raised one
+/// stays in front, and a window the rebuild opens goes on top of both.
+#[test]
+fn a_raised_window_stays_in_front_across_a_theme_rebuild() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use schnellui::scene::Point;
+    use schnellui::widgets::{Button, Dialog, Stack};
+
+    let third = Rc::new(Cell::new(false));
+    let open = third.clone();
+    let window = |name: &'static str, x: f32| {
+        Dialog::new(name)
+            .modeless()
+            .non_fixed()
+            .at(x, 40.0)
+            .size(220.0, 160.0)
+            .child(Button::new(name))
+    };
+    let mut app = App::mount_themed(theme::LIGHT, move || {
+        let mut stack = Stack::new()
+            .fill()
+            .child(window("Back", 20.0))
+            .child(window("Front", 120.0));
+        if open.get() {
+            stack = stack.child(window("New", 160.0));
+        }
+        stack
+    });
+    app.frame();
+    let overlap = Point { x: 200.0, y: 150.0 };
+    let window_at = |app: &App| {
+        let mut id = app.hit_test(overlap);
+        while let Some(node) = id {
+            if app.scene().node(node).unwrap().kind == WidgetKind::Dialog {
+                return app.scene().a11y(node).and_then(|a| a.name.clone());
+            }
+            id = app.scene().node(node).unwrap().parent;
+        }
+        None
+    };
+    assert_eq!(window_at(&app).as_deref(), Some("Front"));
+    let back = app.find_widget(Role::Button, Some("Back")).unwrap();
+    assert!(app.activate_window_at(Some(back)));
+    app.frame();
+    assert_eq!(window_at(&app).as_deref(), Some("Back"));
+
+    assert!(app.set_theme(theme::DARK));
+    app.frame();
+    assert_eq!(
+        window_at(&app).as_deref(),
+        Some("Back"),
+        "the raise survives"
+    );
+
+    third.set(true);
+    assert!(app.set_theme(theme::LIGHT));
+    app.frame();
+    assert_eq!(
+        window_at(&app).as_deref(),
+        Some("New"),
+        "a new window opens on top"
+    );
+}
+
+/// Focus stays in one window while an assistive action raises the other.
+/// A theme rebuild restores the focus without raising its window again: the
+/// window the action raised stays in front.
+#[test]
+fn restoring_focus_after_a_rebuild_keeps_the_window_order() {
+    use accesskit::{Action, ActionRequest, TreeId};
+    use schnellui::a11y::to_access_id;
+    use schnellui::scene::Point;
+    use schnellui::widgets::{Button, Dialog, Stack};
+
+    let window = |name: &'static str, x: f32| {
+        Dialog::new(name)
+            .modeless()
+            .non_fixed()
+            .at(x, 40.0)
+            .size(220.0, 160.0)
+            .child(Button::new(name))
+    };
+    let mut app = App::mount_themed(theme::LIGHT, move || {
+        Stack::new()
+            .fill()
+            .child(window("Back", 20.0))
+            .child(window("Front", 120.0))
+    });
+    app.frame();
+    let overlap = Point { x: 200.0, y: 150.0 };
+    let window_at = |app: &App| {
+        let mut id = app.hit_test(overlap);
+        while let Some(node) = id {
+            if app.scene().node(node).unwrap().kind == WidgetKind::Dialog {
+                return app.scene().a11y(node).and_then(|a| a.name.clone());
+            }
+            id = app.scene().node(node).unwrap().parent;
+        }
+        None
+    };
+    let front = app.find_widget(Role::Button, Some("Front")).unwrap();
+    app.focus(Some(front));
+    app.frame();
+    let back = app.find_widget(Role::Button, Some("Back")).unwrap();
+    let _ = app.dispatch_action(&ActionRequest {
+        action: Action::ScrollUp,
+        target_tree: TreeId::ROOT,
+        target_node: to_access_id(back),
+        data: None,
+    });
+    app.frame();
+    assert_eq!(window_at(&app).as_deref(), Some("Back"));
+    assert_eq!(app.focused_widget(), Some(front));
+
+    assert!(app.set_theme(theme::DARK));
+    app.frame();
+    let front = app.find_widget(Role::Button, Some("Front")).unwrap();
+    assert_eq!(app.focused_widget(), Some(front), "focus comes back");
+    assert_eq!(
+        window_at(&app).as_deref(),
+        Some("Back"),
+        "its window stays behind"
+    );
+}
