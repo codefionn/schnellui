@@ -556,34 +556,38 @@ pub fn set_focus_ring_visible(
 /// activating a focused control would silently drop its ring (SOUL §6.3). A no-op
 /// unless `id` is the current ring wearer.
 pub(crate) fn reapply_focus_ring(runtime: &Runtime, scene: &mut Scene, id: WidgetId) {
-    let (wearing, hovered, active) = runtime.with(|rt| {
+    let (ring, hover, active) = runtime.with(|rt| {
         let rt = rt.borrow();
         (
-            rt.ring
-                .as_ref()
-                .is_some_and(|decoration| decoration.target == id),
-            rt.hover
-                .as_ref()
-                .is_some_and(|decoration| decoration.target == id),
-            rt.active
-                .as_ref()
-                .is_some_and(|decoration| decoration.target == id),
+            rt.ring.as_ref().map(|decoration| decoration.target),
+            rt.hover.as_ref().map(|decoration| decoration.target),
+            rt.active.as_ref().map(|decoration| decoration.target),
         )
     });
-    if wearing {
-        remove_focus_ring(runtime, scene, id);
+    let hovered = hover == Some(id);
+    let pressed = active == Some(id);
+    // Hover sits under press, and press under the ring. Laying a layer again
+    // first lifts the ones above it, also when they sit on another target whose
+    // paint overlaps `id`'s (a pressed scroll view under a hovered row of it):
+    // laid on top of them, it would take their colours for the ones to put back.
+    let active = active.filter(|&target| pressed || (hovered && shares_nodes(scene, target, id)));
+    let ring = ring.filter(|&target| {
+        target == id || ((hovered || pressed) && shares_nodes(scene, target, id))
+    });
+    if let Some(target) = ring {
+        remove_focus_ring(runtime, scene, target);
     }
-    if active {
+    if active.is_some() {
         strip_active_decoration(runtime, scene);
     }
     if hovered {
         apply_hover_decoration(runtime, scene, id);
     }
-    if active {
-        apply_active_decoration(runtime, scene, id);
+    if let Some(target) = active {
+        apply_active_decoration(runtime, scene, target);
     }
-    if wearing {
-        apply_focus_ring(runtime, scene, id);
+    if let Some(target) = ring {
+        apply_focus_ring(runtime, scene, target);
     }
 }
 

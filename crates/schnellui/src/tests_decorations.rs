@@ -309,6 +309,56 @@ fn hover_and_a_drop_preview_come_off_in_any_order() {
 /// Hover a scroll view of rich text, then resize the window a step at a
 /// time. The hover border outlines the viewport and must follow it, even
 /// when the text inside does not rewrap or already overflows the viewport.
+/// Press a scroll view, then move onto a row inside it with the button still
+/// down, so the row wears hover under the view's press. A resize then lays the
+/// row's hover again. Laid over the press, it took the press's ink as the one
+/// to put back, and the row kept that ink after the release.
+#[test]
+fn a_resize_under_a_held_press_leaves_no_press_ink_on_a_hovered_row() {
+    use schnellui::widgets::{Column, List, ListItem, Scroll, Text};
+
+    let mut theme = layered_theme();
+    theme.component_interactions.raw_surface = Some(InteractionStates {
+        hover: InteractionStyle::foreground(Color::rgb(200, 10, 200)),
+        focus: InteractionStyle::foreground(Color::rgb(220, 10, 200)),
+        active: InteractionStyle::foreground(Color::rgb(240, 10, 200)),
+    });
+    let mut rows = List::new();
+    for i in 0..14 {
+        rows = rows.child(ListItem::new(format!("Item {i}")));
+    }
+    let view = Scroll::new()
+        .fill()
+        .label("Outer")
+        .scrollbar(true)
+        .child(Column::new().child(Text::new("Outer page")).child(rows));
+    let mut app = App::mount_with_theme_size_scaled(theme, view, 120, 270, 1.0);
+    app.apply_reduced_motion(true);
+    app.frame();
+    let item = app.find_widget(Role::ListItem, Some("Item 0")).unwrap();
+    let base = prims(&app, item);
+    let text = app.find_widget(Role::Label, Some("Outer page")).unwrap();
+    app.update_pointer_proximity(centre(&app, text));
+    app.set_active_interaction(Some(text));
+    app.update_pointer_proximity(centre(&app, item));
+    app.frame();
+    app.resize(121.0, 90.0);
+    app.frame();
+    app.set_active_interaction(None);
+    app.update_pointer_proximity(AWAY);
+    app.frame();
+    let colours = |prims: &[Primitive]| -> Vec<Color> {
+        prims
+            .iter()
+            .filter_map(|p| match p {
+                Primitive::GlyphQuad { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(colours(&prims(&app, item)), colours(&base));
+}
+
 #[test]
 fn a_hovered_scroll_view_border_follows_a_resized_window() {
     use schnellui::widgets::{Button, Column, Pad, RichDoc, RichSpan, RichText, Scroll};
