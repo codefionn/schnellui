@@ -627,6 +627,15 @@ pub fn pinned(app: &App, op: &Op) -> Option<Op> {
             let p = bar_point(app, n, part)?;
             Op::Wander(p.x / size.width, p.y / size.height)
         }
+        Op::DragBar { n, to, drift } => {
+            let (from, to) = bar_drag(app, n, to, drift)?;
+            Op::Drag {
+                from: (from.x / size.width, from.y / size.height),
+                to: (to.x / size.width, to.y / size.height),
+                steps: 3,
+                button: PointerButton::Left,
+            }
+        }
         Op::DragFrom {
             n,
             corner,
@@ -644,6 +653,29 @@ pub fn pinned(app: &App, op: &Op) -> Option<Op> {
         }
         ref other => other.clone(),
     })
+}
+
+/// Where a drag of the `n`th native scrollbar's thumb (wrapping) starts and
+/// ends: on the thumb's centre, and where that centre should end up for the
+/// thumb's top to sit at `to` of its travel, `drift` pixels off the track.
+fn bar_drag(app: &App, n: u8, to: f32, drift: f32) -> Option<(Point, Point)> {
+    let bars = scrollbars(app);
+    if bars.is_empty() {
+        return None;
+    }
+    let bar = bars[n as usize % bars.len()];
+    let (track, thumb) = (bar.track, bar.thumb);
+    let x = track.x + track.width / 2.0;
+    let start = Point {
+        x,
+        y: thumb.y + thumb.height / 2.0,
+    };
+    let travel = (track.height - thumb.height).max(0.0);
+    let end = Point {
+        x: x + drift,
+        y: track.y + thumb.height / 2.0 + travel * to,
+    };
+    Some((start, end))
 }
 
 /// The point on the thumb or track of the `n`th native scrollbar on screen
@@ -809,22 +841,11 @@ pub fn apply(host: &mut HeadlessHost, op: &Op, mounted: (u32, u32), plain: bool)
             }
         }
         Op::DragBar { n, to, drift } => {
-            let bars = scrollbars(host.app());
-            if bars.is_empty() || host.held() {
+            if host.held() {
                 return;
             }
-            let bar = bars[*n as usize % bars.len()];
-            let (track, thumb) = (bar.track, bar.thumb);
-            let x = track.x + track.width / 2.0;
-            let start = Point {
-                x,
-                y: thumb.y + thumb.height / 2.0,
-            };
-            // The pointer lands where the thumb's centre should end up.
-            let travel = (track.height - thumb.height).max(0.0);
-            let end = Point {
-                x: x + drift,
-                y: track.y + thumb.height / 2.0 + travel * to,
+            let Some((start, end)) = bar_drag(host.app(), *n, *to, *drift) else {
+                return;
             };
             host.pointer_move(start);
             host.press(PointerButton::Left);

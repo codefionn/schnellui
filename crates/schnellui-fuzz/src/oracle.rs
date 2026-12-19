@@ -604,6 +604,7 @@ pub fn animation(component: &Component, mount: Mount, ops: &[Op]) -> Result<(), 
                 }
                 Op::Aim { .. }
                 | Op::AimBar { .. }
+                | Op::DragBar { .. }
                 | Op::Click { .. }
                 | Op::ModClick { .. }
                 | Op::AimAny { .. }
