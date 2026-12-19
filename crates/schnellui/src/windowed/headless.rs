@@ -334,9 +334,13 @@ impl HeadlessHost {
         self.settle();
     }
 
-    /// `p` moved inside the window. A drag the window holds goes on past its
-    /// edge; the host reports it at the edge.
+    /// Where the window sees `p`: a point in the window as it is, to the
+    /// last fraction of a pixel, and one past its edge, which a drag the
+    /// window holds goes on to, at the edge.
     fn inside(&self, p: Point) -> Point {
+        if !self.outside(p) {
+            return p;
+        }
         let size = self.host.app.size();
         Point {
             x: p.x.clamp(0.0, (size.width - 1.0).max(0.0)),

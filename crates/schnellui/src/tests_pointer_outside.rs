@@ -71,3 +71,19 @@ fn a_press_the_window_holds_follows_the_pointer_to_its_edge() {
     assert_eq!(host.pointer(), Some(Point { x: 0.0, y: 0.0 }));
     host.release(PointerButton::Left);
 }
+
+#[test]
+fn a_point_on_the_last_row_of_pixels_stays_where_it_is() {
+    // The window reports the pointer anywhere short of its size, so a point
+    // 0.6 of a pixel above the bottom edge is pressed there, by the handlers
+    // as by the debug `drag` command, which takes the point as given.
+    let (mut host, _) = edge_button();
+    let low = Point { x: 10.0, y: 99.6 };
+    host.pointer_move(low);
+    assert_eq!(host.pointer(), Some(low));
+    host.press(PointerButton::Left);
+    let right = Point { x: 199.5, y: 99.6 };
+    host.pointer_move(right);
+    assert_eq!(host.pointer(), Some(right));
+    host.release(PointerButton::Left);
+}
