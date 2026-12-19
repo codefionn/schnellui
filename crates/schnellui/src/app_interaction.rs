@@ -75,7 +75,20 @@ impl App {
             schnellui::widgets::request_reveal(&self.widgets, id);
             return false;
         }
-        schnellui::widgets::reveal_widget(&self.widgets, &mut self.scene, &mut self.text, id)
+        let scrolled =
+            schnellui::widgets::reveal_widget(&self.widgets, &mut self.scene, &mut self.text, id);
+        // A virtual list builds the rows the scroll brought into its window
+        // on the next layout, and rows it had only estimated can come out
+        // taller. The reveal runs again once they are measured.
+        if scrolled
+            && self
+                .widgets
+                .frame_activity()
+                .has(schnellui::widgets::FrameActivity::VIRTUAL_LISTS)
+        {
+            schnellui::widgets::request_reveal(&self.widgets, id);
+        }
+        scrolled
     }
 
     /// Activates the modeless window under a pointer press the way a desktop

@@ -897,3 +897,70 @@ fn a_cut_and_paste_in_one_burst_scroll_like_two_frames() {
     };
     assert_eq!(run(false), run(true));
 }
+
+/// A window moves to a monitor of another scale while a virtual list is
+/// scrolled near its end, so the rows it measured at the old scale come out
+/// a little taller at the new one. Shift+Tab from the scrollbar focuses the
+/// last row in view; once the rows the reveal scrolled to are built and
+/// measured, that row shows in full.
+#[test]
+fn a_row_revealed_after_a_scale_change_shows_in_full() {
+    use crate::windowed::headless::{HeadlessHost, HostKey, PointerButton};
+    use schnellui::scene::Point;
+    use schnellui::widgets::{Pad, Row, Theme, VirtualList, VirtualListController};
+
+    let controller = VirtualListController::new(0_u32..60, 30.0);
+    let mut host = HeadlessHost::new(App::mount_themed_with_size_scaled(
+        ThemeMode::Fixed(Theme::default()),
+        move || {
+            let mut bar = Row::new().gap(6.0);
+            for name in ["Append", "Prepend", "Trim", "Reset"] {
+                bar = bar.child(Button::new(name));
+            }
+            Column::new()
+                .gap(6.0)
+                .child(Pad::all(8.0).child(bar))
+                .child(
+                    VirtualList::new(controller.clone(), |key: &u32| {
+                        Button::new(format!("Row {key}"))
+                    })
+                    .label("Rows")
+                    .size(300.0, 150.0)
+                    .scrollbar(true),
+                )
+        },
+        340,
+        240,
+        1.5,
+    ));
+    host.frame();
+    // Drag the scrollbar thumb down to near the end of the list.
+    let list = scroll_of(host.app());
+    let viewport = host.app().scene().layout(list).unwrap().rect;
+    let thumb = Point {
+        x: viewport.right() - 7.0,
+        y: viewport.y + 12.0,
+    };
+    host.press_at(thumb, PointerButton::Left);
+    host.pointer_move(Point {
+        x: 0.0,
+        y: viewport.y + 119.0,
+    });
+    host.release(PointerButton::Left);
+    assert!(offset(host.app(), list) > 1300.0);
+    host.scale_factor_changed(2.0);
+    host.key(&HostKey::Tab, true, false);
+
+    let list = scroll_of(host.app());
+    let focused = host.app().focused_widget().expect("a row has focus");
+    assert!(
+        visible_in(host.app(), list, focused),
+        "{:?} at {:?} with the list at {}",
+        host.app()
+            .scene()
+            .a11y(focused)
+            .and_then(|a| a.name.clone()),
+        host.app().scene().layout(focused).map(|l| l.rect),
+        offset(host.app(), list)
+    );
+}
