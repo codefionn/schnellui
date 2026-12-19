@@ -1119,7 +1119,8 @@ pub(crate) fn inherit_area_selection(
                 curr.goal_x = (curr.size_px == prev.size_px && curr.scale == prev.scale)
                     .then_some(prev.goal_x)
                     .flatten();
-                curr.pointer_origin = None;
+                // A word or line drag held across the rebuild goes on by them.
+                curr.pointer_origin = prev.pointer_origin;
                 if !prev.history.is_empty() {
                     curr.history = std::mem::take(&mut prev.history);
                 }
@@ -1144,12 +1145,23 @@ pub(crate) fn inherit_area_selection(
                 state.size_px,
                 state.scale,
                 state.goal_x,
+                state.pointer_origin,
                 std::mem::take(&mut state.history),
             )
         })
     });
-    let Some((preedit, value, caret, anchor, secondary, size_px, scale, goal_x, history)) =
-        previous
+    let Some((
+        preedit,
+        value,
+        caret,
+        anchor,
+        secondary,
+        size_px,
+        scale,
+        goal_x,
+        pointer_origin,
+        history,
+    )) = previous
     else {
         return false;
     };
@@ -1169,7 +1181,8 @@ pub(crate) fn inherit_area_selection(
         state.goal_x = (state.size_px == size_px && state.scale == scale)
             .then_some(goal_x)
             .flatten();
-        state.pointer_origin = None;
+        // A word or line drag held across the rebuild goes on by words or lines.
+        state.pointer_origin = pointer_origin;
         // The history rides along with the value it was recorded against. A
         // counterpart can be visited twice (focused and listed); the second
         // visit finds the history already taken.

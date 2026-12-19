@@ -1208,3 +1208,40 @@ fn a_content_drag_survives_a_theme_rebuild() {
     assert_eq!((starts.get(), drops.get()), (1, 1));
     assert!(accepted.get());
 }
+
+/// A theme switch in the middle of a double-click drag rebuilds the field. The
+/// drag goes on by whole words, as it would have without the rebuild, instead
+/// of falling back to characters from the word's start.
+#[test]
+fn a_word_drag_goes_on_by_words_across_a_theme_rebuild() {
+    use schnellui::scene::Point;
+    use schnellui::widgets::{Column, TextArea, TextInput, TextPointerAction};
+
+    for role in [Role::TextInput, Role::MultilineTextInput] {
+        let mut app = App::mount_themed(theme::LIGHT, move || {
+            Column::new()
+                .gap(8.0)
+                .child(TextInput::new("alpha beta gamma").label("Field"))
+                .child(TextArea::new("alpha beta gamma"))
+        });
+        app.frame();
+        let field = app.find_widget(role, None).unwrap();
+        let rect = app.scene().layout(field).unwrap().rect;
+        let at = Point {
+            x: rect.x + rect.width * 0.4,
+            y: rect.y + rect.height * 0.5,
+        };
+        assert!(app.focus(Some(field)));
+        assert!(app.dispatch_text_pointer_action(field, at, TextPointerAction::SelectWord));
+        let word = app.selected_text().expect("a word");
+        assert!(!word.contains(' '), "{role:?} selected {word:?}");
+
+        assert!(app.set_theme(theme::DARK));
+        app.frame();
+        let field = app.find_widget(role, None).unwrap();
+        assert_eq!(app.focused_widget(), Some(field));
+        let _ = app.dispatch_text_pointer_action(field, at, TextPointerAction::Drag);
+        assert_eq!(app.selected_text(), Some(word), "{role:?} keeps the word");
+    }
+}
+

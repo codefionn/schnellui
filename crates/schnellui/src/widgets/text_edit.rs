@@ -223,7 +223,8 @@ pub(crate) fn copy_edit_selection(curr: &mut EditState, prev: &mut EditState) ->
         curr.secondary.clone_from(&prev.secondary);
     }
     curr.scroll_x = prev.scroll_x;
-    curr.pointer_origin = None;
+    // A word or line drag held across the rebuild goes on by words or lines.
+    curr.pointer_origin = prev.pointer_origin;
     // The history rides along with the value it was recorded against. A
     // counterpart can be visited twice (focused and listed); the second
     // visit finds the history already taken.
@@ -275,6 +276,7 @@ pub(crate) fn inherit_edit_selection(
                 state.secondary.clone(),
                 state.label_progress,
                 state.scroll_x,
+                state.pointer_origin,
                 std::mem::take(&mut state.history),
                 state.preedit.take(),
             )
@@ -289,6 +291,7 @@ pub(crate) fn inherit_edit_selection(
         secondary,
         label_progress,
         scroll_x,
+        pointer_origin,
         history,
         preedit,
     )) = previous
@@ -313,7 +316,8 @@ pub(crate) fn inherit_edit_selection(
         state.anchor = anchor;
         state.secondary = secondary;
         state.scroll_x = scroll_x;
-        state.pointer_origin = None;
+        // A word or line drag held across the rebuild goes on by words or lines.
+        state.pointer_origin = pointer_origin;
         // The history rides along with the value it was recorded against. A
         // counterpart can be visited twice (focused and listed); the second
         // visit finds the history already taken.
