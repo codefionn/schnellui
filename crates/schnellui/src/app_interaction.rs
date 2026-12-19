@@ -863,6 +863,7 @@ impl App {
         let Some(id) = schnellui::a11y::focused(&self.scene) else {
             return false;
         };
+        self.settle_before_edit();
         let changed = schnellui::widgets::dispatch_edit_key(
             &self.widgets,
             &mut self.scene,
@@ -899,6 +900,7 @@ impl App {
     }
 
     pub(crate) fn delete_text_selection_for(&mut self, id: scene::WidgetId) -> bool {
+        self.settle_before_edit();
         let changed = schnellui::widgets::delete_text_selection(
             &self.widgets,
             &mut self.scene,
@@ -938,6 +940,7 @@ impl App {
     }
 
     pub(crate) fn paste_text_for(&mut self, id: scene::WidgetId, text: &str) -> bool {
+        self.settle_before_edit();
         let changed = schnellui::widgets::dispatch_paste(
             &self.widgets,
             &mut self.scene,
@@ -991,6 +994,17 @@ impl App {
                 }
                 None => self.collect_options(child, out),
             }
+        }
+    }
+
+    /// An edit before this one that changed its area's size still waits for
+    /// the layout that gives it that size to show the caret. That layout and
+    /// reveal run first, as they do when a frame comes between the two edits:
+    /// a cut that empties a scrolled area pulls its viewport up, and the paste
+    /// after it reveals the caret from there, however fast the two come.
+    fn settle_before_edit(&mut self) {
+        if !self.settling && schnellui::widgets::pending_reveal(&self.widgets).is_some() {
+            let _ = self.settle_frame();
         }
     }
 

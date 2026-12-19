@@ -853,3 +853,47 @@ fn an_accesskit_scroll_into_view_right_after_a_preedit_keeps_its_reveal() {
     };
     assert_eq!(run(false), run(true), "the preedit's reveal was dropped");
 }
+
+/// Cut everything out of a text area in a scrolled page, then paste it back.
+/// Whether a frame comes between the two or both arrive in one burst, the
+/// page ends where the caret puts it: the second edit first lets the first
+/// one's layout and reveal run.
+#[test]
+fn a_cut_and_paste_in_one_burst_scroll_like_two_frames() {
+    use schnellui::widgets::{Pad, Text, WrapMode};
+
+    let run = |frame_between: bool| {
+        let view = Column::new().fill().child(
+            Scroll::new().fill().label("Notes").scrollbar(true).child(
+                Pad::all(12.0).child(
+                    Column::new()
+                        .gap(8.0)
+                        .child(Text::new("Notes"))
+                        .child(
+                            TextArea::new("a first line\nand a second")
+                                .rows(2)
+                                .wrap(WrapMode::Word),
+                        )
+                        .child(buttons(5)),
+                ),
+            ),
+        );
+        let mut app = App::mount_with_size(view, 300, 200);
+        app.frame();
+        let area = app.find_widget(Role::MultilineTextInput, None).unwrap();
+        let sv = scroll_of(&app);
+        assert!(app.pointer_focus(Some(area)));
+        assert!(app.dispatch_scroll(sv, 48.0));
+        app.frame();
+        assert!(app.dispatch_edit_key(schnellui::widgets::EditKey::SelectAll));
+        let text = app.selected_text().expect("all of it");
+        assert!(app.delete_text_selection());
+        if frame_between {
+            app.frame();
+        }
+        assert!(app.paste_text(&text));
+        app.frame();
+        offset(&app, sv)
+    };
+    assert_eq!(run(false), run(true));
+}
