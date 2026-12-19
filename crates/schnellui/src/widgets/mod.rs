@@ -1798,6 +1798,9 @@ struct WidgetRuntime {
     /// The control a refreshed virtual-list row rebuilt in place of the one that had
     /// focus, and whether that one wore the ring. The app focuses it after the pass.
     row_refocus: Option<(WidgetId, bool)>,
+    /// The refocus gives back focus a rebuild of the whole tree carried to a list
+    /// mounted again: continuity, so it does not scroll.
+    row_refocus_kept: bool,
     /// Retained multi-line editing state per text area (SOUL §6.3) — owned by
     /// [`text_area`], populated at build, mutated by the edit dispatches.
     areas: SecondaryMap<WidgetId, text_area::AreaState>,

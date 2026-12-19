@@ -375,6 +375,56 @@ fn virtual_list_mounted_again_on_its_controller_builds_its_rows_after_an_append(
     assert!(app.resolve_ref(again[40]).is_none());
 }
 
+/// A theme switch rebuilds the whole tree, and the list it mounts again builds
+/// its rows only on the next frame. Focus on a row waits for that row and
+/// lands on the same control, ring and all, instead of leaving the list.
+#[test]
+fn virtual_list_row_keeps_focus_across_a_theme_rebuild() {
+    use widgets::{Button, Row, VirtualList, VirtualListController};
+
+    let controller = VirtualListController::new(0_usize..40, 30.0);
+    let mut app = App::mount_themed(theme::LIGHT, move || {
+        VirtualList::new(controller.clone(), |key| {
+            Row::new()
+                .child(Button::new(format!("Row {key}")))
+                .child(Button::new("More"))
+        })
+        .label("Rows")
+        .size(240.0, 120.0)
+    });
+    app.frame();
+    let more = |app: &App| {
+        let row = app.find_widget(Role::Button, Some("Row 2")).unwrap();
+        let parent = app.scene().node(row).unwrap().parent.unwrap();
+        app.scene().node(parent).unwrap().children[1]
+    };
+    let target = more(&app);
+    assert!(app.focus(Some(target)));
+    assert_eq!(app.focus_ring_target(), Some(target));
+    // Scrolled so row 2 is cut at the top: giving focus back must not scroll.
+    let list = app.find_widget(Role::ScrollView, Some("Rows")).unwrap();
+    assert!(app.dispatch_scroll(list, 75.0));
+    app.frame();
+    let offset = app.scene().scroll_offset(list).y;
+    assert!(offset > 0.0);
+
+    assert!(app.set_theme(theme::DARK));
+    app.frame();
+    let target = more(&app);
+    assert_eq!(
+        app.focused_widget(),
+        Some(target),
+        "focus stays on row 2's More"
+    );
+    assert_eq!(app.focus_ring_target(), Some(target));
+    let list = app.find_widget(Role::ScrollView, Some("Rows")).unwrap();
+    assert_eq!(
+        app.scene().scroll_offset(list).y,
+        offset,
+        "the list stays put"
+    );
+}
+
 #[test]
 fn virtual_list_follow_end_rearms_when_streamed_rows_grow() {
     use widgets::{ComponentRef, Text, View as _, VirtualList, VirtualListController};

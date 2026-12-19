@@ -1033,8 +1033,16 @@ impl App {
             // of the new row.
             if check_row_refocus {
                 if let Some((heir, ring)) = schnellui::widgets::take_row_refocus(&self.widgets) {
+                    let kept = schnellui::widgets::take_row_refocus_kept(&self.widgets);
                     if self.scene.node(heir).is_some() {
-                        let _ = self.focus_after_replacement(heir, ring);
+                        if kept {
+                            let _ = self.restore_focus_after_remount(RemountFocus {
+                                target: heir,
+                                ring_visible: ring,
+                            });
+                        } else {
+                            let _ = self.focus_after_replacement(heir, ring);
+                        }
                     }
                 }
             }

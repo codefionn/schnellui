@@ -288,6 +288,18 @@ impl App {
                 .filter_map(|previous_id| Some((previous_id, counterparts.get(previous_id)?))),
         );
 
+        // Focus on a row of a virtual list the rebuild mounts again waits for
+        // that list to build the row; the rules below would move it elsewhere.
+        let previous_focus = previous_focus.filter(|&(id, _)| {
+            counterparts.get(id).is_some()
+                || !schnellui::widgets::hand_off_row_focus(
+                    &previous.widgets,
+                    &previous.scene,
+                    &self.widgets,
+                    id,
+                )
+        });
+
         // A press on a window's body took focus off its controls. When that
         // window is gone now, focus counts as having been in it.
         let effective_focus = previous_focus.or_else(|| {

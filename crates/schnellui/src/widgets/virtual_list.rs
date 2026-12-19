@@ -381,6 +381,11 @@ pub(crate) trait MountedVirtualList {
         scale: f32,
     ) -> bool;
     fn measure(&mut self, scene: &mut Scene, layout: &mut LayoutEngine) -> bool;
+    /// The controller this mount shows, as an address that tells it apart.
+    fn controller(&self) -> *const ();
+    /// When `focused` lies in a mounted row, keeps it on the controller for the
+    /// list's next mount and returns true.
+    fn keep_row_focus(&self, runtime: &Runtime, scene: &Scene, focused: WidgetId) -> bool;
 }
 
 struct MountedList<K> {
@@ -548,19 +553,17 @@ where
         };
 
         // The focused control's role and name, and how many before it in its row share
-        // both, to find it again in the rebuilt row.
-        let likeness = refocus.as_ref().and_then(|(key, root, id)| {
-            let a11y = scene.a11y(*id)?;
-            let (role, name) = (a11y.role, a11y.name.clone()?);
-            let nth = alike_nodes(scene, *root, role, &name)
-                .iter()
-                .take_while(|n| **n != *id)
-                .count();
-            let old = focusable_nodes(scene, *root);
-            let at = old.iter().take_while(|n| **n != *id).count();
-            let ring = crate::widgets::focus_ring_visible(runtime, *id);
-            Some((key.clone(), role, name, nth, at, old.len(), ring))
-        });
+        // both, to find it again in the rebuilt row. A list mounted again by a rebuild
+        // of the whole tree finds it on the controller.
+        // Focus that rebuild carried is continuity: it goes back without
+        // scrolling, as a remount restores focus.
+        let (likeness, kept) = match refocus
+            .as_ref()
+            .and_then(|(key, root, id)| row_focus(runtime, scene, key, *root, *id))
+        {
+            Some(likeness) => (Some(likeness), false),
+            None => (self.controller.inner.borrow_mut().refocus.take(), true),
+        };
         for &root in &scratch.stale {
             let nodes = scene.subtree_nodes(root);
             purge_nodes(runtime, scene, &nodes);
@@ -603,7 +606,11 @@ where
                         all.get(place.min(all.len().saturating_sub(1))).copied()
                     });
                 if let Some(heir) = heir {
-                    runtime.with(|rt| rt.borrow_mut().row_refocus = Some((heir, *ring)));
+                    runtime.with(|rt| {
+                        let mut rt = rt.borrow_mut();
+                        rt.row_refocus = Some((heir, *ring));
+                        rt.row_refocus_kept = kept;
+                    });
                 }
             }
             self.mounted.insert(key, id);
@@ -656,6 +663,25 @@ where
         } else if let Some(offset) = sync_offset {
             place_scroll(scene, self.scroll, offset);
         }
+        true
+    }
+
+    fn controller(&self) -> *const () {
+        Rc::as_ptr(&self.controller.inner).cast()
+    }
+
+    fn keep_row_focus(&self, runtime: &Runtime, scene: &Scene, focused: WidgetId) -> bool {
+        let Some((key, root)) = self
+            .mounted
+            .iter()
+            .find(|(_, root)| crate::widgets::is_in_subtree(scene, focused, **root))
+        else {
+            return false;
+        };
+        let Some(focus) = row_focus(runtime, scene, key, *root, focused) else {
+            return false;
+        };
+        self.controller.inner.borrow_mut().refocus = Some(focus);
         true
     }
 
@@ -749,6 +775,51 @@ fn register_virtual_list(runtime: &Runtime, host: Box<dyn MountedVirtualList>) {
     runtime.with(|rt| rt.borrow_mut().virtual_lists.push(host));
 }
 
+/// What finds the focused `id` again in a rebuilt row `root` of `key`.
+fn row_focus<K: Clone>(
+    runtime: &Runtime,
+    scene: &Scene,
+    key: &K,
+    root: WidgetId,
+    id: WidgetId,
+) -> Option<RowFocus<K>> {
+    let a11y = scene.a11y(id)?;
+    let (role, name) = (a11y.role, a11y.name.clone()?);
+    let nth = alike_nodes(scene, root, role, &name)
+        .iter()
+        .take_while(|n| **n != id)
+        .count();
+    let old = focusable_nodes(scene, root);
+    let at = old.iter().take_while(|n| **n != id).count();
+    let ring = crate::widgets::focus_ring_visible(runtime, id);
+    Some((key.clone(), role, name, nth, at, old.len(), ring))
+}
+
+/// Hands focus on a virtual row of `previous` to `next`, a rebuild of the whole
+/// tree that mounts the same list again but has not built its rows yet: the new
+/// mount focuses the same control once it builds that row. Returns whether a list
+/// took it.
+pub(crate) fn hand_off_row_focus(
+    previous: &Runtime,
+    scene: &Scene,
+    next: &Runtime,
+    focused: WidgetId,
+) -> bool {
+    let remounted = |controller: *const ()| {
+        next.with(|rt| {
+            rt.borrow()
+                .virtual_lists
+                .iter()
+                .any(|list| list.controller() == controller)
+        })
+    };
+    previous.with(|rt| {
+        rt.borrow().virtual_lists.iter().any(|list| {
+            remounted(list.controller()) && list.keep_row_focus(previous, scene, focused)
+        })
+    })
+}
+
 /// The focusable nodes of the branch at `root`, in the branch's order.
 fn focusable_nodes(scene: &Scene, root: WidgetId) -> Vec<WidgetId> {
     scene
@@ -785,6 +856,12 @@ pub fn take_row_refocus(runtime: &Runtime) -> Option<(WidgetId, bool)> {
     runtime.with(|rt| rt.borrow_mut().row_refocus.take())
 }
 
+/// Whether the refocus [`take_row_refocus`] handed out gives back focus a rebuild of
+/// the whole tree carried, rather than following a row rebuilt in place. Once.
+pub(crate) fn take_row_refocus_kept(runtime: &Runtime) -> bool {
+    runtime.with(|rt| std::mem::take(&mut rt.borrow_mut().row_refocus_kept))
+}
+
 fn take_virtual_lists(runtime: &Runtime) -> Vec<Box<dyn MountedVirtualList>> {
     runtime.with(|rt| std::mem::take(&mut rt.borrow_mut().virtual_lists))
 }
@@ -819,7 +896,16 @@ struct Controller<K> {
     mounted_range: Option<(usize, usize)>,
     anchor: Option<(K, f32)>,
     scroll_sync: Option<f32>,
+    /// Focus a rebuild of the whole tree took off a row of this list's last mount,
+    /// for the next mount to give back once it builds that row again.
+    refocus: Option<RowFocus<K>>,
 }
+
+/// A focused control in a row, told apart from its siblings: the row's key, the
+/// control's role and name, how many controls before it in the row share both,
+/// its place among the row's focusable controls and how many there were, and
+/// whether it wore the ring.
+type RowFocus<K> = (K, u16, String, usize, usize, usize, bool);
 
 impl<K> Controller<K>
 where
@@ -844,6 +930,7 @@ where
             mounted_range: None,
             anchor: None,
             scroll_sync: None,
+            refocus: None,
         }
     }
 
