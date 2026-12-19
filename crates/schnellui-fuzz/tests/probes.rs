@@ -703,6 +703,72 @@ fn enter_on_a_tour_step_left_out_of_view_is_no_focus_move() {
     );
 }
 
+/// A theme fade, then in one burst a resize and an instant theme change. The
+/// decorated host lays out the rebuild at the new size while its twin skips
+/// it and still shows the old frame, so a click each aimed for itself hit a
+/// link in one and empty space in the other.
+#[test]
+fn a_click_aimed_mid_burst_after_a_fade_hits_the_same_control_in_both_twins() {
+    use schnellui_fuzz::components::{self, Mount};
+    use schnellui_fuzz::ops::Op;
+    use schnellui_fuzz::{oracle, serial, PointerButton, THEMES};
+
+    let _serial = serial();
+    let mount = Mount {
+        theme: THEMES[1],
+        size: (420, 300),
+        scale: 1.0,
+        animate: true,
+    };
+    let click = |n| Op::Click {
+        n,
+        corner: false,
+        button: PointerButton::Left,
+        count: 1,
+    };
+    let ops = [
+        Op::ThemeFade(0, 201),
+        Op::Wait(1),
+        Op::Burst(true),
+        Op::Resize(0.2, 1.2591269),
+        Op::ThemeFade(1, 0),
+        click(49),
+        Op::Aim {
+            n: 0,
+            corner: false,
+        },
+        click(155),
+    ];
+    assert_eq!(
+        oracle::twin(&components::named("rich_links"), mount, &ops),
+        Ok(())
+    );
+}
+
+/// A resize to 419 pixels, then a scale factor of 1.25: the window keeps
+/// its pixels by the ratio of the factors, which leaves a viewport 419.2
+/// wide, past the Menu's bound and short of the Export's. Neither shows, as
+/// the inclusive bounds say.
+#[test]
+fn a_fractional_width_between_two_breakpoints_shows_neither_twin() {
+    use schnellui_fuzz::components::{self, Mount};
+    use schnellui_fuzz::ops::Op;
+    use schnellui_fuzz::{oracle, serial, THEMES};
+
+    let _serial = serial();
+    let mount = Mount {
+        theme: THEMES[0],
+        size: (480, 260),
+        scale: 1.0,
+        animate: false,
+    };
+    let ops = [Op::Resize(0.87331975, 0.2), Op::ScaleFactor(1.25)];
+    assert_eq!(
+        oracle::history(&components::named("responsive"), mount, &ops),
+        Ok(())
+    );
+}
+
 /// A resize moves an open menu so the pointer rests on the row the keys
 /// hold. That row wears the hover wash under its ring already and takes no
 /// hover of its own, which the hover oracle must not count as hover left

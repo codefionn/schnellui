@@ -973,14 +973,18 @@ fn responsive(mount: &Mount) -> HeadlessHost {
     )
 }
 
-/// Exactly one of each pair of breakpoint twins shows.
+/// Each breakpoint twin shows exactly when the viewport's width meets its
+/// inclusive bound. A scale factor makes logical widths fractional, so a
+/// width between 419 and 420 shows neither.
 fn responsive_check(app: &App) -> Result<(), String> {
-    let buttons = ["Export", "Menu"]
-        .iter()
-        .filter(|n| named(app, Role::Button, n))
-        .count();
-    if buttons != 1 {
-        return Err(format!("{buttons} of Export and Menu show"));
+    let width = app.size().width;
+    for (name, wanted) in [("Export", width >= 420.0), ("Menu", width <= 419.0)] {
+        if named(app, Role::Button, name) != wanted {
+            return Err(format!(
+                "{name} {} at a viewport {width} wide",
+                if wanted { "is missing" } else { "shows" }
+            ));
+        }
     }
     Ok(())
 }

@@ -362,6 +362,15 @@ pub fn twin(component: &Component, mount: Mount, ops: &[Op]) -> Result<(), Strin
         });
         let mut faded = false;
         for (step, op) in ops.iter().enumerate() {
+            // One pointer for both hosts, aimed at the decorated host's
+            // layout. Mid-burst a host shows its last laid-out frame, and
+            // after a fade one host may have laid out a rebuild the other
+            // skipped, so each aiming for itself would click different
+            // controls. Pointer events lay out first, so the same point hits
+            // the same control in both.
+            let op = &pinned(decorated.app(), op)
+                .or_else(|| pinned(plain.app(), op))
+                .unwrap_or_else(|| op.clone());
             let when = format!("after step {step} {op:?}");
             apply(&mut plain, op, mount.size, true);
             run_op(component, &mut decorated, op, mount.size, false, &when)?;
