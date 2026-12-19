@@ -32,6 +32,17 @@ pub fn viewports(app: &App) -> Vec<WidgetId> {
         .collect()
 }
 
+/// Whether `id`'s box shows in full inside the viewports around it.
+fn shows_in_full(app: &App, id: WidgetId) -> bool {
+    let scene = app.scene();
+    let Some(rect) = scene.layout(id).map(|l| l.rect) else {
+        return false;
+    };
+    let (offset, clip) = scene.composite_context(id);
+    let (top, bottom) = (rect.y + offset.y, rect.bottom() + offset.y);
+    top >= clip.y - EPS && bottom <= clip.bottom() + EPS
+}
+
 /// Every viewport's offset stays in `[0, max_offset]`, whatever resized,
 /// grew or shrank under it.
 pub fn offsets_in_range(app: &App) -> Result<(), String> {
@@ -254,6 +265,8 @@ pub struct Watch {
     /// Whether hover was on the control under the pointer before the op.
     hover_right: bool,
     focus: Option<WidgetId>,
+    /// The focused control's role and name, and whether it showed in full.
+    focus_control: Option<(u16, Option<String>, bool)>,
     offsets: Vec<f32>,
     batching: bool,
 }
@@ -274,6 +287,10 @@ impl Watch {
             text: focused_text(app),
             hover_right: hover_fault(host).is_none(),
             focus: app.focused_widget(),
+            focus_control: app.focused_widget().and_then(|id| {
+                let a11y = app.scene().a11y(id)?;
+                Some((a11y.role, a11y.name.clone(), shows_in_full(app, id)))
+            }),
             offsets: viewports(app)
                 .into_iter()
                 .map(|id| app.scene().scroll_offset(id).y)
@@ -301,7 +318,19 @@ impl Watch {
             Op::Theme(_) => self.theme_keeps_offsets(host.app()),
             Op::Key(..) | Op::Chord(..) if self.menu => Ok(()),
             Op::Key(key, _) | Op::Chord(key) => {
-                let moved = host.app().focused_widget() != self.focus;
+                // A rebuild gives every control a new id. Focus restored to
+                // the control it was on, one already out of view (a resize
+                // left it there), stays where it is, as the key would have
+                // left it without the rebuild.
+                let kept_hidden = host.app().focused_widget().is_some_and(|id| {
+                    let a11y = host.app().scene().a11y(id);
+                    matches!(
+                        (&self.focus_control, a11y),
+                        (Some((role, name, false)), Some(now))
+                            if *role == now.role && *name == now.name
+                    )
+                });
+                let moved = host.app().focused_widget() != self.focus && !kept_hidden;
                 let edit = matches!(
                     key,
                     HostKey::Text(_)

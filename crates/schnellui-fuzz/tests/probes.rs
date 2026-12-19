@@ -675,6 +675,34 @@ mod decorations_after_a_tiny_resize {
     }
 }
 
+/// A resize leaves a tour's focused Next below the fold of its callout, and
+/// Enter rebuilds the tour on its next step with focus on that step's Next.
+/// The rebuild gave the control a new id, but focus stayed on the control
+/// the key acted on, which stays out of view as it would without a rebuild.
+#[test]
+fn enter_on_a_tour_step_left_out_of_view_is_no_focus_move() {
+    use schnellui_fuzz::components::{self, Mount};
+    use schnellui_fuzz::ops::Op;
+    use schnellui_fuzz::{oracle, serial, HostKey, THEMES};
+
+    let _serial = serial();
+    let mount = Mount {
+        theme: THEMES[0],
+        size: (520, 340),
+        scale: 1.0,
+        animate: false,
+    };
+    let ops = [
+        Op::Key(HostKey::Tab, true),
+        Op::Resize(0.2, 0.2),
+        Op::Key(HostKey::Enter, false),
+    ];
+    assert_eq!(
+        oracle::twin(&components::named("tour"), mount, &ops),
+        Ok(())
+    );
+}
+
 /// A resize moves an open menu so the pointer rests on the row the keys
 /// hold. That row wears the hover wash under its ring already and takes no
 /// hover of its own, which the hover oracle must not count as hover left
