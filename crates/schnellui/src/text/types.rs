@@ -42,6 +42,7 @@ pub(crate) struct Brush {
 /// **Liberation Sans**, Copyright the Liberation project — licensed under the
 /// **SIL Open Font License, Version 1.1**, which permits embedding in software.
 /// Bundled at `assets/LiberationSans-Regular.ttf`.
+/// See `assets/Liberation-LICENSE.txt`.
 pub static EMBEDDED_FONT: &[u8] = include_bytes!("assets/LiberationSans-Regular.ttf");
 
 /// The additional embedded faces backing rich text (bold/italic emphasis and
