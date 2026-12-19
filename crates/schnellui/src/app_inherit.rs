@@ -12,6 +12,15 @@ pub(crate) fn takes_focus(scene: &Scene, id: WidgetId) -> bool {
     })
 }
 
+/// Whether `id` in `scene` and its counterpart `other` in `replacement` read
+/// as one control: the same role and accessible name.
+fn same_control(scene: &Scene, id: WidgetId, replacement: &Scene, other: WidgetId) -> bool {
+    match (scene.a11y(id), replacement.a11y(other)) {
+        (Some(a), Some(b)) => a.role == b.role && a.name == b.name,
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
 /// For each control of `order` (the old tab order), whether it kept its place
 /// relative to the other survivors in the new tab order. A survivor has a
 /// counterpart in `replacement`'s tab order; the stayers are the longest run of
@@ -427,7 +436,22 @@ impl App {
         self.note_opened_modal(focus_before, &known);
 
         if let Some(focus) = restored {
+            let target = focus.target;
             self.restore_focus_after_remount(focus);
+            // Focus that lands on another control (a tour's Next gave way to
+            // its Back) moved as far as the keyboard user can
+            // tell, so the control scrolls into view as a focus key would
+            // scroll it. The same control rebuilt stays where it is: a theme
+            // fade rebuilds every frame and must not undo the user's scrolling.
+            // Focus on a menu row waiting on the opener goes back to the row
+            // when the menu opens again, so it did not move either.
+            let moved = previous_menu_row.is_none()
+                && previous_focus.is_some_and(|(previous_id, _)| {
+                    !same_control(&previous.scene, previous_id, &self.scene, target)
+                });
+            if moved && self.keyboard_modality {
+                schnellui::widgets::request_reveal(&self.widgets, target);
+            }
         } else if self.focused_widget().is_none() {
             // A starting point that was already waiting survives the remount.
             let carried = previous_nav_start.and_then(|start| {

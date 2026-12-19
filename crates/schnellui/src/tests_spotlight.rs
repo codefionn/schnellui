@@ -5,7 +5,8 @@ use super::*;
 use schnellui::a11y::{dump_tree, to_access_id, A11yNodeDump, Role};
 use schnellui::scene::{ComponentRef, Point, Rect, WidgetId, WidgetKind};
 use schnellui::widgets::{
-    Button, Column, Dialog, Flex, Row, Scroll, Spotlight, SpotlightPlacement, Stack, View,
+    Button, Column, Dialog, Flex, Pad, Row, Scroll, Spotlight, SpotlightPlacement, Stack,
+    TextInput, View,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -687,4 +688,81 @@ fn a_callout_taller_than_its_window_scrolls_to_a_control_that_takes_focus() {
         "the callout scrolled the button into view"
     );
     assert!(viewport_rect.bottom() <= window.bottom());
+}
+
+/// Enter on a tour's Next rebuilds the page with the last step, and focus
+/// lands on that step's Back, Next's neighbour. In a window short enough that
+/// the callout scrolls, that is a key moving focus, so Back scrolls into view
+/// the way a Tab to it would. Next itself sat half below the fold and stayed
+/// there: a pointer press and Enter do not scroll.
+#[test]
+fn a_tour_step_rebuilt_by_enter_reveals_the_control_that_took_focus() {
+    // Where `id` paints, before any clip, and the clip around it.
+    fn placed(app: &App, id: WidgetId) -> (Rect, Rect) {
+        let (offset, clip) = app.scene().composite_context(id);
+        let rect = app.scene().layout(id).unwrap().rect;
+        let shown = Rect::new(
+            rect.x + offset.x,
+            rect.y + offset.y,
+            rect.width,
+            rect.height,
+        );
+        (shown, clip)
+    }
+    let refs = [
+        ComponentRef::new(),
+        ComponentRef::new(),
+        ComponentRef::new(),
+    ];
+    let tour = move |step: usize| {
+        let page = Pad::all(12.0).child(
+            Column::new()
+                .gap(10.0)
+                .child(
+                    Row::new()
+                        .gap(8.0)
+                        .child(Button::new("Save").with_ref(refs[0]))
+                        .child(Button::new("Share").with_ref(refs[1])),
+                )
+                .child(TextInput::new("Trip").label("Title").with_ref(refs[2])),
+        );
+        let mut controls = Row::new().gap(8.0);
+        if step > 0 {
+            controls = controls.child(Button::new("Back"));
+        }
+        controls = controls.child(Button::new(if step > 1 { "Done" } else { "Next" }));
+        Stack::new().fill().child(page).child(
+            Spotlight::new(refs[step])
+                .title(["Save", "Share", "Title"][step])
+                .message("A short note about this control.")
+                .child(controls),
+        )
+    };
+    let mut app = App::mount_with_size(tour(1), 270, 120);
+    app.frame();
+    let next = app.find_widget(Role::Button, Some("Next")).unwrap();
+    let (rect, viewport) = placed(&app, next);
+    assert!(
+        rect.bottom() > viewport.bottom(),
+        "Next at {rect:?} starts below the fold of {viewport:?}"
+    );
+    assert!(app.pointer_focus(Some(next)));
+    let _ = app.dispatch_key(UiKey::Enter);
+    app.frame();
+    assert_eq!(placed(&app, next).0, rect, "Enter does not scroll");
+
+    let mut replacement = App::mount_with_size(tour(2), 270, 120);
+    replacement.inherit_remount_state(&app);
+    replacement.frame();
+    let focused = replacement.focused_widget().expect("focus survives");
+    let name = replacement
+        .scene()
+        .a11y(focused)
+        .and_then(|a| a.name.clone());
+    assert_eq!(name.as_deref(), Some("Back"), "focus takes Next's place");
+    let (rect, viewport) = placed(&replacement, focused);
+    assert!(
+        rect.y >= viewport.y - 0.5 && rect.bottom() <= viewport.bottom() + 0.5,
+        "{name:?} at {rect:?} shows in {viewport:?}"
+    );
 }
