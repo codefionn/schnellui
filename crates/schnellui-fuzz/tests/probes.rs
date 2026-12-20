@@ -841,3 +841,42 @@ fn a_callout_laid_over_its_target_covers_it() {
         Ok(())
     );
 }
+
+/// Typing a space after "Sans" leaves the list marking Sans, since typing
+/// does not rebuild. A theme change then rebuilds the still host at once
+/// and the animated one later, so a list that followed the typed text
+/// marked no row in one host and Sans in the other, and Up moved the focus
+/// to different rows. The list marks the last value picked, whatever is
+/// typed, so a rebuild changes nothing.
+#[test]
+fn a_rebuild_after_typing_into_a_combo_box_keeps_the_marked_row() {
+    use schnellui_fuzz::components::{self, Mount};
+    use schnellui_fuzz::ops::Op;
+    use schnellui_fuzz::{oracle, serial, HostKey, PointerButton, THEMES};
+
+    let _serial = serial();
+    let mount = Mount {
+        theme: THEMES[0],
+        size: (360, 300),
+        scale: 1.0,
+        animate: false,
+    };
+    let click = |n| Op::Click {
+        n,
+        corner: false,
+        button: PointerButton::Left,
+        count: 1,
+    };
+    let ops = [
+        click(158),
+        Op::Key(HostKey::Space, false),
+        Op::ThemeFade(1, 50),
+        Op::Key(HostKey::Up, false),
+        Op::Theme(0),
+        click(33),
+    ];
+    assert_eq!(
+        oracle::animation(&components::named("combobox"), mount, &ops),
+        Ok(())
+    );
+}

@@ -108,10 +108,17 @@ fn focus_inside_modal(app: &App) -> Result<(), String> {
 
 const FONTS: [&str; 5] = ["Mono", "Sans", "Serif", "Slab", "Script"];
 
+/// `value` is the text in the field, typed or picked. `chosen` is the
+/// last value picked or accepted, the one the list marks selected. Typing
+/// changes the text without a rebuild, so the list must not follow it:
+/// a rebuild for another reason (a theme change, which the hosts of the
+/// animation oracle run at different times) would mark a different row
+/// than the one on screen, and keys acting on the list would diverge.
 #[derive(Clone, Default)]
 struct Combo {
     open: bool,
     value: String,
+    chosen: String,
 }
 
 fn combobox_view(state: Rc<RefCell<Combo>>, dirty: Rc<Cell<bool>>) -> impl View {
@@ -125,11 +132,12 @@ fn combobox_view(state: Rc<RefCell<Combo>>, dirty: Rc<Cell<bool>>) -> impl View 
         let (state, dirty) = (state.clone(), dirty.clone());
         combo = combo.option(
             DropdownOption::new(label)
-                .selected(now.value == label)
+                .selected(now.chosen == label)
                 .on_select(move || {
                     *state.borrow_mut() = Combo {
                         open: false,
                         value: label.into(),
+                        chosen: label.into(),
                     };
                     dirty.set(true);
                 }),
@@ -149,6 +157,7 @@ fn combobox_view(state: Rc<RefCell<Combo>>, dirty: Rc<Cell<bool>>) -> impl View 
             *free_state.borrow_mut() = Combo {
                 open: false,
                 value: v.to_owned(),
+                chosen: v.to_owned(),
             };
             free_dirty.set(true);
         });
@@ -165,6 +174,7 @@ fn combobox(mount: &Mount) -> HeadlessHost {
     let state = Rc::new(RefCell::new(Combo {
         open: false,
         value: "Sans".into(),
+        chosen: "Sans".into(),
     }));
     let dirty = Rc::new(Cell::new(false));
     let view = {
