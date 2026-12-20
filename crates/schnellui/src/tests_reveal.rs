@@ -964,3 +964,40 @@ fn a_row_revealed_after_a_scale_change_shows_in_full() {
         offset(host.app(), list)
     );
 }
+
+/// A composition in a text area of a scrolled page queues a reveal of its
+/// cursor, and a drag already holding the area moves on before the next
+/// frame. The drag reads the text where the reveal puts it, as it does when
+/// a frame comes between them, so the page ends at the same offset either
+/// way.
+#[test]
+fn a_text_drag_right_after_a_preedit_reads_the_revealed_page() {
+    use crate::windowed::headless::{HeadlessHost, PointerButton};
+    use crate::RawImeEvent;
+    use schnellui::scene::Point;
+
+    let run = |batched: bool| {
+        let mut host = HeadlessHost::new(notes_page());
+        let sv = scroll_of(host.app());
+        assert!(host.app_mut().dispatch_scroll(sv, 48.0));
+        host.frame();
+        host.set_batching(batched);
+        // On the area's first line, cut off by the top of the viewport.
+        host.pointer_move(Point { x: 61.0, y: 0.0 });
+        host.press(PointerButton::Left);
+        host.ime(RawImeEvent::Preedit {
+            text: "k".into(),
+            cursor: Some((1, 1)),
+        });
+        host.pointer_move(Point { x: 144.0, y: 69.6 });
+        host.release(PointerButton::Left);
+        host.set_batching(false);
+        host.frame();
+        offset(host.app(), sv)
+    };
+    assert_eq!(
+        run(true),
+        run(false),
+        "the drag read the page before the reveal"
+    );
+}

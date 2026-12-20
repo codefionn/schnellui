@@ -950,6 +950,7 @@ impl WindowedApp {
         self.cursor = position;
         self.cursor_inside = true;
         let p = self.cursor_logical();
+        self.app.settle_reveal_before_pointer();
         if self
             .interaction_trace
             .as_ref()
@@ -1075,6 +1076,7 @@ impl WindowedApp {
         if self.app.layout_pending() {
             let _ = self.app.settle_frame();
         }
+        self.app.settle_reveal_before_pointer();
         // A button let go after the pointer left the window happens nowhere:
         // it must not hover or reveal a tooltip at the last inside position.
         let p = self.resting_pointer();

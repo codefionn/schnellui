@@ -877,6 +877,18 @@ impl App {
         }
     }
 
+    /// Runs the frame passes when a reveal still waits for layout (a
+    /// composition or an edit that has to show its caret) before a pointer
+    /// event reads where things are. The reveal moves the page first, as it
+    /// does when a frame comes between them, so a press or a drag finds the
+    /// text and the controls where that frame puts them, and the reveal
+    /// shows what the input was about, not where the drag ends.
+    pub(crate) fn settle_reveal_before_pointer(&mut self) {
+        if !self.settling && schnellui::widgets::pending_reveal(&self.widgets).is_some() {
+            let _ = self.settle_frame();
+        }
+    }
+
     /// Runs the retained passes while keeping the resulting dirty channels alive.
     /// The native host uses this narrow seam to publish AccessKit changes and
     /// present pixels before retiring the frame; headless callers use [`App::frame`].
