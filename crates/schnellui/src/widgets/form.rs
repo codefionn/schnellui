@@ -295,6 +295,26 @@ fn set_invalid(
     true
 }
 
+/// Marks the rebuilt counterpart `id` of a field that wore
+/// [`StateFlags::INVALID`] again, when it is still required and empty. A
+/// rebuild (a theme switch, a remount) builds the field without the mark a
+/// blocked submit gave it; the error stays until the field gets a value, as it
+/// does without the rebuild. Returns whether anything changed.
+pub(crate) fn carry_invalid(
+    runtime: &Runtime,
+    scene: &mut Scene,
+    shaper: &mut TextShaper,
+    atlas: &mut GlyphAtlas,
+    id: WidgetId,
+) -> bool {
+    let required = scene
+        .a11y(id)
+        .is_some_and(|a| StateFlags(a.state).contains(StateFlags::REQUIRED));
+    required
+        && is_missing(runtime, scene, id)
+        && set_invalid(runtime, scene, shaper, atlas, id, true)
+}
+
 /// Clears `INVALID` on a field that just received a value, so the error outline
 /// does not outlive the mistake. The caller repaints right after; this only
 /// flips the bit, so the repaint it already does shows the clean outline.

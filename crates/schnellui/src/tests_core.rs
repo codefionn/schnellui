@@ -4084,6 +4084,38 @@ mod forms {
         assert!(invalid(&app, agree));
     }
 
+    /// A theme switch after a blocked submit rebuilds the form. The empty
+    /// required fields keep the error outline the submit gave them, as they
+    /// do without the switch, until they get a value.
+    #[test]
+    fn a_theme_rebuild_keeps_the_marks_of_a_blocked_submit() {
+        let submits = Rc::new(Cell::new(0));
+        let s = submits.clone();
+        let mut app = App::mount_themed(schnellui::theme::LIGHT, move || contact_form(s.clone()));
+        app.frame();
+        assert!(app.dispatch_click(submit_button(&app)));
+        assert_eq!(submits.get(), 0);
+        assert!(invalid(&app, input(&app, "Name")));
+        assert!(invalid(&app, input(&app, "Email")));
+
+        assert!(app.set_theme(schnellui::theme::DARK));
+        app.frame();
+        let (name, email, nick) = (
+            input(&app, "Name"),
+            input(&app, "Email"),
+            input(&app, "Nickname"),
+        );
+        assert!(invalid(&app, name), "the rebuild dropped the mark");
+        assert!(invalid(&app, email));
+        assert!(!invalid(&app, nick), "an optional field is never marked");
+        assert_eq!(border(&app, email), app.active_theme().invalid_color());
+
+        // A value still clears the mark on the rebuilt field.
+        assert!(app.focus(Some(email)));
+        type_text(&mut app, "a@b");
+        assert!(!invalid(&app, input(&app, "Email")));
+    }
+
     #[test]
     fn an_input_with_its_own_on_submit_keeps_enter() {
         let form = Rc::new(Cell::new(0));

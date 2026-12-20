@@ -198,6 +198,9 @@ impl App {
         let mut authored_candidates: Vec<WidgetId> = Vec::new();
         let mut has_dialogs = false;
         let mut has_scrolls = false;
+        // Fields a blocked submit marked invalid: the rebuild builds them
+        // without the mark.
+        let mut invalid_fields = Vec::new();
         let any_authored = previous.widgets.any_authored();
         for id in previous.scene.preorder() {
             let Some(node) = previous.scene.node(id) else {
@@ -217,6 +220,13 @@ impl App {
                     authored_candidates.push(id);
                 }
                 _ => {}
+            }
+            if previous
+                .scene
+                .a11y(id)
+                .is_some_and(|a| a11y::StateFlags(a.state).contains(a11y::StateFlags::INVALID))
+            {
+                invalid_fields.push(id);
             }
         }
         if let Some((focused, _)) = previous_focus {
@@ -260,7 +270,8 @@ impl App {
                 .chain(modal_ids)
                 .chain(previous_menu_opener)
                 .chain(previous_nav_start.map(|start| start.widget))
-                .chain(previous_reveal),
+                .chain(previous_reveal)
+                .chain(invalid_fields.iter().copied()),
         );
 
         if has_dialogs {
@@ -287,6 +298,15 @@ impl App {
                 .copied()
                 .filter_map(|previous_id| Some((previous_id, counterparts.get(previous_id)?))),
         );
+        for target in invalid_fields.iter().filter_map(|&id| counterparts.get(id)) {
+            schnellui::widgets::carry_invalid(
+                &self.widgets,
+                &mut self.scene,
+                &mut self.text,
+                &mut self.atlas,
+                target,
+            );
+        }
 
         // Focus on a row of a virtual list the rebuild mounts again waits for
         // that list to build the row; the rules below would move it elsewhere.
