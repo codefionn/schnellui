@@ -20,7 +20,7 @@
 extern crate self as schnellui;
 
 // Text engine. `parley-0-13` (default) wins when both features are on; the
-// `parley-0-11` feature exists for apps that also link Servo 0.8, whose ICU 2.1
+// `parley-0-11` feature exists for apps that also link Servo 0.8 or 0.9, whose ICU 2.1
 // pin rules out parley 0.12 and later.
 #[cfg(not(any(feature = "parley-0-13", feature = "parley-0-11")))]
 compile_error!(

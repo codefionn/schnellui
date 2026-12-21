@@ -385,7 +385,7 @@ impl SurfaceBoot {
             .iter()
             .copied()
             .find(|f| *f == wgpu::TextureFormat::Rgba8UnormSrgb)
-            .or_else(|| caps.formats.iter().copied().find(|f| f.is_srgb()))
+            .or_else(|| caps.formats.iter().copied().find(|f| f.has_srgb_suffix()))
             .unwrap_or_else(|| caps.formats.first().copied().unwrap_or(TARGET_FORMAT));
         let alpha_mode = caps
             .alpha_modes
@@ -567,7 +567,7 @@ impl SurfaceRenderer {
             self.core.sync_atlas(atlas);
         }
 
-        // wgpu 30 returns a `CurrentSurfaceTexture` enum (not a `Result`). Present a
+        // Since wgpu 30, this returns a `CurrentSurfaceTexture` enum (not a `Result`). Present a
         // `Success`/`Suboptimal` frame; reconfigure on `Outdated`/`Lost` and retry
         // once; skip on `Timeout`/`Occluded`/`Validation` — the caller reschedules.
         use wgpu::CurrentSurfaceTexture as Cst;
@@ -631,7 +631,7 @@ impl SurfaceRenderer {
         }
 
         self.core.queue.submit(Some(encoder.finish()));
-        // wgpu 30: present is a `Queue` method taking the acquired surface texture.
+        // Since wgpu 30, present is a `Queue` method taking the acquired surface texture.
         self.core.queue.present(frame);
     }
 }

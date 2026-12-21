@@ -12,20 +12,20 @@ default = []
 servo-engine = ["dep:cookie", "dep:dpi", "dep:servo"]
 
 [dependencies]
-cookie = { version = "0.18", optional = true }
+cookie = { version = "0.18.1", optional = true }
 dpi = { version = "0.1.1", optional = true }
 schnellui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror = ">=1.0.40, <3"
 url = { version = "2.5", features = ["serde"] }
-servo = { version = "0.8", optional = true }
+servo = { version = ">=0.8, <0.10", optional = true }
 
 [dev-dependencies]
 rustls = "0.23.27"
-tempfile = "3.10.1"
+tempfile = "3.20.0"
 
-# Servo 0.8 pins ICU 2.1. The main workspace's default parley 0.13 needs ICU 2.3,
+# Servo 0.8 and 0.9 pin ICU 2.1. The main workspace's default parley needs ICU 2.3,
 # and one lockfile holds only one ICU 2.x, so the Servo crates resolve here with
 # schnellui on parley 0.11.
 [workspace]

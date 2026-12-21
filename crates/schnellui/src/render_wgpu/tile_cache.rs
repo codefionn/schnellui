@@ -112,6 +112,7 @@ impl TileCache {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let texture = make("schnellui.cached_picture");

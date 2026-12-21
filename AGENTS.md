@@ -7,8 +7,8 @@ The framework lives in `crates/schnellui`. The macro is in `crates/schnellui-mac
 ## Checks
 
 - `scripts/ci.sh` is the gate. Run tests with `--test-threads=1` because the signal graph is process-global.
-- The Servo crates (`crates/schnellui-servo`, `examples/servo`) are a separate workspace rooted at `crates/schnellui-servo`, with its own lockfile. Servo 0.8 pins ICU 2.1, and schnellui's default parley 0.13 needs ICU 2.3, so they cannot share one. That workspace uses schnellui's `parley-0-11` feature. Run its commands with `--manifest-path crates/schnellui-servo/Cargo.toml`.
-- The text code has two paths: parley 0.13 (default feature `parley-0-13`) and parley 0.11 (`--no-default-features --features parley-0-11`). Check both after touching `crates/schnellui/src/text`.
+- The Servo crates (`crates/schnellui-servo`, `examples/servo`) are a separate workspace rooted at `crates/schnellui-servo`, with its own lockfile. Servo 0.8 and 0.9 pin ICU 2.1, and schnellui's default parley (0.13 or 0.14) needs ICU 2.3, so they cannot share one. That workspace uses schnellui's `parley-0-11` feature. Run its commands with `--manifest-path crates/schnellui-servo/Cargo.toml`.
+- The text code has two paths: parley 0.13/0.14 (default feature `parley-0-13`) and parley 0.11 (`--no-default-features --features parley-0-11`). Check both after touching `crates/schnellui/src/text`.
 
 ## Dependency versions
 

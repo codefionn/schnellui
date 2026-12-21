@@ -107,9 +107,9 @@ proptest.workspace = true
 
 [features]
 default = ["parley-0-13"]
-# Text engine. parley 0.13 is the default. parley 0.11 is for apps that also
-# link Servo 0.8: Servo pins ICU 2.1, and parley 0.12 and later need ICU 2.3.
-# With both on, 0.13 is used.
+# Text engine. parley 0.13 or 0.14 is the default. parley 0.11 is for apps that
+# also link Servo 0.8 or 0.9: Servo pins ICU 2.1, and parley 0.12 and later need
+# ICU 2.3. With both on, the newer parley is used.
 parley-0-13 = ["dep:parley"]
 parley-0-11 = ["dep:parley_0_11"]
 # Compiles and enables the localhost instrumentation server in optimized builds.

@@ -542,15 +542,23 @@ fn dispatch_pointer(webview: &WebView, event: BrowserPointerEvent) {
                 ),
                 BrowserWheelDelta::Pixels { x, y } => (x, y, WheelMode::DeltaPixel),
             };
-            InputEvent::Wheel(WheelEvent::new(
-                WheelDelta {
+            // Shift turns a vertical scroll into a horizontal one. Servo 0.9's
+            // `WheelEvent::new` does this from a modifiers argument that 0.8's lacks,
+            // so the swap happens here and the struct literal builds on both.
+            let (x, y) = if event.modifiers.shift && x == 0.0 {
+                (y, x)
+            } else {
+                (x, y)
+            };
+            InputEvent::Wheel(WheelEvent {
+                delta: WheelDelta {
                     x: f64::from(x),
                     y: f64::from(y),
                     z: 0.0,
                     mode,
                 },
                 point,
-            ))
+            })
         }
     };
     webview.notify_input_event(input);

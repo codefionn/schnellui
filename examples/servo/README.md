@@ -6,7 +6,7 @@ native toolbar, and forwards focused pointer, keyboard, wheel, focus, and IME
 events back to Servo.
 
 The Servo crates are a separate workspace rooted at `crates/schnellui-servo`
-(Servo 0.8 pins ICU 2.1, older than parley 0.13 needs), so the commands below
+(Servo 0.8 and 0.9 pin ICU 2.1, older than parley 0.13 needs), so the commands below
 name its manifest. Run them from the repository root.
 
 Run the deterministic built-in page interactively:
