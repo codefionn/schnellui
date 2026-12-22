@@ -9,15 +9,22 @@ use schnellui::widgets::{Button, Column, ListRow, Stack, Text};
 
 const LONG: &str = "a project name far too long for the narrow row it sits in";
 
-/// Visible glyphs in `id`'s paint: a shown tooltip adds its label's.
+/// Visible glyphs in the paint of `id` and of its children, where a list row
+/// keeps its tooltip: a shown tooltip adds its label's.
 fn glyphs(app: &App, id: WidgetId) -> usize {
-    app.scene().paint(id).map_or(0, |paint| {
+    let own = app.scene().paint(id).map_or(0, |paint| {
         paint
             .primitives
             .iter()
             .filter(|p| matches!(p, Primitive::GlyphQuad { color, .. } if color.a != 0))
             .count()
-    })
+    });
+    let children = app.scene().node(id).map(|node| node.children.clone());
+    own + children
+        .into_iter()
+        .flatten()
+        .map(|child| glyphs(app, child))
+        .sum::<usize>()
 }
 
 fn centre(app: &App, id: WidgetId) -> Point {
@@ -171,13 +178,14 @@ fn a_long_tooltip_wraps_inside_the_window() {
     let row = app.find_widget(Role::Button, Some(long.trim())).unwrap();
     app.update_pointer_proximity(centre(&app, row));
     app.frame();
-    let paint = app.scene().paint(row).unwrap();
-    // The tooltip's glyphs lie outside the row, which holds its own.
+    let tip = app.scene().node(row).unwrap().children[0];
+    let paint = app.scene().paint(tip).unwrap();
     let own = app.scene().layout(row).unwrap().rect;
     let (mut left, mut right, mut tops) = (f32::MAX, f32::MIN, Vec::new());
     for primitive in &paint.primitives {
         if let Primitive::GlyphQuad { rect, color, .. } = primitive {
-            if color.a != 0 && (rect.bottom() <= own.y || rect.y >= own.bottom()) {
+            if color.a != 0 {
+                assert!(rect.bottom() <= own.y || rect.y >= own.bottom());
                 left = left.min(rect.x);
                 right = right.max(rect.right());
                 tops.push((rect.y / 4.0).round() as i32);

@@ -259,8 +259,9 @@ pub(crate) fn placement_faults(runtime: &Runtime, scene: &Scene, view: Rect) -> 
         if !t.visible || scene.node(id).is_none() {
             continue;
         }
-        if let Some(Primitive::SolidRect { rect, .. }) =
-            scene.paint(id).and_then(|p| p.primitives.get(t.background))
+        if let Some(Primitive::SolidRect { rect, .. }) = scene
+            .paint(t.node.unwrap_or(id))
+            .and_then(|p| p.primitives.get(t.background))
         {
             if !inside(*rect) {
                 return Some(format!(

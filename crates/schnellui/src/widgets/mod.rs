@@ -578,6 +578,9 @@ struct HoverTooltipState {
     /// the pointer: the whole of a label cut with an ellipsis. See
     /// [`set_tooltip_on_focus`].
     on_focus: bool,
+    /// The node that holds the tooltip's primitives when they are not in the
+    /// host's own paint. See [`register_floating_tooltip`].
+    node: Option<WidgetId>,
 }
 
 /// Makes primitives `indices` of `id`'s own paint show only while its hover
@@ -713,7 +716,19 @@ fn position_hover_tooltip(runtime: &Runtime, scene: &mut Scene, id: WidgetId) {
         let registry = registry.borrow();
         (registry.hover_tooltips.get(id).copied(), registry.window)
     });
-    let Some(tooltip) = tooltip else { return };
+    if let Some(tooltip) = tooltip {
+        place_hover_tooltip(scene, id, &tooltip, window);
+    }
+}
+
+/// [`position_hover_tooltip`] for a caller that already holds the registry.
+fn place_hover_tooltip(
+    scene: &mut Scene,
+    id: WidgetId,
+    tooltip: &HoverTooltipState,
+    window: Option<Size>,
+) {
+    let painted = tooltip.node.unwrap_or(id);
     // The window bounds placement when the host has told us its size; the root's
     // box is the fallback, and can be larger than the window.
     let viewport = match window {
@@ -730,7 +745,7 @@ fn position_hover_tooltip(runtime: &Runtime, scene: &mut Scene, id: WidgetId) {
         return;
     };
     let Some(Primitive::SolidRect { rect, .. }) = scene
-        .paint(id)
+        .paint(painted)
         .and_then(|paint| paint.primitives.get(tooltip.background))
     else {
         return;
@@ -753,7 +768,7 @@ fn position_hover_tooltip(runtime: &Runtime, scene: &mut Scene, id: WidgetId) {
     if dx.abs() < 0.001 && dy.abs() < 0.001 {
         return;
     }
-    let paint = scene.paint_mut(id);
+    let paint = scene.paint_mut(painted);
     for primitive in &mut paint.primitives[tooltip.background..tooltip.glyph_end] {
         match primitive {
             Primitive::SolidRect { rect, .. }
@@ -784,6 +799,7 @@ fn emit_hover_tooltip(
     shaper: &mut TextShaper,
     atlas: &mut GlyphAtlas,
     id: WidgetId,
+    node: Option<WidgetId>,
     label: &str,
     button_size: Size,
     scale: f32,
@@ -814,7 +830,7 @@ fn emit_hover_tooltip(
         y: -tooltip_size.height - TOOLTIP_GAP,
     };
     let theme = theme_for(runtime, id);
-    let pd = scene.paint_mut(id);
+    let pd = scene.paint_mut(node.unwrap_or(id));
     let base_primitive_end = pd.primitives.len();
     let background = pd.primitives.len();
     pd.primitives.push(Primitive::SolidRect {
@@ -851,6 +867,7 @@ fn emit_hover_tooltip(
         extra_gap: 0.0,
         highlights: [None; 2],
         on_focus: false,
+        node,
     }
 }
 
@@ -891,10 +908,84 @@ pub(crate) fn register_hover_tooltip(
     target_size: Size,
     scale: f32,
 ) {
+    register_tooltip_on(
+        runtime,
+        scene,
+        shaper,
+        atlas,
+        id,
+        None,
+        label,
+        target_size,
+        scale,
+    );
+}
+
+/// [`register_hover_tooltip`] for a host that must not be painted as an overlay,
+/// such as a list row with controls laid over it. The tooltip gets a node of its
+/// own under the host: an overlay that is hidden until the tooltip shows, so it
+/// lies over sibling panels and outside the scroll viewport while the host stays
+/// in its place. The node has no layout box, so it takes no room and no press.
+// Grouping these into a parameter struct would only move the list around.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_floating_tooltip(
+    runtime: &Runtime,
+    scene: &mut Scene,
+    shaper: &mut TextShaper,
+    atlas: &mut GlyphAtlas,
+    id: WidgetId,
+    label: &str,
+    target_size: Size,
+    scale: f32,
+) {
     if label.is_empty() {
         return;
     }
-    let tooltip = emit_hover_tooltip(runtime, scene, shaper, atlas, id, label, target_size, scale);
+    let node = scene.insert(WidgetKind::Column, Some(id));
+    scene.set_placed_by_hand(node);
+    elevate_tooltip_host(scene, node);
+    scene.set_visible(node, false);
+    runtime.with(|registry| registry.borrow_mut().tooltip_nodes.insert(node, ()));
+    register_tooltip_on(
+        runtime,
+        scene,
+        shaper,
+        atlas,
+        id,
+        Some(node),
+        label,
+        target_size,
+        scale,
+    );
+}
+
+// Grouping these into a parameter struct would only move the list around.
+#[allow(clippy::too_many_arguments)]
+fn register_tooltip_on(
+    runtime: &Runtime,
+    scene: &mut Scene,
+    shaper: &mut TextShaper,
+    atlas: &mut GlyphAtlas,
+    id: WidgetId,
+    node: Option<WidgetId>,
+    label: &str,
+    target_size: Size,
+    scale: f32,
+) {
+    if label.is_empty() {
+        return;
+    }
+    let tooltip = emit_hover_tooltip(
+        runtime,
+        scene,
+        shaper,
+        atlas,
+        id,
+        node,
+        label,
+        target_size,
+        scale,
+    );
     runtime.with(|registry| {
         let mut registry = registry.borrow_mut();
         // A host that registers again, such as a cut label laid out anew,
@@ -1733,6 +1824,9 @@ struct WidgetRuntime {
     hover_tooltips: SecondaryMap<WidgetId, HoverTooltipState>,
     /// Dense index of `hover_tooltips` (walked on every pointer move).
     tooltip_ids: Vec<WidgetId>,
+    /// Nodes that hold only a tooltip's paint (see `register_floating_tooltip`).
+    /// Their host's bounds and interaction colours leave them out.
+    tooltip_nodes: SecondaryMap<WidgetId, ()>,
     /// The words of each hover tooltip, for tests and tools that read them back.
     /// A tooltip forgotten by [`forget_hover_tooltip`] keeps its buffer here
     /// for the next one, so only entries with a `hover_tooltips` entry count.
@@ -2047,6 +2141,7 @@ pub fn reset(runtime: &Runtime) {
         rt.tooltip_labels.clear();
         rt.drop_tips.clear();
         rt.tooltip_ids.clear();
+        rt.tooltip_nodes.clear();
         rt.tooltip_when.clear();
         rt.ring = None;
         rt.hover = None;
@@ -2184,6 +2279,7 @@ pub fn purge_nodes(runtime: &Runtime, scene: &mut Scene, nodes: &[WidgetId]) {
         purge_map!(rt.focus_within);
         purge_map!(rt.hover_tooltips);
         purge_map!(rt.tooltip_labels);
+        purge_map!(rt.tooltip_nodes);
         purge_map!(rt.drop_tips);
         purge_map!(rt.tooltip_when);
         purge_map!(rt.text_layouts);

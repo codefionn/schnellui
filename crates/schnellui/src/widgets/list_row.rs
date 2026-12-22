@@ -112,6 +112,7 @@ pub struct ListRow {
     subtitle_color: Option<Color>,
     value: Option<Cow<'static, str>>,
     tooltip: Option<Cow<'static, str>>,
+    tooltip_side: crate::widgets::TooltipSide,
     on_click: Option<ClickHandler>,
     context_menu: Option<ContextMenu>,
     meta_dot: Option<Color>,
@@ -149,6 +150,7 @@ impl ListRow {
             subtitle_color: None,
             value: None,
             tooltip: None,
+            tooltip_side: crate::widgets::TooltipSide::Above,
             on_click: None,
             context_menu: None,
             meta_dot: None,
@@ -321,6 +323,15 @@ impl ListRow {
     pub fn tooltip(mut self, label: impl Into<Cow<'static, str>>) -> ListRow {
         let label = label.into();
         self.tooltip = (!label.is_empty()).then_some(label);
+        self
+    }
+
+    /// Places the [`tooltip`](ListRow::tooltip), and the one of a text cut with
+    /// an ellipsis, on `side` of the row, as
+    /// [`Button::tooltip_side`](crate::widgets::Button::tooltip_side) does. Above
+    /// is the default; beside leaves the neighbouring rows readable.
+    pub fn tooltip_side(mut self, side: crate::widgets::TooltipSide) -> ListRow {
+        self.tooltip_side = side;
         self
     }
 
@@ -1002,7 +1013,9 @@ impl View for ListRow {
             this.tooltip.clone()
         };
         if let Some(label) = &label {
-            crate::widgets::register_hover_tooltip(
+            // Not in the row's own paint: controls laid over a row must stay
+            // on top of it, so the row itself cannot be lifted.
+            crate::widgets::register_floating_tooltip(
                 &ctx.runtime,
                 ctx.scene,
                 ctx.text,
@@ -1012,6 +1025,7 @@ impl View for ListRow {
                 size,
                 ctx.scale,
             );
+            crate::widgets::set_tooltip_side(&ctx.runtime, id, this.tooltip_side);
             if any_cut {
                 crate::widgets::set_tooltip_on_focus(&ctx.runtime, id);
             }

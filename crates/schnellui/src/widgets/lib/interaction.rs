@@ -80,10 +80,25 @@ fn focus_halo(ring: Color) -> Color {
     }
 }
 
+/// The tooltip of `id` whose primitives sit at the end of `id`'s own paint.
+fn own_paint_tooltip(
+    registry: &crate::widgets::WidgetRuntime,
+    id: WidgetId,
+) -> Option<&crate::widgets::HoverTooltipState> {
+    registry
+        .hover_tooltips
+        .get(id)
+        .filter(|tooltip| tooltip.node.is_none())
+}
+
 pub(crate) fn ordinary_primitive_end(runtime: &Runtime, id: WidgetId, pd: &PaintData) -> usize {
     runtime.with(|runtime| {
         let runtime = runtime.borrow();
-        if let Some(tooltip) = runtime.hover_tooltips.get(id) {
+        if runtime.tooltip_nodes.contains_key(id) {
+            return 0;
+        }
+        // A floating tooltip leaves its host's paint to the host.
+        if let Some(tooltip) = own_paint_tooltip(&runtime, id) {
             return tooltip.base_primitive_end.min(pd.primitives.len());
         }
 
@@ -128,6 +143,9 @@ fn paint_decoration_bounds(runtime: &Runtime, id: WidgetId, pd: &PaintData) -> (
     runtime.with(|rt| {
         let rt = rt.borrow();
         let mut washes = [usize::MAX; 3];
+        if rt.tooltip_nodes.contains_key(id) {
+            return (0, washes);
+        }
         for (slot, decoration) in [&rt.ring, &rt.active, &rt.hover].into_iter().enumerate() {
             if let Some((owner, position)) = decoration.as_ref().and_then(|d| d.background) {
                 if owner == id {
@@ -135,7 +153,7 @@ fn paint_decoration_bounds(runtime: &Runtime, id: WidgetId, pd: &PaintData) -> (
                 }
             }
         }
-        if let Some(tooltip) = rt.hover_tooltips.get(id) {
+        if let Some(tooltip) = own_paint_tooltip(&rt, id) {
             return (tooltip.base_primitive_end.min(pd.primitives.len()), washes);
         }
         let mut end = pd.primitives.len();
@@ -1001,7 +1019,11 @@ fn strip_applied_interaction(
                         }
                     }
                 }
-                if let Some(tooltip) = rt.hover_tooltips.get_mut(owner) {
+                if let Some(tooltip) = rt
+                    .hover_tooltips
+                    .get_mut(owner)
+                    .filter(|tooltip| tooltip.node.is_none())
+                {
                     if position < tooltip.background {
                         tooltip.background = tooltip.background.saturating_sub(1);
                         tooltip.glyph_start = tooltip.glyph_start.saturating_sub(1);
@@ -1394,7 +1416,11 @@ fn apply_interaction_style(
                     }
                 }
             }
-            if let Some(tooltip) = rt.hover_tooltips.get_mut(id) {
+            if let Some(tooltip) = rt
+                .hover_tooltips
+                .get_mut(id)
+                .filter(|tooltip| tooltip.node.is_none())
+            {
                 tooltip.base_primitive_end += 1;
                 if position <= tooltip.background {
                     tooltip.background += 1;
@@ -2492,20 +2518,25 @@ fn update_pointer_state(
                 };
                 // A cut label under the keyboard focus ring stays shown wherever
                 // the pointer goes.
-                let focused = tooltip.on_focus && ring == Some(id);
-                changed |= show_tooltip(
-                    scene,
-                    id,
-                    tooltip,
-                    allowed
-                        && !dragging
-                        && !own_menu_open
-                        && (focused
-                            || (!held
-                                && (may_show_tooltips || tooltip.visible)
-                                && rect.contains(point)
-                                && uncovered(scene, id, hit))),
-                );
+                // A floating tooltip is not cut with its host, so it goes
+                // when the host scrolls out of view.
+                let focused = tooltip.on_focus
+                    && ring == Some(id)
+                    && (tooltip.node.is_none() || !rect.is_empty());
+                let visible = allowed
+                    && !dragging
+                    && !own_menu_open
+                    && (focused
+                        || (!held
+                            && (may_show_tooltips || tooltip.visible)
+                            && rect.contains(point)
+                            && uncovered(scene, id, hit)));
+                // Layout placed it against where the host was drawn then; a
+                // scroll since has moved the host without a layout.
+                if visible && tooltip.node.is_some() {
+                    crate::widgets::place_hover_tooltip(scene, id, tooltip, registry.window);
+                }
+                changed |= show_tooltip(scene, id, tooltip, visible);
             }
             changed
         })
@@ -2785,8 +2816,11 @@ pub(super) fn show_tooltip(
         return false;
     }
     tooltip.visible = visible;
-    if let Some(Primitive::SolidRect { color, .. }) =
-        scene.paint_mut(id).primitives.get_mut(tooltip.background)
+    let painted = tooltip.node.unwrap_or(id);
+    if let Some(Primitive::SolidRect { color, .. }) = scene
+        .paint_mut(painted)
+        .primitives
+        .get_mut(tooltip.background)
     {
         *color = if visible {
             tooltip.background_color
@@ -2802,6 +2836,7 @@ pub(super) fn show_tooltip(
             *color = if visible { *shown } else { Color::TRANSPARENT };
         }
     }
+    let pd = scene.paint_mut(painted);
     for primitive in &mut pd.primitives[tooltip.glyph_start..tooltip.glyph_end] {
         if let Primitive::GlyphQuad { color, .. } = primitive {
             *color = if visible {
@@ -2815,7 +2850,10 @@ pub(super) fn show_tooltip(
     // is often a tooltip host too, at the same overlay level and later in order.
     // Raising the shown one keeps its label on top of every peer.
     if visible {
-        scene.bring_overlay_to_front(id);
+        scene.bring_overlay_to_front(painted);
+    }
+    if let Some(node) = tooltip.node {
+        scene.set_visible(node, visible);
     }
     // Only the tooltip's host is repainted: it is an overlay whose
     // retained instances already cover the label past its layout box.
