@@ -42,17 +42,30 @@ function patchAttributes(current, expected, stats) {
   }
 }
 
-function patchFormState(current, expected) {
+// An input method composes into the field the user is typing in. Writing its
+// value then ends the composition and drops the composed text, and the value
+// a patch carries is already stale while the user composes. So that field
+// keeps its value and is marked; the end of the composition asks for a fresh
+// patch.
+function patchValue(current, expected, composing, stats) {
+  if (current.value === expected.value) return;
+  if (current === composing) {
+    current.__schnelluiValueDeferred = true;
+    stats.deferred += 1;
+    return;
+  }
+  current.value = expected.value;
+}
+
+function patchFormState(current, expected, composing, stats) {
   switch (current.tagName) {
     case 'INPUT':
-      if (current.type !== 'file' && current.value !== expected.value) {
-        current.value = expected.value;
-      }
+      if (current.type !== 'file') patchValue(current, expected, composing, stats);
       current.checked = expected.checked;
       current.indeterminate = expected.indeterminate;
       break;
     case 'TEXTAREA':
-      if (current.value !== expected.value) current.value = expected.value;
+      patchValue(current, expected, composing, stats);
       break;
     case 'SELECT':
       current.selectedIndex = expected.selectedIndex;
@@ -67,9 +80,11 @@ function patchFormState(current, expected) {
 }
 
 // `importNode(node)` copies an expected node into the live document.
-function createReconciler(importNode) {
+// `composing` is the element an input method is composing in, or null.
+function createReconciler(importNode, composing) {
   const stats = {
     matches: false,
+    deferred: 0,
     attributes: 0,
     text: 0,
     inserted: 0,
@@ -187,7 +202,7 @@ function createReconciler(importNode) {
     }
     patchAttributes(current, expected, stats);
     patchChildren(current, expected);
-    patchFormState(current, expected);
+    patchFormState(current, expected, composing, stats);
   }
 
   function connected(node, root) {
@@ -231,8 +246,8 @@ function createReconciler(importNode) {
 
 // Patches `currentRoot` to match `expectedRoot`, keeping focus and selection
 // on the element with the same key if the browser dropped it while moving.
-function reconcileRoot(currentRoot, expectedRoot, importNode, activeElement) {
-  const reconciler = createReconciler(importNode);
+function reconcileRoot(currentRoot, expectedRoot, importNode, activeElement, composing = null) {
+  const reconciler = createReconciler(importNode, composing);
   const active = activeElement();
   const activeKey = nodeKey(active);
   const activePath = activeKey ? reconciler.keyPath(active, currentRoot) : null;
@@ -270,6 +285,22 @@ if (typeof document === 'undefined') {
 }
 if (globalThis.__schnelluiPatch) return;
 
+// The element an input method composes in. When its composition ends and a
+// patch skipped its value meanwhile, an input event sends the final text, so
+// the app's answer to it lands now that nothing composes.
+let composing = null;
+document.addEventListener('compositionstart', event => {
+  composing = event.target;
+}, true);
+document.addEventListener('compositionend', event => {
+  const target = event.target;
+  if (composing === target) composing = null;
+  if (target.__schnelluiValueDeferred) {
+    delete target.__schnelluiValueDeferred;
+    target.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+}, true);
+
 // Applies one update. `bodyHtml` is the markup inside #schnellui-root;
 // `styleText` is the full stylesheet, or null when it has not changed.
 globalThis.__schnelluiPatch = (bodyHtml, styleText) => {
@@ -299,7 +330,8 @@ globalThis.__schnelluiPatch = (bodyHtml, styleText) => {
     currentRoot,
     expectedRoot,
     node => document.importNode(node, true),
-    () => document.activeElement
+    () => document.activeElement,
+    composing
   );
   window.__schnelluiLastDomDiff = stats;
   // Spotlight geometry lives outside the DOM, so a patch can move a target

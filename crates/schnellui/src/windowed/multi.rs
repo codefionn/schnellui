@@ -318,6 +318,7 @@ impl WindowedApp {
             cursor_icon: UiCursorIcon::Default,
             cursor_synced_key: None,
             ime_area: None,
+            ime_purpose: crate::ImePurpose::Normal,
             glyph_atlas_id,
             interaction_trace: None,
             remount_trigger: "startup",

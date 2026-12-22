@@ -453,6 +453,7 @@ fn windowed_host(
         cursor_icon: Default::default(),
         cursor_synced_key: None,
         ime_area: None,
+        ime_purpose: crate::ImePurpose::Normal,
         glyph_atlas_id,
         interaction_trace: None,
         remount_trigger: "startup",
@@ -1308,6 +1309,46 @@ mod ime {
         assert_eq!(host.ime_area, None);
         host.on_ime(Ime::Commit("x".into()));
         assert_eq!(*typed.borrow(), "日本語");
+    }
+
+    /// A password field asks the input method not to learn or suggest what
+    /// is typed; focus moving to a plain field or off text asks again.
+    #[test]
+    fn a_password_field_sets_the_ime_purpose() {
+        use crate::widgets::PasswordInput;
+        use crate::ImePurpose;
+
+        let view = Column::new()
+            .gap(8.0)
+            .child(TextInput::new("").label("Name"))
+            .child(PasswordInput::new("").label("Secret"))
+            .child(Button::new("Go").on_click(|| {}));
+        let mut app = App::mount_with_size(view, 400, 200);
+        app.frame();
+        let mut host = super::windowed_host(app, None);
+        let secret = host
+            .app
+            .find_widget(Role::PasswordInput, Some("Secret"))
+            .unwrap();
+        let name = host.app.find_widget(Role::TextInput, Some("Name")).unwrap();
+        let go = host.app.find_widget(Role::Button, Some("Go")).unwrap();
+
+        assert!(host.app.focus(Some(secret)));
+        host.sync_ime();
+        assert!(host.ime_area.is_some());
+        assert_eq!(host.ime_purpose, ImePurpose::Password);
+
+        assert!(host.app.focus(Some(name)));
+        host.sync_ime();
+        assert_eq!(host.ime_purpose, ImePurpose::Normal);
+
+        assert!(host.app.focus(Some(secret)));
+        host.sync_ime();
+        assert_eq!(host.ime_purpose, ImePurpose::Password);
+        assert!(host.app.focus(Some(go)));
+        host.sync_ime();
+        assert_eq!(host.ime_area, None);
+        assert_eq!(host.ime_purpose, ImePurpose::Normal);
     }
 }
 

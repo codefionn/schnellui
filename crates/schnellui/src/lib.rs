@@ -508,6 +508,18 @@ pub enum RawImeEvent {
     Commit(String),
 }
 
+/// What the focused field asks the input method for. The native host passes
+/// it to the window, so an on-screen keyboard or input method can stop
+/// predicting, learning or showing the text of a password.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImePurpose {
+    /// Ordinary text.
+    #[default]
+    Normal,
+    /// A password field: the input method should not remember or suggest it.
+    Password,
+}
+
 /// Clipboard operation offered to a focused raw surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FocusedClipboardEvent {

@@ -402,6 +402,21 @@ impl App {
         (text_field || raw_surface).then(|| self.scene.composited_rect(id))
     }
 
+    /// What the focused field asks the input method for: [`ImePurpose::Password`]
+    /// on a password field, [`ImePurpose::Normal`] everywhere else. A raw
+    /// surface that takes input-method events gets `Normal`.
+    pub fn ime_purpose(&self) -> ImePurpose {
+        let password = self
+            .focused_widget()
+            .and_then(|id| self.scene.a11y(id))
+            .is_some_and(|a| a.role == a11y::Role::PasswordInput.as_u16());
+        if password {
+            ImePurpose::Password
+        } else {
+            ImePurpose::Normal
+        }
+    }
+
     fn focused_input_binding_index(&self, role: u16, name: Option<&str>) -> Option<usize> {
         self.focused_input_bindings.iter().position(|binding| {
             binding.role == role

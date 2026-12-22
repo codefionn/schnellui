@@ -692,6 +692,9 @@ struct WindowedApp {
     /// Logical area last handed to the input method, `None` while it is off.
     /// Focus on a text field turns it on; focus anywhere else turns it off.
     ime_area: Option<schnellui::scene::Rect>,
+    /// Purpose last handed to the input method: a password field asks it not
+    /// to learn or suggest what is typed.
+    ime_purpose: crate::ImePurpose,
     /// Identity of the glyph atlas the renderer last saw. A remount or theme
     /// rebuild that carried the atlas over keeps it, so no texture reset is needed.
     glyph_atlas_id: u64,

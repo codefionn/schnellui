@@ -928,13 +928,25 @@ impl WindowedApp {
     }
 
     /// Turns the input method on while a text field has focus and keeps its
-    /// window over that field; turns it off when focus moves elsewhere.
+    /// window over that field; turns it off when focus moves elsewhere. A
+    /// password field tells the input method so before it turns on.
     pub(super) fn sync_ime(&mut self) {
         let area = self.app.ime_area();
-        if area == self.ime_area {
+        let purpose = if area.is_some() {
+            self.app.ime_purpose()
+        } else {
+            crate::ImePurpose::Normal
+        };
+        if area == self.ime_area && purpose == self.ime_purpose {
             return;
         }
         if let Some(window) = &self.window {
+            if purpose != self.ime_purpose {
+                window.set_ime_purpose(match purpose {
+                    crate::ImePurpose::Normal => winit::window::ImePurpose::Normal,
+                    crate::ImePurpose::Password => winit::window::ImePurpose::Password,
+                });
+            }
             if area.is_some() != self.ime_area.is_some() {
                 window.set_ime_allowed(area.is_some());
             }
@@ -950,6 +962,7 @@ impl WindowedApp {
             }
         }
         self.ime_area = area;
+        self.ime_purpose = purpose;
     }
 
     /// Scene state `sync_cursor` resolves against.
@@ -1086,6 +1099,10 @@ impl WindowedApp {
                 "width": rect.width,
                 "height": rect.height,
             })),
+            "ime_purpose": match self.ime_purpose {
+                crate::ImePurpose::Normal => "normal",
+                crate::ImePurpose::Password => "password",
+            },
             "hit_path": self.hit_path_now(point),
             "remounts": {
                 "total": self.remount_count,
@@ -2189,6 +2206,7 @@ pub fn run(
         cursor_icon: UiCursorIcon::Default,
         cursor_synced_key: None,
         ime_area: None,
+        ime_purpose: crate::ImePurpose::Normal,
         glyph_atlas_id: app_atlas_id,
         interaction_trace,
         remount_trigger: "startup",
@@ -2301,6 +2319,7 @@ pub(crate) fn run_headless(
         cursor_icon: UiCursorIcon::Default,
         cursor_synced_key: None,
         ime_area: None,
+        ime_purpose: crate::ImePurpose::Normal,
         glyph_atlas_id: app_atlas_id,
         interaction_trace,
         remount_trigger: "startup",

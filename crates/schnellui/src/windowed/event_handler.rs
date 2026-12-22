@@ -646,6 +646,7 @@ impl WindowedApp {
         self.left_pointer_down = false;
         self.raw_pointer_capture.clear();
         self.ime_area = None;
+        self.ime_purpose = crate::ImePurpose::Normal;
         self.cursor_synced_key = None;
         self.accessibility_full_update_pending = true;
     }

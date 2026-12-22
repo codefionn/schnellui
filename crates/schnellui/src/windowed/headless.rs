@@ -158,6 +158,7 @@ impl HeadlessHost {
                 cursor_icon: Default::default(),
                 cursor_synced_key: None,
                 ime_area: None,
+                ime_purpose: crate::ImePurpose::Normal,
                 glyph_atlas_id,
                 interaction_trace: None,
                 remount_trigger: "startup",

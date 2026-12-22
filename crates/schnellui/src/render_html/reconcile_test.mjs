@@ -88,12 +88,37 @@ function importNode(node) {
   for (const child of node.childNodes) copy.appendChild(importNode(child));
   return copy;
 }
-const patch = (current, expected) =>
-  reconcileRoot(current, expected, importNode, () => doc.activeElement);
+const patch = (current, expected, composing = null) =>
+  reconcileRoot(current, expected, importNode, () => doc.activeElement, composing);
 const item = (key, label = key) => el('li', { 'data-sui-key': key }, [text(label)]);
 const order = root => root.childNodes.map(c => c.getAttribute('data-sui-key'));
 
 const tests = {
+  'a field an input method composes in keeps its value'() {
+    const field = (value, tag = 'input') => {
+      const node = el(tag, { 'data-sui-key': tag });
+      node.value = value;
+      return node;
+    };
+    const input = field('にほ');
+    const area = field('にほ', 'textarea');
+    const current = el('div', {}, [input, area]);
+    input.focus();
+    // A patch answering an earlier input event carries a stale value.
+    let stats = patch(current, el('div', {}, [field('に'), field('に', 'textarea')]), input);
+    assert.equal(input.value, 'にほ', 'the composing input keeps the composed text');
+    assert.equal(input.__schnelluiValueDeferred, true);
+    assert.equal(area.value, 'に', 'a field that does not compose takes the value');
+    assert.equal(stats.deferred, 1);
+    // Once the composition ends, the value is written again.
+    stats = patch(current, el('div', {}, [field('日本'), field('に', 'textarea')]));
+    assert.equal(input.value, '日本');
+    assert.equal(stats.deferred, 0);
+    // A textarea composes the same way.
+    area.value = 'ほ';
+    patch(current, el('div', {}, [field('日本'), field('x', 'textarea')]), area);
+    assert.equal(area.value, 'ほ');
+  },
   'keyed reorder of 1000 children keeps every node'() {
     const keys = Array.from({ length: 1000 }, (_, i) => `k${i}`);
     const current = el('ul', {}, keys.map(k => item(k)));
