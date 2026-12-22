@@ -29,7 +29,8 @@ All optional backends and instrumentation gates live behind Cargo features on `s
 | `render-html` | Off | Semantic HTML/CSS renderer (`schnellui::render_html`), WASM DOM patching, and headless Chromium capture (`chromiumoxide`). |
 | `ssr` | Off | Server-side rendering (`SsrChain`, `HydrationKey`, `HtmlRouter`, `SsrRoute`, `SsrAuthorize`). Implies `render-html`. |
 | `render-android` | Off | Native Android view op-buffer renderer (`schnellui::render_android`) and `android_app!` JNI export macro. |
-| `debug-instrumentation` | Debug builds only | Compiles and starts the local debug HTTP/Unix-socket server in `--release` builds. Debug builds enable it automatically unless `SCHNELLUI_DEBUG_SERVER=off`. |
+| `debug` | On | Includes the live debug server and interaction tracing when debug assertions are enabled. Standard release builds omit both. |
+| `debug-instrumentation` | Off | Explicitly includes the same diagnostics even in release builds. Set `SCHNELLUI_DEBUG_SERVER=off` to disable server startup. |
 | `count-allocations` | Off | Links the closure-scoped `allocation-counter` global allocator for allocation budget tests. |
 | `fuzzing` | Off | Exposes headless fuzzing and invariant probes (`schnellui::testing::fuzz`). |
 

@@ -160,7 +160,6 @@ impl HeadlessHost {
                 ime_area: None,
                 glyph_atlas_id,
                 interaction_trace: None,
-                _debug_server: None,
                 remount_trigger: "startup",
                 remount_count: 0,
                 subtree_replacement_count: 0,

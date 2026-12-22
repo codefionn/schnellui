@@ -17,7 +17,7 @@ esac
 # Native core tests run serially because the signal graph is process-global.
 cargo fmt --all -- --check
 cargo test --locked \
-    -p schnellui-view-parser -p schnellui-macro -p schnellui \
+    -p schnellui-view-parser -p schnellui-macro -p schnellui -p schnellui-debug \
     -p schnellui-icons-md -p schnellui-bench -- --test-threads=1
 # The parley 0.11 text path, which the Servo workspace builds on.
 cargo test --locked -p schnellui --no-default-features --features parley-0-11 --lib text -- --test-threads=1

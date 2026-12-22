@@ -1,6 +1,5 @@
-use super::event_handler::{raw_capture_target_survives, EventTail};
+use super::event_handler::raw_capture_target_survives;
 use super::*;
-use crate::debug_server::DebugDropFiles;
 use crate::FileDropEvent;
 
 /// What the platform adapter last received, kept to decide the next update.
@@ -346,11 +345,21 @@ impl WindowedApp {
         }
     }
 
+    /// A constant None in builds without instrumentation, so callers can
+    /// discard the code constructing interaction records.
+    pub(super) fn active_trace(&self) -> Option<&InteractionRecorder> {
+        if crate::LIVE_DEBUG {
+            self.interaction_trace.as_ref()
+        } else {
+            None
+        }
+    }
+
     /// The pointer/hit/focus/capture state recorded with trace events. Building it
     /// walks the hit path and serializes JSON, so it is skipped (`Null`) unless a
     /// trace recorder is open; the value is only ever consumed by `trace`.
     pub(super) fn interaction_snapshot(&self, point: Point) -> Value {
-        if self.interaction_trace.is_none() {
+        if self.active_trace().is_none() {
             return Value::Null;
         }
         self.build_interaction_snapshot(point)
@@ -396,7 +405,7 @@ impl WindowedApp {
     /// Like [`Self::trace`], but builds the payload only when a trace recorder is
     /// open, so the JSON maps cost nothing while tracing is off.
     pub(super) fn trace_with(&mut self, event: &'static str, payload: impl FnOnce(&Self) -> Value) {
-        if self.interaction_trace.is_some() {
+        if self.active_trace().is_some() {
             let payload = payload(self);
             self.trace(event, payload);
         }
@@ -412,7 +421,7 @@ impl WindowedApp {
         key: impl FnOnce() -> String,
         input: KeyTrace<'_>,
     ) {
-        let Some(trace) = &self.interaction_trace else {
+        let Some(trace) = self.active_trace() else {
             return;
         };
         let include_text = trace.includes_text();
@@ -445,7 +454,7 @@ impl WindowedApp {
         target: schnellui::a11y::accesskit_reexport::NodeId,
         value: Option<&str>,
     ) {
-        let Some(trace) = &self.interaction_trace else {
+        let Some(trace) = self.active_trace() else {
             return;
         };
         let include_text = trace.includes_text();
@@ -755,13 +764,15 @@ impl WindowedApp {
         }
         let pointer = self.resting_pointer();
         let _ = self.app.update_pointer_proximity(pointer);
-        self.remount_count = self.remount_count.saturating_add(1);
-        let reason_count = self
-            .remount_counts_by_reason
-            .entry(reason.to_string())
-            .or_default();
-        *reason_count = reason_count.saturating_add(1);
-        self.last_remount = Some((reason.to_string(), self.remount_trigger));
+        if crate::LIVE_DEBUG || cfg!(feature = "fuzzing") {
+            self.remount_count = self.remount_count.saturating_add(1);
+            let reason_count = self
+                .remount_counts_by_reason
+                .entry(reason.to_string())
+                .or_default();
+            *reason_count = reason_count.saturating_add(1);
+            self.last_remount = Some((reason.to_string(), self.remount_trigger));
+        }
         let after = self.interaction_snapshot(point);
         self.trace_with("remount", |this| {
             json!({
@@ -1028,7 +1039,15 @@ impl WindowedApp {
         }
         self.cursor_icon = next;
     }
+}
 
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
+impl WindowedApp {
     pub(super) fn settle_debug_command(&mut self) {
         self.on_redraw_requested();
         self.sync_cursor();
@@ -1132,7 +1151,7 @@ impl WindowedApp {
     /// Moves the pointer through the window's own `CursorMoved` handler, so
     /// hover, drags, sliders, text selection and dialog moves see the same
     /// events a real mouse sends. Returns the handler's epilogue request.
-    fn debug_cursor_moved(&mut self, point: Point) -> Result<EventTail, String> {
+    fn debug_cursor_moved(&mut self, point: Point) -> Result<event_handler::EventTail, String> {
         self.check_debug_point(point)?;
         let scale = f64::from(self.app.scale());
         self.remount_trigger = "pointer_move";
@@ -1158,8 +1177,8 @@ impl WindowedApp {
 
     /// What `window_event` runs after a pointer handler: the remount poll the
     /// handler's tail asks for, then a settled frame.
-    fn finish_debug_pointer(&mut self, tail: EventTail) {
-        if tail == EventTail::Normal {
+    fn finish_debug_pointer(&mut self, tail: event_handler::EventTail) {
+        if tail == event_handler::EventTail::Normal {
             self.poll_remount();
         }
         self.settle_debug_command();
@@ -1320,6 +1339,7 @@ impl WindowedApp {
 
     /// Input-method events through the window's `Ime` handler.
     fn handle_debug_ime(&mut self, request: &DebugIme) -> DebugReply {
+        use winit::event::Ime;
         self.remount_trigger = "ime";
         let events = match request {
             DebugIme::Preedit { text, cursor } => {
@@ -1559,7 +1579,9 @@ impl WindowedApp {
             json!({ "changed": changed, "status": self.debug_status() }),
         )
     }
+}
 
+impl WindowedApp {
     /// Runs what the system menu reported: an action's handler, or the host's
     /// own clipboard, undo or select-all path for an edit item (a schnellui
     /// window has no `NSTextView`, so the native selectors would find nothing).
@@ -1583,7 +1605,15 @@ impl WindowedApp {
             },
         }
     }
+}
 
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
+impl WindowedApp {
     /// The menu tree the app set, and whether the system shows it.
     fn debug_global_menu(&self) -> Value {
         fn menu_json(menu: &crate::platform::Menu) -> Value {
@@ -1653,7 +1683,9 @@ impl WindowedApp {
             json!({ "accepted": accepted, "status": self.debug_status() }),
         )
     }
+}
 
+impl WindowedApp {
     /// Runs the app's file drop handler and rebuilds the view when it ran.
     pub(super) fn apply_file_drop(&mut self, event: FileDropEvent) -> bool {
         self.remount_trigger = "file_drop";
@@ -1693,7 +1725,15 @@ impl WindowedApp {
             self.apply_file_drop(FileDropEvent::Cancelled);
         }
     }
+}
 
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
+impl WindowedApp {
     fn handle_debug_global_menu_item(&mut self, request: &DebugGlobalMenuItem) -> DebugReply {
         if self.app.global_menu().find_action(&request.id).is_none() {
             return DebugReply::error(404, format!("no global menu item {:?}", request.id));
@@ -1811,6 +1851,13 @@ impl WindowedApp {
                     Err(error) => DebugReply::error(503, error.to_string()),
                 }
             }
+            DebugCommand::Frame => {
+                self.settle_debug_command();
+                match self.app.render_rgba8() {
+                    Some(rgba) => DebugReply::frame(self.app.render_size(), &rgba),
+                    None => DebugReply::error(503, "offscreen renderer unavailable"),
+                }
+            }
             DebugCommand::Action(request) => self.handle_debug_action(request),
             DebugCommand::PointerMove(point) => {
                 let changed = match self.move_debug_pointer(&point) {
@@ -1884,7 +1931,9 @@ impl WindowedApp {
             }
         }
     }
+}
 
+impl WindowedApp {
     /// Translates a pressed key into a [`UiKey`] and routes it through
     /// [`App::dispatch_key`] — the standard-browser keyboard path (SOUL §6.3):
     /// Tab focus traversal, Enter/Space activation, slider and radio arrows,
@@ -2055,8 +2104,7 @@ pub fn run(
     // as the logical→physical factor for the window).
     let scale = app.scale();
     let logical = app.size();
-    let pw = (logical.width * scale).round().max(1.0) as u32;
-    let ph = (logical.height * scale).round().max(1.0) as u32;
+    let (pw, ph) = app.render_size();
     let mut interaction_trace = InteractionRecorder::open(app.interaction_trace.clone())?;
     if let Some(trace) = &mut interaction_trace {
         trace.record(
@@ -2084,7 +2132,13 @@ pub fn run(
             _ => true,
         }
     });
-    let debug_server = if crate::debug_server::enabled() {
+    #[cfg(any(
+        test,
+        feature = "fuzzing",
+        all(debug_assertions, feature = "debug"),
+        feature = "debug-instrumentation"
+    ))]
+    let _debug_server = if crate::debug_server::enabled() {
         let proxy = event_loop_proxy.clone();
         match crate::debug_server::start(title, move |request| {
             proxy.send_event(PlatformEvent::Debug(request)).is_ok()
@@ -2137,7 +2191,6 @@ pub fn run(
         ime_area: None,
         glyph_atlas_id: app_atlas_id,
         interaction_trace,
-        _debug_server: debug_server,
         remount_trigger: "startup",
         remount_count: 0,
         subtree_replacement_count: 0,
@@ -2166,6 +2219,26 @@ pub fn run(
     Ok(())
 }
 
+#[cfg(not(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+)))]
+pub(crate) fn run_headless(
+    _app: App,
+    _title: &str,
+    _remount: Option<Box<dyn FnMut(Size) -> Option<WindowUpdate>>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err("headless windowed mode requires debug instrumentation".into())
+}
+
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
 /// Drives the windowed host on the current thread using an offscreen scene and
 /// the same debug commands, remount hook, and controller wake as the native host.
 pub(crate) fn run_headless(
@@ -2179,8 +2252,7 @@ pub(crate) fn run_headless(
 
     let scale = app.scale();
     let logical = app.size();
-    let pw = (logical.width * scale).round().max(1.0) as u32;
-    let ph = (logical.height * scale).round().max(1.0) as u32;
+    let (pw, ph) = app.render_size();
     let mut interaction_trace = InteractionRecorder::open(app.interaction_trace.clone())?;
     if let Some(trace) = &mut interaction_trace {
         trace.record(
@@ -2231,7 +2303,6 @@ pub(crate) fn run_headless(
         ime_area: None,
         glyph_atlas_id: app_atlas_id,
         interaction_trace,
-        _debug_server: Some(debug_server),
         remount_trigger: "startup",
         remount_count: 0,
         subtree_replacement_count: 0,
@@ -2278,6 +2349,12 @@ pub(crate) fn run_headless(
     Ok(())
 }
 
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
 impl WindowedApp {
     /// The first pass of the offscreen loop: draws the primary window and
     /// opens the windows the app queued before the run. Those queued no wake,
@@ -2454,6 +2531,12 @@ impl WindowedApp {
 
 /// The raw key event a named debug key stands for, as a keyboard would send
 /// it; `None` for names without one.
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
 fn debug_raw_key(name: &str, request: &DebugKey) -> Option<RawKeyEvent> {
     use crate::raw_keyboard::{Key, KeyCode, KeyLocation, NamedKey, PhysicalKey};
     let (named, code) = match name {

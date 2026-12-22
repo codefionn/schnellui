@@ -2,7 +2,9 @@
 
 SchnellUI's native host can write an eagerly flushed JSONL trace of pointer
 routing, cursor selection, focus, pointer capture, and structural remounts. The
-trace is opt-in and adds no event-path work when disabled.
+trace is opt-in and adds no event-path work when disabled. It requires the
+default `debug` feature with debug assertions or the explicit
+`debug-instrumentation` feature for release builds.
 
 ## Enable a trace
 

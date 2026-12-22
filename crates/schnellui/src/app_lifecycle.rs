@@ -75,9 +75,11 @@ impl App {
     ///
     /// The trace covers semantic hit paths, focus, cursor selection, raw pointer
     /// capture, drag state, and structural remounts. Configuration is consumed
-    /// when a `run_windowed*` method starts; it has no headless rendering cost.
+    /// when a `run_windowed*` method starts. This is a no-op without debug instrumentation.
     pub fn set_interaction_trace(&mut self, trace: InteractionTrace) {
-        self.interaction_trace = Some(trace);
+        if crate::LIVE_DEBUG {
+            self.interaction_trace = Some(trace);
+        }
     }
 
     /// The logical viewport size.

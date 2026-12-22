@@ -455,7 +455,6 @@ fn windowed_host(
         ime_area: None,
         glyph_atlas_id,
         interaction_trace: None,
-        _debug_server: None,
         remount_trigger: "startup",
         remount_count: 0,
         subtree_replacement_count: 0,
@@ -4343,6 +4342,16 @@ mod multi_window {
             .host
             .route_debug_command(None, Some(key.id()), DebugCommand::Screenshot);
         assert_eq!((png.status, png.content_type), (200, "image/png"));
+        let frame = rig
+            .host
+            .route_debug_command(None, Some(key.id()), DebugCommand::Frame);
+        assert_eq!(frame.status, 200);
+        let header =
+            b"P7\nWIDTH 240\nHEIGHT 120\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";
+        assert_eq!(
+            frame.body.strip_prefix(header).unwrap().len(),
+            240 * 120 * 4
+        );
         let unknown = rig
             .host
             .route_debug_command(None, Some(99), DebugCommand::Status);

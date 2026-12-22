@@ -174,6 +174,12 @@ impl ApplicationHandler<PlatformEvent> for WindowedApp {
                     window.request_redraw();
                 }
             }
+            #[cfg(any(
+                test,
+                feature = "fuzzing",
+                all(debug_assertions, feature = "debug"),
+                feature = "debug-instrumentation"
+            ))]
             PlatformEvent::Debug(request) => {
                 self.remount_trigger = "debug_instrumentation";
                 let reply =
@@ -744,7 +750,7 @@ impl WindowedApp {
     fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) -> EventTail {
         // Traced before any handler can consume it, with the same record a
         // debug key produces. Skipped without a recorder: no format, no JSON.
-        if self.interaction_trace.is_some() {
+        if self.active_trace().is_some() {
             let ctrl = self.modifiers.control_key() || self.control_pressed;
             self.trace_key_input(
                 "window",
@@ -952,8 +958,7 @@ impl WindowedApp {
         let p = self.cursor_logical();
         self.app.settle_reveal_before_pointer();
         if self
-            .interaction_trace
-            .as_ref()
+            .active_trace()
             .is_some_and(InteractionRecorder::includes_pointer_moves)
         {
             let snapshot = self.interaction_snapshot(p);

@@ -1,5 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,7 +15,7 @@ use accesskit_winit::{
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(not(target_os = "android"))]
@@ -47,10 +53,16 @@ use super::{
     RawInputState, RawKeyEvent, RawModifiers, RawPointerAction, RawPointerButton, RawWheelDelta,
     Shortcut, UiKey,
 };
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
 use crate::debug_server::{
-    DebugAction, DebugButton, DebugCommand, DebugDrag, DebugGlobalMenuItem, DebugGlobalShortcut,
-    DebugIme, DebugKey, DebugPoint, DebugPress, DebugReply, DebugRequest, DebugResize, DebugServer,
-    DebugTarget, DebugWheel, DebugWheelUnit,
+    DebugAction, DebugButton, DebugCommand, DebugDrag, DebugDropFiles, DebugGlobalMenuItem,
+    DebugGlobalShortcut, DebugIme, DebugKey, DebugPoint, DebugPress, DebugReply, DebugRequest,
+    DebugResize, DebugTarget, DebugWheel, DebugWheelUnit,
 };
 use crate::interaction_debug::InteractionRecorder;
 use crate::{Remount, SubtreeReplacement, WindowUpdate};
@@ -74,6 +86,12 @@ enum PlatformEvent {
     FocusRequested,
     /// The app's own title bar asked the window to minimize, maximize or close.
     Window(WindowRequest),
+    #[cfg(any(
+        test,
+        feature = "fuzzing",
+        all(debug_assertions, feature = "debug"),
+        feature = "debug-instrumentation"
+    ))]
     Debug(DebugRequest),
     /// An event for a secondary window, sent through its own redraw signal.
     ForWindow(crate::WindowKey, Box<PlatformEvent>),
@@ -122,6 +140,12 @@ pub enum WindowRequest {
 #[derive(Clone)]
 enum WakeTarget {
     Window(EventLoopProxy<PlatformEvent>),
+    #[cfg(any(
+        test,
+        feature = "fuzzing",
+        all(debug_assertions, feature = "debug"),
+        feature = "debug-instrumentation"
+    ))]
     Headless(mpsc::Sender<PlatformEvent>),
     /// A secondary window's wake: the host's own, with the window's key on
     /// every event.
@@ -132,6 +156,12 @@ impl WakeTarget {
     fn send(&self, event: PlatformEvent) -> bool {
         match self {
             Self::Window(proxy) => proxy.send_event(event).is_ok(),
+            #[cfg(any(
+                test,
+                feature = "fuzzing",
+                all(debug_assertions, feature = "debug"),
+                feature = "debug-instrumentation"
+            ))]
             Self::Headless(sender) => sender.send(event).is_ok(),
             // The redraw wake is the frequent one, so it goes unboxed.
             Self::Child(host, key) => match event {
@@ -150,6 +180,12 @@ impl RedrawSignal {
         self.install_wake(WakeTarget::Window(proxy));
     }
 
+    #[cfg(any(
+        test,
+        feature = "fuzzing",
+        all(debug_assertions, feature = "debug"),
+        feature = "debug-instrumentation"
+    ))]
     fn install_headless(&self, sender: mpsc::Sender<PlatformEvent>) {
         self.install_wake(WakeTarget::Headless(sender));
     }
@@ -331,6 +367,12 @@ fn rect_json(rect: schnellui::scene::Rect) -> Value {
 
 /// The live accessibility tree with each node's window-space `rect`
 /// ([`screen_rect`]), as `GET /v1/tree` serves it.
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
 fn debug_tree_json(scene: &schnellui::scene::Scene) -> Value {
     fn add_rects(scene: &schnellui::scene::Scene, value: &mut Value) {
         let Some(object) = value.as_object_mut() else {
@@ -655,8 +697,6 @@ struct WindowedApp {
     glyph_atlas_id: u64,
     /// Structured JSONL recorder; absent is a zero-work steady state.
     interaction_trace: Option<InteractionRecorder>,
-    /// Localhost command bridge, present by default only in debug builds.
-    _debug_server: Option<DebugServer>,
     /// Stable event category whose callback caused the latest remount poll.
     remount_trigger: &'static str,
     /// Monotonic count of accepted structural remounts.

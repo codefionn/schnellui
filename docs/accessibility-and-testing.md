@@ -157,7 +157,7 @@ For interactive multi-step flows (typing, IME preedit/commit, hovering, dragging
 
 - Opens **no native window**, requires **no Xvfb/compositor**, and never touches the user's focus or system clipboard.
 - Executes every command synchronously on the UI thread and settles a frame before replying — no arbitrary sleeps needed.
-- Supports `status`, `tree`, `snapshot`, `capture`, `wait`, `click`, `action`, `move`, `click-at`, `press`, `release`, `drag`, `leave`, `wheel`, `resize`, `ime`, `key`, `type`, `global-shortcut`, `global-menu-item`, `screenshot`, `quit`, embedded `--jq` filters, and multi-line `script` files.
+- Supports `status`, `tree`, `snapshot`, `capture`, `wait`, `click`, `action`, `move`, `click-at`, `press`, `release`, `drag`, `leave`, `wheel`, `resize`, `ime`, `key`, `type`, `global-shortcut`, `global-menu-item`, `screenshot`, [`record`](debugging/DEBUG_INSTRUMENTATION.md#recording-video), `quit`, embedded `--jq` filters, and multi-line `script` files.
 
 See:
 - [Live Debug Instrumentation](debugging/DEBUG_INSTRUMENTATION.md) for the complete CLI and HTTP/Unix-socket protocol reference.

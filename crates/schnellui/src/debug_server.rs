@@ -180,6 +180,7 @@ pub(crate) enum DebugCommand {
     Status,
     Snapshot,
     Screenshot,
+    Frame,
     Action(DebugAction),
     PointerMove(DebugPoint),
     PointerClick(DebugPoint),
@@ -230,6 +231,19 @@ impl DebugReply {
             status: 200,
             content_type: "image/png",
             body,
+        }
+    }
+
+    /// PAM carries the physical size with every frame, including after a resize.
+    /// The RGBA8 readback is already in PAM pixel order.
+    pub(crate) fn frame((width, height): (u32, u32), rgba: &[u8]) -> Self {
+        let header = format!(
+            "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+        );
+        Self {
+            status: 200,
+            content_type: "image/x-portable-arbitrarymap",
+            body: [header.as_bytes(), rgba].concat(),
         }
     }
 
@@ -287,7 +301,10 @@ impl Drop for DebugServer {
 }
 
 pub(crate) fn enabled() -> bool {
-    if !cfg!(any(debug_assertions, feature = "debug-instrumentation")) {
+    if !cfg!(any(
+        all(debug_assertions, feature = "debug"),
+        feature = "debug-instrumentation"
+    )) {
         return false;
     }
     !matches!(
@@ -540,6 +557,7 @@ fn handle_connection(
                     "status": "GET /v1/status",
                     "snapshot": "GET /v1/snapshot",
                     "screenshot": "GET /v1/screenshot",
+                    "frame": "GET /v1/frame",
                     "action": "POST /v1/action",
                     "pointer_move": "POST /v1/pointer/move",
                     "pointer_click": "POST /v1/pointer/click",
@@ -691,6 +709,7 @@ fn route_request(request: HttpRequest) -> Result<Option<DebugCommand>, DebugRepl
         ("GET", "/v1/status") => DebugCommand::Status,
         ("GET", "/v1/snapshot") => DebugCommand::Snapshot,
         ("GET", "/v1/screenshot") => DebugCommand::Screenshot,
+        ("GET", "/v1/frame") => DebugCommand::Frame,
         ("POST", "/v1/action") => DebugCommand::Action(parse_json(&request.body)?),
         ("POST", "/v1/pointer/move") => DebugCommand::PointerMove(parse_json(&request.body)?),
         ("POST", "/v1/pointer/click") => DebugCommand::PointerClick(parse_json(&request.body)?),
@@ -803,6 +822,12 @@ mod tests {
         assert!(matches!(
             route_request(shot).unwrap().unwrap(),
             DebugCommand::Screenshot
+        ));
+        let frame = request("GET", "/v1/frame?window=3", "");
+        assert_eq!(request_window(&frame), Some(3));
+        assert!(matches!(
+            route_request(frame).unwrap().unwrap(),
+            DebugCommand::Frame
         ));
         let click = request("POST", "/v1/pointer/click", r#"{"x":1,"y":2,"window":2}"#);
         assert_eq!(request_window(&click), Some(2));

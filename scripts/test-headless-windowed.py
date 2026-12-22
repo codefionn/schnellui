@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -101,6 +102,50 @@ class Session:
         self.log.close()
 
 
+def check_recording(session):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("Skipping recording check (requires ffmpeg and ffprobe)")
+        return
+    encoders = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True)
+    for extension, encoder, codec in (("webm", "libvpx-vp9", "vp9"), ("mp4", "libx264", "h264")):
+        if f" {encoder} " in encoders:
+            check_video(session, extension, codec)
+        else:
+            print(f"Skipping {extension} recording check (requires {encoder})")
+
+
+def check_video(session, extension, codec):
+    path = session.directory / f"live counter.{extension}"
+    session.command("resize", "401", "201")
+    args = [str(session.debug), "--info", str(session.info), "record", str(path),
+            "--duration", "1s", "--fps", "10"]
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as video:
+        # The CLI announces recording once it has the first frame.
+        started = video.stderr.readline()
+        assert started.startswith("Recording "), started
+        session.command("click", "--role", "button", "--name", "increment")
+        session.command("resize", "300", "180")
+        stdout, stderr = video.communicate(timeout=20)
+        assert video.returncode == 0, stderr
+        assert stdout.strip() == str(path), stdout
+    info = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)
+    ]))
+    stream, = info["streams"]
+    assert stream["codec_name"] == codec, stream
+    assert extension in info["format"]["format_name"].split(","), info["format"]
+    assert (stream["width"], stream["height"]) == (402, 202), stream
+    assert float(info["format"]["duration"]) == 1, info["format"]
+    # Resizing the window adds black bars, which change the decoded image.
+    frames = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(path), "-pix_fmt", "gray", "-f", "rawvideo", "-"
+    ])
+    size = 402 * 202
+    assert len(frames) == size * 10
+    assert frames[:size] != frames[-size:], "recording stayed on the first frame"
+    print(f"Recording passed with concurrent input, resize and {extension} decoding")
+
+
 def run(binaries, directory):
     sessions = []
     try:
@@ -150,6 +195,7 @@ def run(binaries, directory):
         counter.command("ime", "cancel")
         counter.command("resize", "400", "200")
         counter.screenshot("counter-resized-back.png", (400, 200))
+        check_recording(counter)
 
         todo = Session(binaries, directory, "todo", "todo", "day_plan")
         sessions.append(todo)

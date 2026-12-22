@@ -35,6 +35,19 @@ use std::time::{Duration, Instant};
 
 mod app_hot_reload;
 mod bindings;
+// Tests and fuzzers also drive the window handlers in process. Only a
+// debug-enabled build may start a listener or write interaction traces.
+const LIVE_DEBUG: bool = cfg!(any(
+    test,
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+));
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
 mod debug_server;
 pub mod interaction_debug;
 mod remount;

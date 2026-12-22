@@ -91,8 +91,9 @@ impl InteractionTrace {
 }
 
 fn text_opt_in_from_env() -> bool {
-    std::env::var_os(INTERACTION_TRACE_TEXT_ENV)
-        .is_some_and(|value| !matches!(value.to_string_lossy().trim(), "" | "0"))
+    crate::LIVE_DEBUG
+        && std::env::var_os(INTERACTION_TRACE_TEXT_ENV)
+            .is_some_and(|value| !matches!(value.to_string_lossy().trim(), "" | "0"))
 }
 
 /// A replacement [`App`] paired with the host-level reason that required it.
@@ -134,6 +135,9 @@ pub(crate) struct InteractionRecorder {
 
 impl InteractionRecorder {
     pub(crate) fn open(config: Option<InteractionTrace>) -> io::Result<Option<Self>> {
+        if !crate::LIVE_DEBUG {
+            return Ok(None);
+        }
         let Some(config) = config.or_else(InteractionTrace::from_env) else {
             return Ok(None);
         };
@@ -159,6 +163,9 @@ impl InteractionRecorder {
     }
 
     pub(crate) fn record(&mut self, event: &'static str, payload: Value) {
+        if !crate::LIVE_DEBUG {
+            return;
+        }
         let mut object = match payload {
             Value::Object(object) => object,
             value => {

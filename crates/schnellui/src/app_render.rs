@@ -24,8 +24,7 @@ impl App {
         render: impl FnOnce(&mut HeadlessRenderer, &Scene, &GlyphAtlas) -> R,
     ) -> Result<R, RendererError> {
         schnellui::widgets::settle_svg_rasters(&self.widgets, &mut self.scene);
-        let pw = (self.size.width * self.scale).round().max(1.0) as u32;
-        let ph = (self.size.height * self.scale).round().max(1.0) as u32;
+        let (pw, ph) = self.render_size();
         let renderer = match self.renderer.as_mut() {
             Some(renderer) => renderer,
             None => self
@@ -36,6 +35,13 @@ impl App {
         renderer.set_scale(self.scale);
         renderer.set_clear_color(self.clear);
         Ok(render(renderer, &self.scene, &self.atlas))
+    }
+
+    pub(crate) fn render_size(&self) -> (u32, u32) {
+        (
+            (self.size.width * self.scale).round().max(1.0) as u32,
+            (self.size.height * self.scale).round().max(1.0) as u32,
+        )
     }
 
     /// Renders the current frame as encoded PNG bytes for the debug HTTP bridge.

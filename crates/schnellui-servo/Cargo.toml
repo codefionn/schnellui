@@ -40,7 +40,7 @@ rust-version = "1.97"
 repository = "https://github.com/codefionn/schnellui"
 
 [workspace.dependencies]
-schnellui = { path = "../schnellui", version = "0.1.0", default-features = false, features = ["parley-0-11"] }
+schnellui = { path = "../schnellui", version = "0.1.0", default-features = false, features = ["parley-0-11", "debug"] }
 schnellui-servo = { path = ".", version = "0.1.0" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.127"

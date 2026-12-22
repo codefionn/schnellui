@@ -320,7 +320,6 @@ impl WindowedApp {
             ime_area: None,
             glyph_atlas_id,
             interaction_trace: None,
-            _debug_server: None,
             remount_trigger: "startup",
             remount_count: 0,
             subtree_replacement_count: 0,
@@ -547,7 +546,15 @@ impl WindowedApp {
             self.sweep_children();
         }
     }
+}
 
+#[cfg(any(
+    test,
+    feature = "fuzzing",
+    all(debug_assertions, feature = "debug"),
+    feature = "debug-instrumentation"
+))]
+impl WindowedApp {
     /// The debug command for `window` (the primary one when `None`).
     pub(super) fn route_debug_command(
         &mut self,

@@ -14,6 +14,8 @@ use jaq_core::{data, unwrap_valr, Compiler, Ctx, Vars};
 use jaq_json::Val as JaqValue;
 use serde_json::{json, Value};
 
+mod record;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "schnellui-debug",
@@ -71,6 +73,8 @@ enum Command {
     },
     /// Save a PNG of the current live application.
     Screenshot { path: PathBuf },
+    /// Record the selected window as WebM (VP9) using FFmpeg.
+    Record(record::RecordArgs),
     /// Dispatch an accessibility action to a semantic target.
     Action {
         action: String,
@@ -364,6 +368,12 @@ fn run_connected(
         Command::Wait(_) => unreachable!("wait handled above"),
         Command::Script { .. } => return Err("scripts cannot invoke another script".into()),
         Command::Screenshot { path } => ("GET", "/v1/screenshot", None, Output::File(path)),
+        Command::Record(args) => {
+            if output_filter.is_some() {
+                return Err("--jq cannot filter binary video output".into());
+            }
+            return record::record(endpoint, args);
+        }
         Command::Action {
             action,
             selector,

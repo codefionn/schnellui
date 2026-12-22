@@ -72,6 +72,7 @@ cargo run -p schnellui-debug -- global-menu                 # the global menu tr
 cargo run -p schnellui-debug -- global-menu-item file.open  # choose the menu action `file.open`
 cargo run -p schnellui-debug -- drop-files a.txt b.txt --at 40 60  # hover, then drop files at a logical point
 cargo run -p schnellui-debug -- screenshot /tmp/live.png
+cargo run -p schnellui-debug -- record /tmp/live.webm --duration 5s --fps 30
 cargo run -p schnellui-debug -- quit
 ```
 
@@ -106,7 +107,7 @@ the bound address and no foreign `Origin`, so neither DNS rebinding nor a web
 page can reach the endpoint.
 
 The endpoints are `GET /v1/status`, `GET /v1/tree`, `GET /v1/snapshot`,
-`GET /v1/screenshot`, and
+`GET /v1/screenshot`, `GET /v1/frame`, and
 `POST /v1/action`, `/v1/pointer/move`, `/v1/pointer/click`, `/v1/pointer/press`,
 `/v1/pointer/release`, `/v1/pointer/drag`, `/v1/pointer/leave`, `/v1/pointer/wheel`,
 `/v1/resize`, `/v1/ime`, `/v1/key`, `/v1/quit`.
@@ -149,6 +150,43 @@ Tree nodes include their logical-pixel `rect`. Semantic targets accept either
 `{"id": <tree id>}` or a stable role/name query.
 Supported actions are `click`, `focus`, `blur`, `increment`, `decrement`,
 `scroll_up`, `scroll_down`, `show_context_menu`, and `set_value`.
+
+## Recording video
+
+Run `schnellui-debug record demo.webm --duration 5s` while the app is running.
+The `.webm` extension selects the open WebM container and VP9 video codec.
+Install FFmpeg from your system package manager and make sure `ffmpeg` is on
+your PATH. Check that `ffmpeg -hide_banner -encoders` lists `libvpx-vp9`.
+Only the CLI needs FFmpeg.
+
+The CLI writes a silent video to a new local file and prints the path on
+success. Use `--window KEY` to select a secondary window.
+
+The CLI announces the first frame on stderr. You can then interact with the app
+or run commands from another terminal against the same session. For example,
+if the headless counter has PID 1234, start a recording in one terminal.
+
+```sh
+schnellui-debug --pid 1234 record counter.webm --duration 10s
+```
+
+Click the increment button from another terminal while the recording runs.
+
+```sh
+schnellui-debug --pid 1234 click --role button --name increment
+```
+
+The duration accepts seconds or an `ms`, `s`, or `m` suffix. The output rate
+defaults to 30 fps. Use `--fps` to choose 1–60. If the app or encoder falls
+behind, the CLI repeats frames to keep playback at real-time speed. The video
+length rounds up to a whole frame. A `record` line in a script waits for the
+recording to finish before the next command runs.
+
+Each authenticated `GET /v1/frame` returns the app viewport as uncompressed
+RGBA8 in a PAM image. This works in native and headless windowed sessions and
+excludes desktop content and the OS cursor. The first frame sets the video
+size in physical pixels, padded to even dimensions. Resized views fit inside
+that frame with their aspect ratio preserved.
 
 ## Capturing tree changes
 
@@ -202,8 +240,8 @@ on timeout it exits unsuccessfully with the last observed match/remount counts.
 The CLI embeds a jq-compatible evaluator. The global `--jq FILTER` option filters
 the JSON result of `list`, `status`, `tree`, `snapshot`, `capture`, `wait`, and every
 interaction command.
-It can emit zero, one, or several JSON values just like jq. Screenshots are binary,
-so combining `screenshot` with `--jq` is rejected.
+It can emit zero, one, or several JSON values just like jq. Both `screenshot`
+and `record` reject `--jq` because they write binary files.
 
 `click` and `action` also accept `--selector FILTER`. The filter receives the live
 semantic tree and must emit exactly one node object (with an `id`) or one numeric
@@ -250,9 +288,11 @@ ephemeral port. There is no fixed-port fallback.
 - `SCHNELLUI_DEBUG_INFO=/path/app.json` selects the discovery-file path.
 - `SCHNELLUI_DEBUG_URL=http://127.0.0.1:<ephemeral-port>` selects TCP in the CLI.
 
-Optimized builds omit automatic startup. Applications that deliberately want the
-same facility in an optimized build can enable SchnellUI's
-`debug-instrumentation` Cargo feature. Even though requests require the per-run
+SchnellUI's default `debug` Cargo feature includes the live server and interaction
+tracing only when debug assertions are enabled. Standard release builds omit
+them. To opt in explicitly in release, enable `schnellui/debug-instrumentation`.
+To omit them in development, disable default features and select a text engine
+such as `parley-0-13`. Even though requests require the per-run
 bearer token in `X-Schnellui-Debug-Token` (and TCP requests also validate `Host`
 and reject foreign `Origin` headers), never expose or forward the socket or port
 outside the local machine: the server is designed strictly for local development

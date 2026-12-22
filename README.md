@@ -73,6 +73,12 @@ cargo run -p counter -- --scenario counter_five --out counter.png --dump-a11y tr
 SCHNELLUI_BACKEND=cpu cargo run -p playground -- --scenario gallery --windowed
 ```
 
+While the gallery is running, [record the UI](docs/debugging/DEBUG_INSTRUMENTATION.md#recording-video) from another terminal using the open WebM format and VP9 codec. The debug CLI uses the system's FFmpeg with `libvpx-vp9`.
+
+```sh
+cargo run -p schnellui-debug -- record gallery.webm --duration 10s
+```
+
 See [examples/README.md](examples/README.md) for the full progression of 23 examples (counter, calculator, todo, responsive flexbox, dialogs, dockable workspace, charts, rich text, HTML/SSR router, Servo browser embedding, Android native views, and more).
 
 ## Workspace Crates
