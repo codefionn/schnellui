@@ -20,10 +20,15 @@
 //! - **Deterministic.** No FMA, no estimates: the AVX and portable lanes produce
 //!   identical bytes, on any machine.
 //! - **Zero allocations** on a steady re-render, like the GPU path (SOUL §1.1).
+//! - **Threads for large repaints.** A repaint of at least 256 × 256 pixels (a
+//!   resize, a scroll) is cut into bands of whole rows that worker threads draw
+//!   side by side; small edits stay on the caller. Every pixel depends only on
+//!   its position, so the bands give the single-thread bytes.
 //!
 //! [`Backend::Cpu`]: crate::render_wgpu::Backend::Cpu
 
 mod color;
+mod pool;
 mod raster;
 mod renderer;
 mod simd;

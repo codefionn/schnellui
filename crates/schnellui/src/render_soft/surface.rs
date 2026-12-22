@@ -24,6 +24,8 @@ pub struct SoftSurface {
     /// holds rectangles of the old size then, and a buffer the backend
     /// reports as one or two frames old holds a picture of the old size.
     full_copies: u8,
+    /// This frame's damage in softbuffer's terms, kept to reuse its capacity.
+    damage: Vec<softbuffer::Rect>,
 }
 
 fn non_zero(v: u32) -> NonZeroU32 {
@@ -50,6 +52,7 @@ impl SoftSurface {
             _context: context,
             history: Default::default(),
             full_copies: 2,
+            damage: Vec::new(),
         })
     }
 
@@ -100,20 +103,54 @@ impl SoftSurface {
         if buffer.len() != pixels.len() {
             return;
         }
-        match buffer.age() {
+        let partial = match buffer.age() {
             // The buffer holds the picture as of one or two frames ago.
             age @ (1 | 2) if self.full_copies == 0 => {
                 for regions in &self.history[..age as usize] {
                     copy_regions(&mut buffer, pixels, width, height, regions);
                 }
+                true
             }
-            _ => copy_words(&mut buffer, pixels),
-        }
+            _ => {
+                copy_words(&mut buffer, pixels);
+                false
+            }
+        };
         self.full_copies = self.full_copies.saturating_sub(1);
-        if let Err(e) = buffer.present() {
+        // The window shows the last presented picture, so only this frame's
+        // rectangles changed: the X11 backend then uploads just those, and a
+        // Wayland compositor recomposes just those. A frame that repainted
+        // nothing (an expose, say) presents everything.
+        self.damage.clear();
+        if partial {
+            self.damage.extend(
+                self.history[0]
+                    .iter()
+                    .filter_map(|&r| damage_rect(r, width, height)),
+            );
+        }
+        let presented = if self.damage.is_empty() {
+            buffer.present()
+        } else {
+            buffer.present_with_damage(&self.damage)
+        };
+        if let Err(e) = presented {
             eprintln!("windowed: softbuffer present failed: {e}");
         }
     }
+}
+
+/// `[x, y, w, h]` clipped to a `width × height` buffer, or `None` when
+/// nothing of it is left.
+fn damage_rect([x, y, w, h]: [u32; 4], width: u32, height: u32) -> Option<softbuffer::Rect> {
+    let x_end = x.saturating_add(w).min(width);
+    let y_end = y.saturating_add(h).min(height);
+    Some(softbuffer::Rect {
+        x,
+        y,
+        width: NonZeroU32::new(x_end.checked_sub(x)?)?,
+        height: NonZeroU32::new(y_end.checked_sub(y)?)?,
+    })
 }
 
 /// Copies RGBA picture words into softbuffer's 0RGB words.
@@ -146,7 +183,16 @@ fn copy_regions(buffer: &mut [u32], pixels: &[u32], width: u32, height: u32, reg
 
 #[cfg(test)]
 mod tests {
-    use super::copy_regions;
+    use super::{copy_regions, damage_rect};
+
+    #[test]
+    fn damage_is_clipped_to_the_buffer() {
+        let r = damage_rect([2, 3, 10, 10], 8, 6).unwrap();
+        assert_eq!((r.x, r.y, r.width.get(), r.height.get()), (2, 3, 6, 3));
+        assert!(damage_rect([8, 0, 4, 4], 8, 6).is_none());
+        assert!(damage_rect([0, 0, 0, 4], 8, 6).is_none());
+        assert!(damage_rect([u32::MAX, 1, 5, 5], 8, 6).is_none());
+    }
 
     #[test]
     fn regions_from_a_larger_size_are_clipped() {

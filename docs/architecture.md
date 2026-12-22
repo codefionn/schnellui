@@ -472,12 +472,33 @@ has AVX, plain arrays the compiler vectorizes otherwise (`SCHNELLUI_SIMD=portabl
 forces them). The math avoids FMA and approximations, so both produce the same bytes.
 Interiors skip the distance field: an opaque one is a `fill`, a large translucent one
 a per-instance byte table. Rotated quads compute each row's covered interval.
+Before a kernel works out its pixel spans, a bounds test with two pixels of margin
+skips every instance that cannot reach the rectangle, so a small edit no longer
+walks every glyph's clip arithmetic. Text coverage blends one pixel at a time
+through a memo keyed by paint, coverage byte and destination word: text over a
+plain background decodes and encodes each pair once per paint, not once per pixel,
+with the same arithmetic as the lanes.
+
+A repaint of 256 × 256 pixels or more (a resize, a scroll) is cut into bands of
+whole picture rows ([`pool.rs`](../crates/schnellui/src/render_soft/pool.rs)).
+Worker threads, started by the first such repaint, claim bands under a mutex
+alongside the calling thread, which returns once every claimed band is drawn; a
+worker that wakes after the last band is claimed finds nothing to do and costs no
+wait. Each pixel depends only on its position, so a banded frame has the
+single-thread bytes. `SCHNELLUI_SOFT_THREADS` or `SoftRenderer::set_threads` sets
+the count (default: the cores, at most 8). Smaller repaints stay on the caller.
+On a 1920 × 1080 text page a full repaint went from 2.9 ms to 1.3 ms on one thread
+and 0.46 ms on eight; a one-row recolour went from 365 µs to 84 µs.
 
 `App` picks the renderer from `Backend`. `Backend::Cpu` or `SCHNELLUI_BACKEND=cpu`
 chooses the CPU renderer; `Backend::Auto` falls back to it when wgpu finds no
 adapter. Windows present its picture through softbuffer
 ([`surface.rs`](../crates/schnellui/src/render_soft/surface.rs)), copying only the
-rectangles the buffer's age says it lacks.
+rectangles the buffer's age says it lacks, and present with this frame's
+rectangles as damage: the X11 backend then uploads only those through
+`shm::PutImage` and waits only for that upload before the next frame, and a
+Wayland compositor recomposes only those. A frame that repainted nothing, such as
+an expose, presents the whole buffer.
 
 A window with a GPU backend also opens on the CPU renderer. `WindowRenderer`
 ([`window_renderer.rs`](../crates/schnellui/src/windowed/window_renderer.rs)) starts

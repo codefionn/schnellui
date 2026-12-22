@@ -277,6 +277,83 @@ fn an_unchanged_frame_repaints_nothing_and_an_edit_repaints_its_tiles() {
     );
 }
 
+/// Bands drawn on worker threads give the bytes of one pass on the caller.
+#[test]
+fn threads_draw_the_same_bytes() {
+    let mut rng = Rng(0x7EAD_0006);
+    let mut atlas = doc_atlas();
+    let mut world = build_world(&mut rng);
+    let mut one = soft(640, 520, 2.5);
+    one.set_threads(1);
+    let mut many = soft(640, 520, 2.5);
+    many.set_threads(4);
+    for step in 0..30 {
+        if step % 10 == 0 {
+            one.invalidate();
+            many.invalidate();
+        }
+        let a = one.render_rgba8(&world.scene, &atlas);
+        let b = many.render_rgba8(&world.scene, &atlas);
+        assert!(a == b, "step {step}: threaded bands differ from one pass");
+        edit(&mut world, &mut atlas, &mut rng);
+        world.scene.clear_dirty();
+    }
+    assert!(
+        many.pool.as_ref().is_some_and(|p| p.workers() > 0),
+        "the pool never ran"
+    );
+}
+
+/// A repaint of the whole picture, split across threads, allocates nothing once
+/// the pool and its scratch exist.
+#[cfg(feature = "count-allocations")]
+#[test]
+fn threaded_full_repaint_allocates_nothing() {
+    use schnellui::scene::{LayoutBox, Primitive, Rect, WidgetKind};
+    let atlas = doc_atlas();
+    let mut world = build_world(&mut Rng(0xA110_0007));
+    // A translucent veil over everything: recolouring it repaints every tile.
+    let root = world.scene.root().unwrap();
+    let veil = world.scene.insert(WidgetKind::Column, Some(root));
+    let all = Rect::new(0.0, 0.0, 400.0, 400.0);
+    world.scene.set_layout(
+        veil,
+        LayoutBox {
+            rect: all,
+            content: Rect::ZERO,
+        },
+    );
+    world.scene.replace_primitives(
+        veil,
+        [Primitive::SolidRect {
+            rect: all,
+            color: Color::rgba(0, 0, 0, 100),
+            corner_radius: 0.0,
+        }],
+    );
+    let mut r = soft(640, 640, 3.0);
+    r.set_threads(4);
+    for i in 0..12u8 {
+        world.scene.set_color(veil, Color::rgba(i, 0, 0, 100));
+        let info = allocation_counter::measure(|| {
+            r.render(&world.scene, &atlas);
+        });
+        world.scene.clear_dirty();
+        assert_eq!(
+            r.last_tile_cache_stats().hits,
+            0,
+            "frame {i} repainted every tile"
+        );
+        if i >= 4 {
+            assert_eq!(info.count_total, 0, "allocations on threaded repaint {i}");
+        }
+    }
+    assert!(
+        r.pool.as_ref().is_some_and(|p| p.workers() > 0),
+        "the pool never ran"
+    );
+}
+
 #[cfg(feature = "count-allocations")]
 #[test]
 fn steady_rerender_allocates_nothing() {
@@ -301,5 +378,111 @@ fn steady_rerender_allocates_nothing() {
         assert_eq!(info.count_total, 0, "allocations on re-render {i}");
         assert!(r.last_tile_cache_stats().rasterized > 0);
         world.scene.clear_dirty();
+    }
+}
+
+/// Timing probe, not a gate: `cargo test --release -p schnellui --lib
+/// render_soft::tests::timing -- --ignored --nocapture`. A text-heavy page,
+/// drawn whole and after a one-node edit, on one thread and on the default
+/// count, interleaved so a busy machine skews both alike.
+#[test]
+#[ignore]
+fn timing() {
+    use crate::widgets::{Button, Checkbox, Column, Row, Slider, Text, TextInput};
+    let para = "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs, sphinx of black quartz judge my vow.";
+    let build = || {
+        let mut col = Column::new();
+        for i in 0..40 {
+            col = col.child(
+                Row::new()
+                    .child(Text::new(format!("{i}: {para}")))
+                    .child(Button::new("Press me"))
+                    .child(Checkbox::new(i % 2 == 0).name("Checked")),
+            );
+            if i % 8 == 0 {
+                col = col
+                    .child(Slider::new(4.0, 0.0, 10.0))
+                    .child(TextInput::new("typed text").label("Field"));
+            }
+        }
+        col
+    };
+    let time = |f: &mut dyn FnMut()| {
+        let t = std::time::Instant::now();
+        f();
+        t.elapsed().as_secs_f64() * 1e6
+    };
+    let stats = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        (v[0], v[v.len() / 2])
+    };
+    for (lw, lh, scale) in [(1920u32, 1080u32, 1.0f32), (1280, 720, 2.0)] {
+        let mut app = crate::App::mount_with_size_scaled(build(), lw, lh, scale);
+        app.frame();
+        let (pw, ph) = ((lw as f32 * scale) as u32, (lh as f32 * scale) as u32);
+        let mut rs = [SoftRenderer::new(pw, ph), SoftRenderer::new(pw, ph)];
+        rs[0].set_threads(1);
+        for r in &mut rs {
+            r.set_scale(scale);
+            r.set_clear_color(app.clear);
+            r.render(&app.scene, &app.atlas);
+        }
+        let mut full = [vec![], vec![]];
+        for _ in 0..40 {
+            for (k, r) in rs.iter_mut().enumerate() {
+                r.invalidate();
+                full[k].push(time(&mut || {
+                    std::hint::black_box(r.render(&app.scene, &app.atlas));
+                }));
+            }
+        }
+        // The first painted node, a third of the way in, whose recolour
+        // repaints something.
+        let mut ids = Vec::new();
+        let mut stack = vec![app.scene.root().unwrap()];
+        while let Some(id) = stack.pop() {
+            if app
+                .scene
+                .paint(id)
+                .is_some_and(|p| !p.primitives.is_empty())
+            {
+                ids.push(id);
+            }
+            stack.extend(app.scene.node(id).unwrap().children.iter().copied());
+        }
+        app.scene.clear_dirty();
+        let mut target = None;
+        for (i, &id) in ids.iter().enumerate().skip(ids.len() / 3) {
+            app.scene.set_color(id, Color::rgb(i as u8, 1, 2));
+            for r in &mut rs {
+                r.render(&app.scene, &app.atlas);
+            }
+            app.scene.clear_dirty();
+            if !rs[0].last_regions().is_empty() {
+                target = Some(id);
+                break;
+            }
+        }
+        let target = target.expect("no visible painted node");
+        let mut small = [vec![], vec![]];
+        for i in 0..300 {
+            app.scene.set_color(target, Color::rgb(i as u8, 100, 200));
+            for (k, r) in rs.iter_mut().enumerate() {
+                small[k].push(time(&mut || {
+                    std::hint::black_box(r.render(&app.scene, &app.atlas));
+                }));
+            }
+            app.scene.clear_dirty();
+        }
+        assert!(rs[0].frame() == rs[1].frame(), "threaded picture differs");
+        let (f1, fn_) = (stats(&mut full[0]), stats(&mut full[1]));
+        let (s1, sn) = (stats(&mut small[0]), stats(&mut small[1]));
+        eprintln!(
+            "{pw}x{ph} @{scale} {:?}, min/median us: full repaint 1 thread {:.0}/{:.0}, {} threads {:.0}/{:.0}; edit of {:?} 1 thread {:.1}/{:.1}, default {:.1}/{:.1}",
+            rs[1].simd_level(),
+            f1.0, f1.1, rs[1].threads, fn_.0, fn_.1,
+            rs[0].last_regions(),
+            s1.0, s1.1, sn.0, sn.1,
+        );
     }
 }

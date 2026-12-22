@@ -55,12 +55,16 @@ pub(crate) struct Sources<'a> {
 
 /// One frame's rasterization state.
 pub(crate) struct Raster<'a> {
+    /// Whole picture rows from `row0` on: the full picture, or the band of rows
+    /// one worker owns. Regions given to [`draw`] lie inside these rows.
     pub(crate) pixels: &'a mut [u32],
+    pub(crate) row0: usize,
     pub(crate) width: usize,
     pub(crate) scale: f32,
     pub(crate) src: Sources<'a>,
     /// Per-column texel indices of the glyph or image being drawn.
     pub(crate) cols: &'a mut Vec<i32>,
+    pub(crate) memo: &'a mut BlendMemo,
     pub(crate) luts: &'static ColorLuts,
 }
 
@@ -106,25 +110,83 @@ fn draw_lanes<V: Lanes>(r: &mut Raster<'_>, inst: &Instances, [x, y, w, h]: [u32
         y1: (y + h) as i32,
     };
     for row in region.y0..region.y1 {
-        let start = row as usize * r.width;
-        r.pixels[start + region.x0 as usize..start + region.x1 as usize].fill(clear);
+        let width = r.width;
+        row_mut(r.pixels, r.row0, width, row)[region.x0 as usize..region.x1 as usize].fill(clear);
     }
     let range = |lo: u32, hi: u32, len: usize| (lo as usize).min(len)..(hi as usize).min(len);
     let (quads, glyphs, images) = (&inst.quad_scratch, &inst.glyph_scratch, &inst.image_scratch);
+    let near = Near::new(region, r.scale);
     for layer in inst.layers() {
         for q in &quads[range(layer.quad_start, layer.quad_end, quads.len())] {
-            quad::<V>(r, q, region);
+            if near.quad(q) {
+                quad::<V>(r, q, region);
+            }
         }
         for g in &images[range(layer.image_start, layer.image_end, images.len())] {
-            image::<V>(r, g, region);
+            if near.textured(g) {
+                image::<V>(r, g, region);
+            }
         }
         for g in &glyphs[range(layer.glyph_start, layer.glyph_end, glyphs.len())] {
-            glyph::<V>(r, g, region);
+            if near.textured(g) {
+                glyph::<V>(r, g, region);
+            }
         }
         for q in &quads[range(layer.chrome_start, layer.chrome_end, quads.len())] {
-            quad::<V>(r, q, region);
+            if near.quad(q) {
+                quad::<V>(r, q, region);
+            }
         }
     }
+}
+
+/// A cheap reject of instances that cannot touch a region, before a kernel
+/// works out exact pixel spans. Conservative: two pixels of margin cover the
+/// sub-pixel snap and the clip slack, and a NaN coordinate is never rejected,
+/// so the kernel's own tests stay the ones that decide every pixel.
+struct Near {
+    /// The region in logical units, grown by the margin.
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl Near {
+    #[inline(always)]
+    fn new(region: Region, s: f32) -> Near {
+        const MARGIN: f32 = 2.0;
+        Near {
+            x0: (region.x0 as f32 - MARGIN) / s,
+            y0: (region.y0 as f32 - MARGIN) / s,
+            x1: (region.x1 as f32 + MARGIN) / s,
+            y1: (region.y1 as f32 + MARGIN) / s,
+        }
+    }
+
+    /// Whether `[x, y, w, h]` may overlap the region.
+    #[inline(always)]
+    fn overlaps(&self, [x, y, w, h]: [f32; 4]) -> bool {
+        !(x + w < self.x0 || x > self.x1 || y + h < self.y0 || y > self.y1)
+    }
+
+    #[inline(always)]
+    fn quad(&self, q: &QuadInstance) -> bool {
+        // A rotated quad reaches past its unrotated rect; only its clip bounds it.
+        self.overlaps(q.clip) && (q.params[1] != 0.0 || self.overlaps(q.rect))
+    }
+
+    #[inline(always)]
+    fn textured(&self, g: &GlyphInstance) -> bool {
+        self.overlaps(g.clip) && self.overlaps(g.rect)
+    }
+}
+
+/// Picture row `row` of the rows that start at `row0`.
+#[inline(always)]
+fn row_mut(pixels: &mut [u32], row0: usize, width: usize, row: i32) -> &mut [u32] {
+    let at = (row as usize - row0) * width;
+    &mut pixels[at..at + width]
 }
 
 /// `v` as a pixel index, saturated far outside any target.
@@ -329,6 +391,88 @@ impl BlendTable {
     }
 }
 
+/// Remembers blends of one paint over destination words, so text over a plain
+/// background decodes and encodes each (coverage, background) pair once per
+/// paint instead of once per pixel. A slot holds the result of
+/// [`blend_paint`]'s arithmetic for coverage byte `v` (implied by the slot)
+/// over the destination word it names; the paint and alpha it was filled for
+/// are the memo's key, and a new key retires every slot by bumping `epoch`.
+pub(crate) struct BlendMemo {
+    key: Option<(u32, u32)>,
+    epoch: u32,
+    slots: Box<[MemoSlot; MEMO_SLOTS]>,
+}
+
+/// Coverage values times destination hash buckets.
+const MEMO_SLOTS: usize = 256 * 4;
+
+#[derive(Clone, Copy, Default)]
+struct MemoSlot {
+    epoch: u32,
+    dst: u32,
+    out: u32,
+}
+
+impl Default for BlendMemo {
+    fn default() -> BlendMemo {
+        BlendMemo {
+            key: None,
+            epoch: 0,
+            slots: Box::new([MemoSlot::default(); MEMO_SLOTS]),
+        }
+    }
+}
+
+impl BlendMemo {
+    /// Makes the slots answer for `paint` at alpha `alpha`.
+    #[inline(always)]
+    fn select(&mut self, paint: &Paint, alpha: f32) {
+        let key = Some((paint.solid, alpha.to_bits()));
+        if self.key == key {
+            return;
+        }
+        self.key = key;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            // Wrapped: slots stamped long ago would read as current.
+            self.slots.fill(MemoSlot::default());
+            self.epoch = 1;
+        }
+    }
+
+    /// The selected paint at coverage byte `v` (alpha `a`, in `(0, 1)`)
+    /// blended over `dst`.
+    #[inline(always)]
+    fn blend(&mut self, luts: &ColorLuts, paint: &Paint, v: u8, a: f32, dst: u32) -> u32 {
+        let bucket = ((dst ^ (dst >> 11) ^ (dst >> 22)) & 3) as usize;
+        let slot = &mut self.slots[(bucket << 8) | v as usize];
+        if slot.epoch == self.epoch && slot.dst == dst {
+            return slot.out;
+        }
+        let out = blend_one(luts, paint, a, dst);
+        *slot = MemoSlot {
+            epoch: self.epoch,
+            dst,
+            out,
+        };
+        out
+    }
+}
+
+/// One lane of [`blend_paint`] for `0 < a < 1`: the same operations in the
+/// same order, so the bytes match the lanes'.
+#[inline(always)]
+fn blend_one(luts: &ColorLuts, paint: &Paint, a: f32, dst: u32) -> u32 {
+    let [r, g, b, alpha] = dst.to_le_bytes();
+    let inv = 1.0 - a;
+    pack(
+        luts.encode(paint.lin[0] * a + luts.decode[r as usize] * inv),
+        luts.encode(paint.lin[1] * a + luts.decode[g as usize] * inv),
+        luts.encode(paint.lin[2] * a + luts.decode[b as usize] * inv),
+        luts.encode_unorm(a + luts.unorm[alpha as usize] * inv),
+    )
+}
+
 /// The rounded-rect coverage of `fs_quad` at local offsets `(lx, ly)` from the
 /// centre, times the colour's alpha.
 #[inline(always)]
@@ -417,7 +561,7 @@ fn quad<V: Lanes>(r: &mut Raster<'_>, q: &QuadInstance, region: Region) {
     let width = r.width;
     for row in qy0..qy1 {
         let ly = V::splat((row as f32 + 0.5) - g.cy);
-        let px = &mut r.pixels[row as usize * width..(row as usize + 1) * width];
+        let px = row_mut(r.pixels, r.row0, width, row);
         let inner = row >= iy0 && row < iy1 && ix0 < ix1;
         let luts = r.luts;
         if !inner {
@@ -510,7 +654,7 @@ fn rotated_quad<V: Lanes>(
         let rx0 = index((g.cx + lo - 1.5).floor()).max(x0);
         let rx1 = index((g.cx + hi + 1.5).ceil()).min(x1);
         let dy = V::splat(fy);
-        let px = &mut r.pixels[row as usize * width..(row as usize + 1) * width];
+        let px = row_mut(r.pixels, r.row0, width, row);
         let mut i = rx0;
         while i < rx1 {
             let n = ((rx1 - i) as usize).min(LANES);
@@ -572,41 +716,59 @@ fn glyph<V: Lanes>(r: &mut Raster<'_>, g: &GlyphInstance, region: Region) {
     let luts = r.luts;
     let plane = if color { r.src.colors } else { r.src.glyphs };
     let width = r.width;
+    if !color {
+        r.memo.select(&paint, alpha);
+    }
     for row in qy0..qy1 {
         let trow = texel(row as f32 + 0.5, y0, hs, ty, th);
-        let px = &mut r.pixels[row as usize * width..(row as usize + 1) * width];
+        let px = row_mut(r.pixels, r.row0, width, row);
+        if !color {
+            // Coverage, one pixel at a time: most texels are 0 (skipped) or 255
+            // (the packed colour when opaque), and the rest repeat over the same
+            // background, which the memo answers without decoding.
+            if trow < 0 || trow as u32 >= plane.height {
+                continue;
+            }
+            let base = trow as usize * plane.width as usize;
+            let line = &mut px[qx0 as usize..qx0 as usize + r.cols.len()];
+            for (p, &tx) in line.iter_mut().zip(r.cols.iter()) {
+                if tx < 0 || tx as u32 >= plane.width {
+                    continue;
+                }
+                let Some(&v) = plane.data.get(base + tx as usize) else {
+                    continue;
+                };
+                if v == 0 {
+                    continue;
+                }
+                let a = luts.unorm[v as usize] * alpha;
+                if !(a > 0.0) {
+                    continue;
+                }
+                *p = if a >= 1.0 {
+                    paint.solid
+                } else {
+                    r.memo.blend(luts, &paint, v, a, *p)
+                };
+            }
+            continue;
+        }
         for (c, cols) in r.cols.chunks(LANES).enumerate() {
             let start = qx0 as usize + c * LANES;
             let n = cols.len();
-            if color {
-                let mut lanes = [[0.0; LANES]; 4];
-                for (k, &tx) in cols.iter().enumerate() {
-                    if let Some(at) = plane.offset(tx, trow, 4) {
-                        let t = &plane.data[at..at + 4];
-                        lanes[0][k] = luts.decode[t[0] as usize];
-                        lanes[1][k] = luts.decode[t[1] as usize];
-                        lanes[2][k] = luts.decode[t[2] as usize];
-                        lanes[3][k] = luts.unorm[t[3] as usize];
-                    }
-                }
-                let rgb = [V::load(&lanes[0]), V::load(&lanes[1]), V::load(&lanes[2])];
-                let a = V::load(&lanes[3]) * V::splat(alpha);
-                blend_lanes(luts, &mut px[start..], n, rgb, a);
-            } else {
-                let mut cov = [0.0; LANES];
-                let mut any = false;
-                for (k, &tx) in cols.iter().enumerate() {
-                    if let Some(at) = plane.offset(tx, trow, 1) {
-                        let v = plane.data[at];
-                        any |= v != 0;
-                        cov[k] = luts.unorm[v as usize];
-                    }
-                }
-                if any {
-                    let a = V::load(&cov) * V::splat(alpha);
-                    blend_paint(luts, &mut px[start..], n, a, &paint);
+            let mut lanes = [[0.0; LANES]; 4];
+            for (k, &tx) in cols.iter().enumerate() {
+                if let Some(at) = plane.offset(tx, trow, 4) {
+                    let t = &plane.data[at..at + 4];
+                    lanes[0][k] = luts.decode[t[0] as usize];
+                    lanes[1][k] = luts.decode[t[1] as usize];
+                    lanes[2][k] = luts.decode[t[2] as usize];
+                    lanes[3][k] = luts.unorm[t[3] as usize];
                 }
             }
+            let rgb = [V::load(&lanes[0]), V::load(&lanes[1]), V::load(&lanes[2])];
+            let a = V::load(&lanes[3]) * V::splat(alpha);
+            blend_lanes(luts, &mut px[start..], n, rgb, a);
         }
     }
 }
@@ -644,7 +806,7 @@ fn image<V: Lanes>(r: &mut Raster<'_>, g: &GlyphInstance, region: Region) {
     let width = r.width;
     for row in qy0..qy1 {
         let trow = texel(row as f32 + 0.5, y0, hs, ty, th, plane.height);
-        let px = &mut r.pixels[row as usize * width..(row as usize + 1) * width];
+        let px = row_mut(r.pixels, r.row0, width, row);
         let mut memo = (usize::MAX, 0u32);
         for (c, cols) in r.cols.chunks(LANES).enumerate() {
             let start = qx0 as usize + c * LANES;
@@ -692,5 +854,68 @@ fn image<V: Lanes>(r: &mut Raster<'_>, g: &GlyphInstance, region: Region) {
             let a = V::load(&lanes[3]) * V::splat(alpha);
             blend_lanes(luts, &mut px[start..], cols.len(), rgb, a);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render_soft::color::luts;
+
+    /// The memoised scalar text blend gives the lanes' bytes for every
+    /// coverage, over assorted destinations, paints and alphas.
+    fn memo_matches<V: Lanes>() {
+        let luts = luts();
+        let mut memo = BlendMemo::default();
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..40 {
+            let color = [
+                (next() % 256) as f32 / 255.0,
+                (next() % 256) as f32 / 255.0,
+                (next() % 256) as f32 / 255.0,
+                [1.0, 0.5, 0.123, 0.999][(next() % 4) as usize],
+            ];
+            let paint = Paint::new(luts, color);
+            memo.select(&paint, color[3]);
+            let dsts = [next(), next(), 0xFFFF_FFFF, 0xFF00_0000, next()];
+            for v in 1..=255u8 {
+                let a = luts.unorm[v as usize] * color[3];
+                if !(a > 0.0 && a < 1.0) {
+                    continue;
+                }
+                for &dst in &dsts {
+                    let mut lanes = [dst; LANES];
+                    blend_paint(luts, &mut lanes, LANES, V::splat(a), &paint);
+                    // Twice: the second answer comes from the memo.
+                    assert_eq!(memo.blend(luts, &paint, v, a, dst), lanes[0]);
+                    assert_eq!(memo.blend(luts, &paint, v, a, dst), lanes[0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn memoised_text_blend_matches_the_portable_lanes() {
+        memo_matches::<Portable>();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn memoised_text_blend_matches_the_avx_lanes() {
+        if SimdLevel::best() != SimdLevel::Avx {
+            return;
+        }
+        #[target_feature(enable = "avx")]
+        unsafe fn run() {
+            memo_matches::<super::super::simd::Avx>();
+        }
+        // SAFETY: AVX was detected above.
+        unsafe { run() }
     }
 }
