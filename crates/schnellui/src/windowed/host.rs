@@ -1966,7 +1966,13 @@ impl WindowedApp {
             logical_key: &event.logical_key,
             physical_key: event.physical_key,
             text: event.text.as_deref(),
-            modifier_text,
+            // Plain Ctrl+Alt shortcuts can also carry printable text.
+            // Only treat a layout-transformed character as AltGr/Option.
+            modifier_text: modifier_text.filter(|text| {
+                !self.modifiers.alt_key()
+                    || !matches!(event.key_without_modifiers(),
+                    Key::Character(base) if base.eq_ignore_ascii_case(text))
+            }),
             repeat: event.repeat,
             shift,
             ctrl,
@@ -1995,6 +2001,26 @@ impl WindowedApp {
             Key::Character(value) => Some(value.as_ref()),
             _ => None,
         };
+        // Some layouts report AltGr as Ctrl+Alt. Prefer the actual
+        // modifier-resolved printable text over accidental Ctrl+C/X/V etc.
+        // On macOS Option is also a text-producing modifier.
+        if alt && !super_key && (ctrl || cfg!(target_os = "macos")) && logical_text.is_some() {
+            if let Some(text) =
+                modifier_text.filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            {
+                if self.app.focused_widget().is_some_and(|id| {
+                    matches!(
+                        self.app.scene().node(id).map(|n| n.kind),
+                        Some(
+                            crate::scene::WidgetKind::TextInput
+                                | crate::scene::WidgetKind::TextArea
+                        )
+                    )
+                }) {
+                    return self.dispatch_ui_key(UiKey::Char(text));
+                }
+            }
+        }
         let control_character = resolve_control_letter(modifier_text, logical_text, ctrl);
         if let Some(character) = control_character {
             if self

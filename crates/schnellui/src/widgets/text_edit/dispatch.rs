@@ -367,7 +367,15 @@ fn dispatch_edit_key_as(
         rt.borrow_mut()
             .edits
             .get_mut(id)
-            .map(|e| e.apply(&key, kind))
+            .map(|e| {
+                let change = e.apply(&key, kind, shaper);
+                if change == Change::Caret
+                    && !matches!(key, EditKey::Left { .. } | EditKey::Right { .. })
+                {
+                    e.affinity = Affinity::default();
+                }
+                change
+            })
             .unwrap_or(Change::None)
     });
     let change = if ended && change == Change::None {
@@ -588,26 +596,29 @@ pub fn dispatch_text_pointer_action(
         rect.height,
     );
     let shown_value = display_value(&value, password);
-    let shaped = shaper.shape(&shown_value, phys_size_px(size_px, scale), None);
+    let shaped = input_layout(shaper, &shown_value, phys_size_px(size_px, scale));
     // pointer → inline offset in the scrolled value (logical → physical),
     // clamped left of the text. A drag past either edge lands on a hidden
     // glyph and the repaint scrolls it into view.
     let x_phys = (p.x - rect.x - input_pads(runtime, id).0 + scroll_x).max(0.0) * norm_scale(scale);
-    let caret_idx = value_byte_for_display_byte(
+    let (stop, hit) = shaped.hit(0, x_phys);
+    let caret_idx = ceil_grapheme(
         &value,
-        byte_at_x(&shaped, shown_value.len(), x_phys),
-        password,
+        value_byte_for_display_byte(&value, stop.byte, password),
     );
-    let hit_idx = value_byte_for_display_byte(
-        &value,
-        byte_under_x(&shaped, shown_value.len(), x_phys),
-        password,
-    );
+    let hit_idx = value_byte_for_display_byte(&value, hit, password);
     let change = runtime.with(|rt| {
         let mut rt = rt.borrow_mut();
         let Some(e) = rt.edits.get_mut(id) else {
             return Change::None;
         };
+        let moved = e.affinity.set(
+            CaretStop {
+                byte: caret_idx,
+                upstream: shaped.has_rtl && stop.upstream,
+            },
+            action == TextPointerAction::AddCaret,
+        );
         if action == TextPointerAction::AddCaret {
             e.pointer_origin = None;
             return toggle_additional_caret(
@@ -631,7 +642,7 @@ pub fn dispatch_text_pointer_action(
             action,
             false,
         );
-        if (e.caret, e.anchor) == before && !cleared_secondary {
+        if (e.caret, e.anchor) == before && !cleared_secondary && !moved {
             Change::None
         } else {
             Change::Caret
@@ -676,6 +687,7 @@ pub fn set_text_value(
         }
         e.value.clear();
         e.value.push_str(value);
+        e.affinity = Affinity::default();
         e.caret = e.value.len();
         e.anchor = e.caret;
         e.secondary.clear();

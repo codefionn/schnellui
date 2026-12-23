@@ -34,31 +34,10 @@ pub(crate) fn value_byte_for_display_byte(value: &str, byte: usize, password: bo
         .map_or(value.len(), |(index, _)| index)
 }
 
-/// The caret byte index nearest a physical inline offset `x` (LTR): the boundary
-/// past every glyph whose midpoint lies left of `x`.
-pub(crate) fn byte_at_x(shaped: &ShapedText, len: usize, x: f32) -> usize {
-    let mut pen = 0.0f32;
-    for g in &shaped.glyphs {
-        if x < pen + g.x_advance * 0.5 {
-            return g.cluster as usize;
-        }
-        pen += g.x_advance;
-    }
-    len
-}
-
-/// The byte cluster of the glyph whose advance box contains `x`. Unlike
-/// [`byte_at_x`], this identifies text *under* the pointer instead of the
-/// nearest caret boundary, which is what word/line selection needs.
-pub(crate) fn byte_under_x(shaped: &ShapedText, len: usize, x: f32) -> usize {
-    let mut pen = 0.0f32;
-    for g in &shaped.glyphs {
-        if x < pen + g.x_advance {
-            return g.cluster as usize;
-        }
-        pen += g.x_advance;
-    }
-    len
+pub(crate) fn input_layout(shaper: &mut TextShaper, text: &str, phys: f32) -> EditLayout {
+    let mut out = EditLayout::default();
+    shaper.shape_editor_into(text, &ShapeOptions::new(phys), &mut out);
+    out
 }
 
 /// Where a composition sits in the text a field draws.
@@ -202,6 +181,7 @@ pub(crate) fn emit_text_input_paint(
         value,
         placeholder,
         selections,
+        affinity,
         size_px,
         scale,
         label_progress,
@@ -225,6 +205,7 @@ pub(crate) fn emit_text_input_paint(
                 e.value.clone(),
                 e.placeholder.clone(),
                 selection_list(e.caret, e.anchor, &e.secondary),
+                e.affinity.clone(),
                 e.size_px,
                 e.scale,
                 e.label_progress,
@@ -255,7 +236,18 @@ pub(crate) fn emit_text_input_paint(
         }
         None => (display_value(&value, password), None),
     };
-    let shaped = shaper.shape(&shown_value, phys, None);
+    let shaped = input_layout(shaper, &shown_value, phys);
+    let at = |byte: usize| {
+        let stop = if let Some(c) = comp {
+            CaretStop {
+                byte,
+                upstream: byte == c.end,
+            }
+        } else {
+            affinity.stop(byte)
+        };
+        shaped.position(stop).1 * inv
+    };
     let text_sz = Size {
         width: shaped.width * inv,
         height: shaped.height * inv,
@@ -322,7 +314,7 @@ pub(crate) fn emit_text_input_paint(
         }),
     };
 
-    // Horizontal scroll (single line, LTR): the text box spans the padded
+    // Horizontal scroll (single line): the text box spans the padded
     // content width. While focused, the primary caret drags the view along the
     // value; the scroll never passes the end of the text, so deleting pulls the
     // value back in. Blurring returns to the start.
@@ -338,7 +330,7 @@ pub(crate) fn emit_text_input_paint(
             Some(c) => c.reveal,
             None => display_byte_for_value_byte(&value, selections[0].caret, password),
         };
-        let caret_x = advance_before(&shaped, display_caret) * inv;
+        let caret_x = at(display_caret);
         if caret_x < scroll_x {
             scroll_x = caret_x;
         } else if caret_x + CARET_W > scroll_x + view_w {
@@ -389,21 +381,18 @@ pub(crate) fn emit_text_input_paint(
             if start == end {
                 continue;
             }
-            let x0 = advance_before(
-                &shaped,
-                display_byte_for_value_byte(&value, start, password),
-            ) * inv;
-            let x1 =
-                advance_before(&shaped, display_byte_for_value_byte(&value, end, password)) * inv;
-            let x0 = (text_origin.x + x0).max(clip_x0);
-            let x1 = (text_origin.x + x1).min(clip_x1);
-            if x1 <= x0 {
-                continue;
-            }
-            pd.primitives.push(Primitive::SolidRect {
-                rect: Rect::new(x0, value_origin.y, x1 - x0, content_h),
-                color: t.text_selection,
-                corner_radius: 0.0,
+            let from = display_byte_for_value_byte(&value, start, password);
+            let to = display_byte_for_value_byte(&value, end, password);
+            shaped.intervals(0, from..to, |left, right| {
+                let x0 = (text_origin.x + left * inv).max(clip_x0);
+                let x1 = (text_origin.x + right * inv).min(clip_x1);
+                if x1 > x0 {
+                    pd.primitives.push(Primitive::SolidRect {
+                        rect: Rect::new(x0, value_origin.y, x1 - x0, content_h),
+                        color: t.text_selection,
+                        corner_radius: 0.0,
+                    });
+                }
             });
         }
     }
@@ -463,7 +452,7 @@ pub(crate) fn emit_text_input_paint(
     // thicker segment, and the caret only where the cursor is a point
     let mut preedit_box = None;
     if let Some(c) = comp {
-        let at = |byte: usize| text_origin.x + advance_before(&shaped, byte) * inv;
+        let at = |byte: usize| text_origin.x + at(byte);
         // The line box of composed wide glyphs can be taller than the field
         // was built for, so the rule never sinks into the border.
         // It sits on a whole device pixel, so it stays crisp.
@@ -473,15 +462,17 @@ pub(crate) fn emit_text_input_paint(
             .round()
             / device;
         let rule = |pd: &mut schnellui::scene::PaintData, from: usize, to: usize, w: f32| {
-            let x0 = at(from).max(clip_x0);
-            let x1 = at(to).min(clip_x1);
-            if x1 > x0 {
-                pd.primitives.push(Primitive::SolidRect {
-                    rect: Rect::new(x0, bottom - w, x1 - x0, w),
-                    color: t.text,
-                    corner_radius: 0.0,
-                });
-            }
+            shaped.intervals(0, from..to, |left, right| {
+                let x0 = (text_origin.x + left * inv).max(clip_x0);
+                let x1 = (text_origin.x + right * inv).min(clip_x1);
+                if x1 > x0 {
+                    pd.primitives.push(Primitive::SolidRect {
+                        rect: Rect::new(x0, bottom - w, x1 - x0, w),
+                        color: t.text,
+                        corner_radius: 0.0,
+                    });
+                }
+            });
         };
         rule(pd, c.start, c.end, PREEDIT_RULE_W);
         if let Some((a, b)) = c.cursor {
@@ -531,7 +522,7 @@ pub(crate) fn emit_text_input_paint(
                 continue;
             }
             let display_caret = display_byte_for_value_byte(&value, selection.caret, password);
-            let x = text_origin.x + advance_before(&shaped, display_caret) * inv;
+            let x = text_origin.x + at(display_caret);
             if x < clip_x0 || x > clip_x1 {
                 continue;
             }

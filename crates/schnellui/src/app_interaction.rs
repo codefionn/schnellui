@@ -352,6 +352,10 @@ impl App {
     ///
     /// Returns `true` if anything changed (⇒ redraw).
     pub fn dispatch_key(&mut self, key: UiKey<'_>) -> bool {
+        self.dispatch_key_inner(key, false)
+    }
+
+    pub(super) fn dispatch_key_inner(&mut self, key: UiKey<'_>, ime_commit: bool) -> bool {
         use widgets::{ActivateKey, Adjust, EditKey};
 
         self.keyboard_modality = true;
@@ -508,6 +512,9 @@ impl App {
                     }
                 }
                 let edit = match key {
+                    // Preserve key handlers and focus behavior, but give each
+                    // committed composition its own undo step, like a paste.
+                    UiKey::Char(t) if ime_commit => return focus_visible | self.paste_text(t),
                     UiKey::Char(t) => Some(EditKey::Insert(t)),
                     UiKey::Space { .. } => Some(EditKey::Insert(" ")),
                     UiKey::Backspace => Some(EditKey::Backspace),
@@ -1155,11 +1162,16 @@ impl App {
     }
 
     /// Escape's ladder, the same from the keyboard path and the window: a
-    /// content drag in flight is cancelled first, then an open menu closes,
+    /// content drag or composition is cancelled first, then an open menu closes,
     /// then any open dropdown or combo list, then the top dialog. `None`
     /// when nothing took it.
     pub(crate) fn dispatch_escape(&mut self) -> Option<bool> {
         if self.cancel_drag() {
+            return Some(true);
+        }
+        // A platform may send Escape before the empty preedit. Consume
+        // it here so cancelling a composition cannot dismiss its dialog.
+        if self.show_preedit("", None) {
             return Some(true);
         }
         // A spotlight is above everything else that answers Escape.

@@ -42,6 +42,7 @@ impl View for TextArea {
                     placeholder: this.placeholder.to_string(),
                     caret: end,
                     anchor: end,
+                    affinity: Affinity::default(),
                     size_px: this.size_px,
                     scale: ctx.scale,
                     min_rows: this.min_rows,
@@ -256,7 +257,7 @@ fn sync_lines(cache: &mut AreaCache, value: &str) -> Plan {
     let fresh_hashes = &hashes[pre..m - suf];
     if fresh_hashes.len() == remove.len() {
         // Same-line-count edit (typing / backspace): reuse existing `LineInfo`
-        // slots in place so their `Box<ShapedText>` and glyph capacities stay warm.
+        // slots in place so their `Box<EditLayout>` and glyph capacities stay warm.
         for (slot, &h) in cache.lines[remove.clone()].iter_mut().zip(fresh_hashes) {
             slot.hash = h;
             slot.sig = h;
@@ -333,7 +334,7 @@ fn shape_window(
         let info = &mut cache.lines[i];
         let shaped = info
             .shape
-            .get_or_insert_with(|| Box::new(ShapedText::default()));
+            .get_or_insert_with(|| Box::new(EditLayout::default()));
         if wrapping {
             shape_area_line_wrapped_into(shaper, line, key.phys, key.wrap, key.max_w, shaped);
         } else {
@@ -488,7 +489,7 @@ fn ensure_labels(
         let number = line_numbers.start_line.saturating_add(cache.labels.len());
         cache
             .labels
-            .push(shape_area_line(shaper, &number.to_string(), phys));
+            .push(shape_area_line(shaper, &number.to_string(), phys).shaped);
     }
 }
 
@@ -556,57 +557,40 @@ fn build_washes(
             let Some(shaped) = cache.lines[i].shape.as_deref() else {
                 continue;
             };
-            let (a, b, len) = (a - ls, b - ls, le - ls);
             let row = cache.row_of(i, m.wrapping);
-            let mut wash = |sub: usize, x0: f32, mut x1: f32, last: bool| {
-                // a selection running past this line's newline gets a marker
-                if last && s1 > le {
-                    x1 += NEWLINE_SEL_W;
-                }
-                if x1 > x0 {
+            let mut wash = |sub: usize, left: f32, right: f32| {
+                if right > left {
+                    let y = m.origin.y + (row + sub) as f32 * m.line_h;
+                    // Keep the newline marker in the same wash as a
+                    // neighbouring selection on this row.
+                    if let Some(Primitive::SolidRect { rect, .. }) = out.last_mut() {
+                        if rect.y == y && (rect.right() - (m.origin.x + left)).abs() < 0.001 {
+                            rect.width += right - left;
+                            return;
+                        }
+                    }
                     out.push(Primitive::SolidRect {
-                        rect: Rect::new(
-                            m.origin.x + x0,
-                            m.origin.y + (row + sub) as f32 * m.line_h,
-                            x1 - x0,
-                            m.line_h,
-                        ),
+                        rect: Rect::new(m.origin.x + left, y, right - left, m.line_h),
                         color,
                         corner_radius: 0.0,
                     });
                 }
             };
-            if !(m.wrapping && shaped.lines.len() > 1) {
-                wash(
-                    0,
-                    advance_before(shaped, a) * m.inv,
-                    advance_before(shaped, b) * m.inv,
-                    true,
-                );
-                continue;
-            }
-            // A wrapped line gets one wash per row the selection touches.
-            for sub in 0..shaped.lines.len() {
-                let (start, end, glyphs) = super::wrapped_row(shaped, sub, len);
-                let last = sub + 1 == shaped.lines.len();
-                let (lo, hi) = (a.max(start), if last { b } else { b.min(end) });
-                if lo > hi || (lo == hi && !(last && s1 > le)) {
-                    continue;
+            if a < b {
+                for sub in 0..shaped.lines.len() {
+                    shaped.intervals(sub, a - ls..b - ls, |x0, x1| {
+                        wash(sub, x0 * m.inv, x1 * m.inv)
+                    });
                 }
-                let before = |byte: usize| -> f32 {
-                    glyphs
-                        .iter()
-                        .filter(|g| (g.cluster as usize) < byte)
-                        .map(|g| g.x_advance)
-                        .sum()
-                };
-                let x = shaped.lines[sub].x;
-                wash(
-                    sub,
-                    (x + before(lo)) * m.inv,
-                    (x + before(hi)) * m.inv,
-                    last,
-                );
+            }
+            if s1 > le {
+                let (sub, x) = shaped.position(CaretStop::at(le - ls));
+                let x = x * m.inv;
+                if shaped.rtl {
+                    wash(sub, x - NEWLINE_SEL_W, x);
+                } else {
+                    wash(sub, x, x + NEWLINE_SEL_W);
+                }
             }
         }
     }
@@ -616,7 +600,7 @@ fn build_washes(
 fn build_carets(
     out: &mut SmallVec<[Primitive; 5]>,
     cache: &AreaCache,
-    value_len: usize,
+    affinity: &Affinity,
     selections: &[TextSelection],
     m: &Metrics,
     color: Color,
@@ -631,12 +615,11 @@ fn build_carets(
         let Some(shaped) = cache.lines[row].shape.as_deref() else {
             continue;
         };
-        let rel = caret - ls;
-        let (sub_row, x_rel) = if m.wrapping && shaped.lines.len() > 1 {
-            caret_x_in_wrapped(shaped, rel, cache.line_end(row, value_len) - ls, m.inv)
-        } else {
-            (0, advance_before(shaped, rel) * m.inv)
-        };
+        let (sub_row, x) = shaped.position(CaretStop {
+            byte: caret - ls,
+            ..affinity.stop(caret)
+        });
+        let x_rel = x * m.inv;
         let visual_row = cache.row_of(row, m.wrapping) + sub_row;
         let x = m.origin.x + x_rel;
         let y0 = m.origin.y + visual_row as f32 * m.line_h;
@@ -702,7 +685,7 @@ fn build_preedit_marks(
     build_carets(
         &mut probe,
         cache,
-        value_len,
+        &Affinity::composition(at, lo + len),
         &[TextSelection {
             caret: at,
             anchor: at,
@@ -1483,7 +1466,7 @@ fn emit_area(
         // Carets.
         let mut carets: SmallVec<[Primitive; 5]> = SmallVec::new();
         if focused {
-            build_carets(&mut carets, cache, value.len(), &selections, &m, th.text);
+            build_carets(&mut carets, cache, &st.affinity, &selections, &m, th.text);
             if let Some((lo, len, cursor, _)) = comp {
                 st.preedit_box = build_preedit_marks(
                     &mut carets,
@@ -1611,7 +1594,7 @@ fn emit_area(
     let text_end = pd.primitives.len();
     let mut carets: SmallVec<[Primitive; 5]> = SmallVec::new();
     if focused {
-        build_carets(&mut carets, cache, value.len(), &selections, &m, th.text);
+        build_carets(&mut carets, cache, &st.affinity, &selections, &m, th.text);
         if let Some((lo, len, cursor, _)) = comp {
             st.preedit_box = build_preedit_marks(
                 &mut carets,

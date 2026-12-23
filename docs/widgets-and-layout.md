@@ -181,6 +181,27 @@ Every widget below lives in `schnellui::widgets` unless noted otherwise.
 - **`Form`** — Semantic `Role::Form` column with `.on_submit(...)`. Validates `.required(true)` fields in tree order on submit button click or Enter, marking missing fields `StateFlags::INVALID` and focusing the first invalid control.
 - **`ProgressBar`** & **`LoadingSpinner`** — Determinate and indeterminate progress indicators (respects platform reduced-motion settings).
 
+#### Multilingual text editing
+
+The native `TextInput` and `TextArea` editors keep caret and selection offsets in
+UTF-8 bytes. Left and Right follow the visual order of the line, including
+Arabic and Hebrew runs inside a Latin paragraph. One byte offset can appear
+at two positions where the direction changes. Clicking either position
+keeps the caret on the chosen side. A selection can highlight several
+separate regions on one line. Copying preserves the source text's order.
+
+Backspace and Delete operate on extended grapheme clusters, including
+combining marks, flags and joined emoji. Ctrl+Arrow, double-click and
+word selection by dragging share ICU4X word boundaries. Built-in dictionaries
+identify words in Thai, Lao, Khmer, Myanmar, Chinese and Japanese without
+requiring spaces. For example, double-clicking the middle of `ทุกสองสัปดาห์`
+selects `สอง`. Ctrl+Arrow also stops at direction changes.
+
+During IME composition the field shows the underlined preedit over the
+selection. Escape cancels it. Committing updates the value and creates
+one undo step per commit. Read-only text areas still allow selection and
+copying with the input method disabled.
+
 ### Navigation, Collections & Overlays
 - **`TabBar` / `Tab`** — Exclusive tab strips with drag-to-reorder (`TabBar::on_reorder`) and cross-pane dragging (`Tab::on_drag_start`, `Tab::on_drop`).
 - **`GroupedTabList` / `TabGroup` / `TabNode`** — Sectioned flat or collapsible tree navigators with per-row action buttons (`TabNode::action` / `actions`), tooltips, and icons.

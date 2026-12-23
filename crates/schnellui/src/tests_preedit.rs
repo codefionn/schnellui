@@ -634,3 +634,350 @@ fn a_password_field_shows_a_preedit_as_bullets() {
         "the accessible value does not move"
     );
 }
+
+fn caret_byte(f: &Rig) -> usize {
+    crate::widgets::text_caret(&f.app.widgets, f.app.scene(), f.id)
+        .unwrap()
+        .caret
+}
+
+#[test]
+fn ime_commits_do_not_merge_with_adjacent_typing() {
+    for kind in KINDS {
+        let mut f = rig(kind, "");
+        f.key(UiKey::Char("a"));
+        f.preedit("に", Some((3, 3)));
+        f.preedit("", None);
+        f.commit("日本");
+        f.commit("語");
+        f.key(UiKey::Char("b"));
+        for expected in ["a日本語", "a日本", "a", ""] {
+            f.key(UiKey::Undo);
+            assert_eq!(f.value(), expected, "{kind:?}");
+        }
+        f.key(UiKey::Redo);
+        f.key(UiKey::Redo);
+        assert_eq!(f.value(), "a日本");
+    }
+}
+
+#[test]
+fn splicing_two_graphemes_into_one_leaves_the_caret_outside_it() {
+    for kind in KINDS {
+        for (start, insert, joined) in [
+            ("👩💻", "\u{200d}", "👩‍💻"),
+            ("🇩x🇪", "", "🇩🇪"),
+            ("कष", "्", "क्ष"),
+        ] {
+            let mut f = rig(kind, start);
+            f.key(UiKey::Left {
+                shift: false,
+                ctrl: false,
+            });
+            if insert.is_empty() {
+                f.key(UiKey::Backspace);
+            } else {
+                f.key(UiKey::Char(insert));
+            }
+            assert_eq!(f.value(), joined);
+            assert_eq!(caret_byte(&f), joined.len(), "{kind:?} {joined}");
+            f.key(UiKey::Delete);
+            assert_eq!(f.value(), joined);
+            f.key(UiKey::Undo);
+            assert_eq!(f.value(), start);
+            f.key(UiKey::Redo);
+            assert_eq!(caret_byte(&f), joined.len());
+            f.key(UiKey::Backspace);
+            assert_eq!(f.value(), "");
+        }
+    }
+}
+
+#[test]
+fn rtl_arrows_clicks_and_selection_follow_the_painted_text() {
+    for kind in KINDS {
+        for text in ["אבג", "سلام", "שָׁלוֹם"] {
+            let mut f = rig(kind, text);
+            let (left, y) = caret_pos(&f.prims()).unwrap();
+            assert_eq!(caret_byte(&f), text.len());
+            f.key(UiKey::Right {
+                shift: false,
+                ctrl: false,
+            });
+            assert!(caret_x(&f.prims()).unwrap() > left, "{kind:?} {text}");
+            f.key(UiKey::Left {
+                shift: true,
+                ctrl: false,
+            });
+            assert_eq!(
+                f.app.selected_text().as_deref(),
+                Some(&text[text.len() - 2..])
+            );
+            f.key(UiKey::Right {
+                shift: false,
+                ctrl: false,
+            });
+            assert!(caret_byte(&f) < text.len());
+            f.key(UiKey::Home {
+                shift: false,
+                ctrl: false,
+            });
+            let right = caret_x(&f.prims()).unwrap();
+            assert!(right > left);
+            f.app.dispatch_text_pointer(
+                f.id,
+                Point {
+                    x: left + 0.2,
+                    y: y + 2.0,
+                },
+                false,
+            );
+            assert_eq!(caret_byte(&f), text.len(), "{kind:?} {text}");
+            f.key(UiKey::Char("X"));
+            assert_eq!(f.value(), format!("{text}X"));
+            f.key(UiKey::Undo);
+            f.app.dispatch_text_pointer(
+                f.id,
+                Point {
+                    x: right - 0.2,
+                    y: y + 2.0,
+                },
+                false,
+            );
+            assert_eq!(caret_byte(&f), 0);
+        }
+    }
+}
+
+#[test]
+fn unicode_word_navigation_uses_the_same_segments_as_double_click() {
+    for kind in KINDS {
+        let mut f = rig(kind, "café, 世界 👍🏽");
+        f.key(UiKey::Home {
+            shift: false,
+            ctrl: false,
+        });
+        for i in ["café", "café, ", "café, 世界 ", "café, 世界 👍🏽"] {
+            f.key(UiKey::Right {
+                shift: false,
+                ctrl: true,
+            });
+            assert_eq!(caret_byte(&f), i.len(), "{kind:?} {i}");
+        }
+        f.key(UiKey::Left {
+            shift: true,
+            ctrl: true,
+        });
+        assert_eq!(f.app.selected_text().as_deref(), Some("👍🏽"));
+    }
+}
+
+#[test]
+fn thai_dictionary_navigation_double_click_and_drag_agree() {
+    use crate::widgets::TextPointerAction;
+    for kind in KINDS {
+        let mut f = rig(kind, "ทุกสองสัปดาห์");
+        f.key(UiKey::Home {
+            shift: false,
+            ctrl: false,
+        });
+        let (x, y) = caret_pos(&f.prims()).unwrap();
+        let first = Point {
+            x: x + 1.0,
+            y: y + 2.0,
+        };
+        f.key(UiKey::Right {
+            shift: false,
+            ctrl: true,
+        });
+        assert_eq!(caret_byte(&f), "ทุก".len(), "{kind:?}");
+        let (x, y) = caret_pos(&f.prims()).unwrap();
+        let second = Point {
+            x: x + 1.0,
+            y: y + 2.0,
+        };
+        f.key(UiKey::Right {
+            shift: true,
+            ctrl: true,
+        });
+        assert_eq!(f.app.selected_text().as_deref(), Some("สอง"), "{kind:?}");
+        f.key(UiKey::End {
+            shift: false,
+            ctrl: false,
+        });
+        f.key(UiKey::Left {
+            shift: true,
+            ctrl: true,
+        });
+        assert_eq!(f.app.selected_text().as_deref(), Some("สัปดาห์"), "{kind:?}");
+        f.app
+            .dispatch_text_pointer_action(f.id, second, TextPointerAction::SelectWord);
+        assert_eq!(f.app.selected_text().as_deref(), Some("สอง"), "{kind:?}");
+        f.app
+            .dispatch_text_pointer_action(f.id, first, TextPointerAction::Drag);
+        assert_eq!(f.app.selected_text().as_deref(), Some("ทุกสอง"), "{kind:?}");
+    }
+}
+
+#[test]
+fn mixed_direction_arrows_and_clicks_retain_both_edges_of_a_boundary() {
+    for kind in KINDS {
+        let mut f = rig(kind, "abאבcd");
+        f.key(UiKey::Home {
+            shift: false,
+            ctrl: false,
+        });
+        let (mut prev, y) = caret_pos(&f.prims()).unwrap();
+        let mut positions = Vec::new();
+        for expected in [1, 2, 4, 2, 7, 8] {
+            f.key(UiKey::Right {
+                shift: false,
+                ctrl: false,
+            });
+            let x = caret_x(&f.prims()).unwrap();
+            assert!(x > prev, "{kind:?} {x} <= {prev}");
+            assert_eq!(caret_byte(&f), expected);
+            positions.push(x);
+            prev = x;
+        }
+        // Both positions insert at byte 2. Attaching to a different
+        // neighbouring character must move the cursor even at the same byte.
+        for x in [positions[1], positions[3]] {
+            f.app.dispatch_text_pointer(
+                f.id,
+                Point {
+                    x: x - 0.1,
+                    y: y + 2.0,
+                },
+                false,
+            );
+            assert_eq!(caret_byte(&f), 2);
+            assert!((caret_x(&f.prims()).unwrap() - x).abs() < 0.1);
+        }
+        f.key(UiKey::Home {
+            shift: false,
+            ctrl: false,
+        });
+        for _ in 0..3 {
+            f.key(UiKey::Right {
+                shift: true,
+                ctrl: false,
+            });
+        }
+        assert_eq!(f.app.selected_text().as_deref(), Some("abא"));
+        let rects: Vec<_> = f
+            .prims()
+            .into_iter()
+            .filter_map(|p| match p {
+                Primitive::SolidRect { rect, color, .. }
+                    if color == DEFAULT_THEME.text_selection =>
+                {
+                    Some(rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 2, "{kind:?}: {rects:?}");
+        assert!(rects[0].right() < rects[1].x);
+    }
+}
+
+#[test]
+fn rtl_composition_inside_latin_text_keeps_candidate_and_commit_at_the_same_edge() {
+    for kind in KINDS {
+        let mut f = rig(kind, "ab");
+        f.key(UiKey::Left {
+            shift: false,
+            ctrl: false,
+        });
+        f.preedit("אב", Some((0, 0)));
+        let right = caret_x(&f.prims()).unwrap();
+        f.preedit("אב", Some((4, 4)));
+        let left = caret_x(&f.prims()).unwrap();
+        assert!(left < right, "{kind:?}: {left} >= {right}");
+        assert!((f.app.ime_area().unwrap().x - left).abs() < 0.1);
+        let rules = underlines(&f.prims());
+        assert_eq!(rules.len(), 1);
+        assert!((rules[0].x - left).abs() < 0.1 && (rules[0].right() - right).abs() < 0.1);
+        f.commit("אב");
+        assert_eq!(f.value(), "aאבb");
+        assert!((caret_x(&f.prims()).unwrap() - left).abs() < 0.1);
+        f.key(UiKey::Undo);
+        f.key(UiKey::Redo);
+        assert!((caret_x(&f.prims()).unwrap() - left).abs() < 0.1);
+    }
+}
+
+#[test]
+fn escape_cancels_composition_before_dismissing_the_field() {
+    for kind in KINDS {
+        let mut f = rig(kind, "abc");
+        f.select_back(1);
+        f.preedit("に", Some((3, 3)));
+        assert!(f.app.dispatch_key(UiKey::Escape));
+        f.app.frame();
+        assert_eq!(f.app.focused_widget(), Some(f.id));
+        assert_eq!(f.app.selected_text().as_deref(), Some("c"));
+        assert!(underlines(&f.prims()).is_empty());
+        assert!(f.seen.borrow().is_empty());
+    }
+}
+
+#[test]
+fn a_read_only_area_can_select_without_enabling_the_input_method() {
+    let mut app = App::mount_with_size(TextArea::new("abc").read_only(), 400, 180);
+    app.frame();
+    let id = app.find_widget(Role::MultilineTextInput, None).unwrap();
+    app.focus(Some(id));
+    app.dispatch_key(UiKey::SelectAll);
+    assert_eq!(app.selected_text().as_deref(), Some("abc"));
+    assert_eq!(app.ime_area(), None);
+    assert_eq!(
+        app.dispatch_ime(RawImeEvent::Commit("x".into())),
+        FocusedInputResult::Ignored
+    );
+}
+
+#[test]
+fn a_control_in_preedit_keeps_the_cursor_on_the_requested_grapheme() {
+    for kind in KINDS {
+        let mut f = rig(kind, "");
+        f.preedit("a\ne\u{301}x", Some((3, 3)));
+        let expected = rig(kind, "ae\u{301}");
+        assert_eq!(caret_x(&f.prims()), caret_x(&expected.prims()));
+        f.preedit("a\ne\u{301}x", None);
+        assert!(caret_x(&f.prims()).is_none());
+    }
+}
+
+#[test]
+fn word_arrows_stop_at_direction_changes_without_spaces() {
+    for kind in KINDS {
+        let mut f = rig(kind, "abאבcd");
+        f.key(UiKey::Home {
+            shift: false,
+            ctrl: false,
+        });
+        let mut x = caret_x(&f.prims()).unwrap();
+        for expected in [2, 2, 8] {
+            f.key(UiKey::Right {
+                shift: false,
+                ctrl: true,
+            });
+            let next = caret_x(&f.prims()).unwrap();
+            assert!(next > x, "{kind:?}: {next} <= {x}");
+            assert_eq!(caret_byte(&f), expected);
+            x = next;
+        }
+        for expected in [6, 6, 0] {
+            f.key(UiKey::Left {
+                shift: false,
+                ctrl: true,
+            });
+            let next = caret_x(&f.prims()).unwrap();
+            assert!(next < x, "{kind:?}: {next} >= {x}");
+            assert_eq!(caret_byte(&f), expected);
+            x = next;
+        }
+    }
+}

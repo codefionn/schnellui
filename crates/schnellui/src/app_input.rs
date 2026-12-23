@@ -358,14 +358,16 @@ impl App {
                 // A commit ends the composition even when it types nothing.
                 let ended = self.show_preedit("", None);
                 let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
-                handled((!text.is_empty() && self.dispatch_key(UiKey::Char(&text))) | ended)
+                handled(
+                    (!text.is_empty() && self.dispatch_key_inner(UiKey::Char(&text), true)) | ended,
+                )
             }
         }
     }
 
     /// Shows (or, when `text` is empty, ends) the composition of the focused
     /// text field. `false` when nothing changed or no text field has focus.
-    fn show_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) -> bool {
+    pub(super) fn show_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) -> bool {
         let Some(id) = self.focused_widget() else {
             return false;
         };
@@ -395,6 +397,15 @@ impl App {
             .focused_input_semantics()
             .is_some_and(|(role, name)| self.has_focused_input_binding(role, name.as_deref()));
         if text_field {
+            // Read-only areas still take focus for selection and copying.
+            if !raw_surface
+                && self.scene.a11y(id).is_some_and(|a| {
+                    !a11y::ActionFlags(a.actions).contains(a11y::ActionFlags::SET_VALUE)
+                        || a11y::StateFlags(a.state).contains(a11y::StateFlags::DISABLED)
+                })
+            {
+                return None;
+            }
             if let Some(cursor) = schnellui::widgets::preedit_box(&self.widgets, &self.scene, id) {
                 return Some(cursor);
             }

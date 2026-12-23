@@ -14,8 +14,8 @@
 //! re-emit paint in place, update the accessible value, and fire `on_input`.
 //! Every edit is user-initiated `text_edit`-budget work (SOUL §4.1) — a clean
 //! frame only walks each area's ancestors to check its scroll band, with no
-//! allocation and no emission. Caret↔x mapping assumes LTR and relies on the
-//! mono family's uniform advances (bold keywords keep column alignment).
+//! allocation and no emission. Each line retains its visual cluster order for
+//! editing, including when a paragraph wraps across several rows.
 
 use std::borrow::Cow;
 
@@ -24,17 +24,18 @@ use schnellui::scene::{
     Color, DirtyFlags, PaintData, Point, Primitive, Rect, Scene, Size, WidgetId, WidgetKind,
 };
 use schnellui::text::{
-    FontFace, GlyphAtlas, ShapeOptions, ShapedText, SpanSpec, TextShaper, WrapMode,
+    CaretStop, EditLayout, FontFace, GlyphAtlas, ShapeOptions, ShapedText, SpanSpec, TextShaper,
+    WrapMode,
 };
 use smallvec::SmallVec;
 
 use crate::widgets::rich::RichSpan;
 use crate::widgets::text_edit::{
-    advance_before, apply_pointer_selection, byte_at_x, byte_under_x, insert_kind, map_selections,
-    next_boundary, next_word, pointer_selection_index, prev_boundary, prev_word,
-    replace_selections, selection_list, selection_text, toggle_additional_caret, Change,
-    EditHistory, EditKey, EditKind, Open, PointerOrigin, Preedit, ReplaceMode, TextPointerAction,
-    TextSelection, CARET_W, INPUT_BORDER_W, PREEDIT_CURSOR_RULE_W, PREEDIT_RULE_W,
+    apply_pointer_selection, ceil_grapheme, horizontal, insert_kind, map_selections,
+    pointer_selection_index, replace_selections, selection_list, selection_text,
+    toggle_additional_caret, Affinity, Change, EditHistory, EditKey, EditKind, Open, PointerOrigin,
+    Preedit, ReplaceMode, TextPointerAction, TextSelection, CARET_W, INPUT_BORDER_W,
+    PREEDIT_CURSOR_RULE_W, PREEDIT_RULE_W,
 };
 use crate::widgets::{
     node_rect, norm_scale, phys_size_px, with_handlers, BuildCtx, ContextMenu, ContextMenuItem,
@@ -86,6 +87,7 @@ pub(crate) struct AreaState {
     pub(crate) placeholder: String,
     pub(crate) caret: usize,
     pub(crate) anchor: usize,
+    affinity: Affinity,
     pub(crate) size_px: f32,
     pub(crate) scale: f32,
     pub(crate) min_rows: u32,
@@ -137,6 +139,7 @@ pub(crate) struct AreaState {
 struct Compose {
     /// the text of the replaced selection
     removed: String,
+    affinity: Affinity,
     /// the selection before the composition
     caret: usize,
     anchor: usize,
@@ -232,11 +235,11 @@ struct LineInfo {
     /// hash of the line text and the highlight spans it was painted with
     sig: u64,
     /// the line as painted: wrapped at the cached width when wrapping
-    shape: Option<Box<ShapedText>>,
+    shape: Option<Box<EditLayout>>,
     /// the shape epoch `shape` belongs to
     epoch: u32,
     /// the unwrapped shape caret/pointer mapping uses (only when wrapping)
-    flat: Option<Box<ShapedText>>,
+    flat: Option<Box<EditLayout>>,
     /// visual rows the line occupies
     rows: u32,
     /// shaped width, logical px
@@ -435,7 +438,7 @@ impl AreaCache {
             let info = &mut self.lines[i];
             let shaped = info
                 .shape
-                .get_or_insert_with(|| Box::new(ShapedText::default()));
+                .get_or_insert_with(|| Box::new(EditLayout::default()));
             if wrapping {
                 shape_area_line_wrapped_into(shaper, line, key.phys, key.wrap, key.max_w, shaped);
             } else {
@@ -474,7 +477,7 @@ impl AreaCache {
         row: usize,
         x: f32,
         value_len: usize,
-    ) -> Option<(usize, usize, usize)> {
+    ) -> Option<(usize, CaretStop, usize)> {
         if !wrapping || !self.usable() || self.rows_stale || self.rows.len() != self.lines.len() + 1
         {
             return None;
@@ -489,9 +492,9 @@ impl AreaCache {
         let len = self.line_end(line, value_len) - self.starts[line];
         let sub = row - self.rows[line] as usize;
         if sub >= shaped.lines.len() {
-            return Some((line, len, len));
+            return Some((line, CaretStop::at(len), len));
         }
-        let (caret, hit) = wrapped_row_hit(shaped, sub, len, x);
+        let (caret, hit) = shaped.hit(sub, x);
         Some((line, caret, hit))
     }
 
@@ -594,6 +597,7 @@ impl AreaState {
                 .range();
                 self.compose = Some(Compose {
                     removed: self.value[lo..hi].to_owned(),
+                    affinity: std::mem::take(&mut self.affinity),
                     caret: self.caret,
                     anchor: self.anchor,
                     secondary: std::mem::take(&mut self.secondary),
@@ -609,6 +613,7 @@ impl AreaState {
         // The caret is the composition's cursor: reveal and the line table
         // follow it like any caret.
         let at = lo + preedit.cursor.map_or(preedit.text.len(), |(_, b)| b);
+        self.affinity = Affinity::composition(at, lo + preedit.text.len());
         self.caret = at;
         self.anchor = at;
         self.goal_x = None;
@@ -636,6 +641,7 @@ impl AreaState {
         let old_len = self.value.len();
         let end = c.lo + c.len;
         self.value.replace_range(c.lo..end, &c.removed);
+        self.affinity = c.affinity;
         self.caret = c.caret;
         self.anchor = c.anchor;
         self.secondary = c.secondary;
@@ -670,6 +676,7 @@ impl AreaState {
             self.caret,
             self.anchor,
             &self.secondary,
+            &self.affinity,
             kind,
             t,
             ReplaceMode::Selection,
@@ -699,6 +706,7 @@ impl AreaState {
             self.caret,
             self.anchor,
             &self.secondary,
+            &self.affinity,
             kind,
             "",
             mode,
@@ -724,6 +732,7 @@ impl AreaState {
             self.caret,
             self.anchor,
             &self.secondary,
+            &mut self.affinity,
             change,
         );
     }
@@ -733,6 +742,7 @@ impl AreaState {
     fn rewrite_from_history(&mut self, undoing: bool) -> Change {
         let Self {
             history,
+            affinity,
             value,
             caret,
             anchor,
@@ -740,9 +750,9 @@ impl AreaState {
             ..
         } = self;
         let rewrite = if undoing {
-            history.undo(value, caret, anchor, secondary)
+            history.undo(value, caret, anchor, secondary, affinity)
         } else {
-            history.redo(value, caret, anchor, secondary)
+            history.redo(value, caret, anchor, secondary, affinity)
         };
         let Some(rewrite) = rewrite else {
             return Change::None;
@@ -759,7 +769,7 @@ impl AreaState {
         &mut self,
         row: usize,
         shaper: &mut TextShaper,
-        f: impl FnOnce(&ShapedText) -> R,
+        f: impl FnOnce(&EditLayout) -> R,
     ) -> R {
         let phys = phys_size_px(self.size_px, self.scale);
         let cache = &mut self.cache;
@@ -783,24 +793,8 @@ impl AreaState {
         f(&shape_area_line(shaper, &self.value[s..e], phys))
     }
 
-    /// Physical pen advance before byte `rel` of line `row`.
-    fn flat_advance(&mut self, row: usize, rel: usize, shaper: &mut TextShaper) -> f32 {
-        self.with_flat(row, shaper, |shaped| advance_before(shaped, rel))
-    }
-
-    /// Caret byte for the physical offset `x` in line `row`.
-    fn flat_byte_at_x(&mut self, row: usize, x: f32, shaper: &mut TextShaper) -> usize {
-        let len = self.cache.line_end(row, self.value.len()) - self.cache.starts[row];
-        self.with_flat(row, shaper, |shaped| byte_at_x(shaped, len, x))
-    }
-
-    /// Caret byte for the physical offset `x` in line `row`, plus the byte
-    /// under that offset (pointer hit testing).
-    fn flat_hit(&mut self, row: usize, x: f32, shaper: &mut TextShaper) -> (usize, usize) {
-        let len = self.cache.line_end(row, self.value.len()) - self.cache.starts[row];
-        self.with_flat(row, shaper, |shaped| {
-            (byte_at_x(shaped, len, x), byte_under_x(shaped, len, x))
-        })
+    fn flat_hit(&mut self, row: usize, x: f32, shaper: &mut TextShaper) -> (CaretStop, usize) {
+        self.with_flat(row, shaper, |shaped| shaped.hit(0, x))
     }
 
     /// Logical line height, shaped once per size.
@@ -845,7 +839,7 @@ impl AreaState {
     }
 
     /// The shaped wrapped line `line`, when the cache holds a current one.
-    fn wrapped_shape(&self, line: usize) -> Option<&ShapedText> {
+    fn wrapped_shape(&self, line: usize) -> Option<&EditLayout> {
         let wrapping = self
             .cache
             .shape_key
@@ -863,11 +857,14 @@ impl AreaState {
     fn caret_row_x(&mut self, caret: usize, shaper: &mut TextShaper) -> (usize, f32) {
         let line = self.cache.line_of(caret);
         let ls = self.cache.starts[line];
+        let stop = CaretStop {
+            byte: caret - ls,
+            upstream: self.affinity.stop(caret).upstream,
+        };
         if let Some(shaped) = self.wrapped_shape(line) {
-            let len = self.cache.line_end(line, self.value.len()) - ls;
-            return caret_x_in_wrapped(shaped, caret - ls, len, 1.0);
+            return shaped.position(stop);
         }
-        (0, self.flat_advance(line, caret - ls, shaper))
+        self.with_flat(line, shaper, |shaped| shaped.position(stop))
     }
 
     /// The caret byte one visual row above/below `caret` at physical offset
@@ -879,47 +876,45 @@ impl AreaState {
         down: bool,
         goal: f32,
         shaper: &mut TextShaper,
-    ) -> usize {
+    ) -> CaretStop {
         let line = self.cache.line_of(caret);
         let ls = self.cache.starts[line];
+        let global = |start: usize, hit: CaretStop| CaretStop {
+            byte: start + hit.byte,
+            ..hit
+        };
         if let Some(shaped) = self.wrapped_shape(line) {
-            let len = self.cache.line_end(line, self.value.len()) - ls;
-            let (sub, _) = caret_x_in_wrapped(shaped, caret - ls, len, 1.0);
-            let last = shaped.lines.len().saturating_sub(1);
-            if down && sub < last {
-                return ls + wrapped_row_hit(shaped, sub + 1, len, goal).0;
+            let (sub, _) = shaped.position(CaretStop::at(caret - ls));
+            if down && sub + 1 < shaped.lines.len() {
+                return global(ls, shaped.hit(sub + 1, goal).0);
             }
             if !down && sub > 0 {
-                return ls + wrapped_row_hit(shaped, sub - 1, len, goal).0;
+                return global(ls, shaped.hit(sub - 1, goal).0);
             }
         }
-        let target_line = if down {
+        let target = if down {
             if line + 1 >= self.cache.starts.len() {
-                // last line: Down parks at the very end (standard editor)
-                return self.value.len();
+                return CaretStop::at(self.value.len());
             }
             line + 1
         } else {
             if line == 0 {
-                // first line: Up parks at the very start
-                return 0;
+                return CaretStop::at(0);
             }
             line - 1
         };
-        let ts = self.cache.starts[target_line];
-        if let Some(shaped) = self.wrapped_shape(target_line) {
-            let len = self.cache.line_end(target_line, self.value.len()) - ts;
-            let sub = if down {
+        let start = self.cache.starts[target];
+        let stop = if let Some(shaped) = self.wrapped_shape(target) {
+            let row = if down {
                 0
             } else {
                 shaped.lines.len().saturating_sub(1)
             };
-            if sub < shaped.lines.len() {
-                return ts + wrapped_row_hit(shaped, sub, len, goal).0;
-            }
-            return ts + len;
-        }
-        ts + self.flat_byte_at_x(target_line, goal, shaper)
+            shaped.hit(row, goal).0
+        } else {
+            self.flat_hit(target, goal, shaper).0
+        };
+        global(start, stop)
     }
 
     /// Up/Down: land on the previous/next visual row at the goal column. Needs
@@ -935,7 +930,10 @@ impl AreaState {
                 g
             }
         };
-        let target = self.vertical_target(self.caret, down, goal, shaper);
+        let mut next = Affinity::default();
+        let stop = self.vertical_target(self.caret, down, goal, shaper);
+        next.set(stop, true);
+        let target = ceil_grapheme(&self.value, stop.byte);
         self.caret = target;
         if !select {
             self.anchor = target;
@@ -944,12 +942,15 @@ impl AreaState {
         for i in 0..self.secondary.len() {
             let caret = self.secondary[i].caret;
             let goal = self.caret_row_x(caret, shaper).1;
-            let target = self.vertical_target(caret, down, goal, shaper);
+            let stop = self.vertical_target(caret, down, goal, shaper);
+            next.set(stop, true);
+            let target = ceil_grapheme(&self.value, stop.byte);
             self.secondary[i].caret = target;
             if !select {
                 self.secondary[i].anchor = target;
             }
         }
+        self.affinity = next;
         let primary = TextSelection {
             caret: self.caret,
             anchor: self.anchor,
@@ -990,44 +991,25 @@ impl AreaState {
             EditKey::Redo => self.rewrite_from_history(false),
             EditKey::Backspace => self.erase(ReplaceMode::Backspace),
             EditKey::Delete => self.erase(ReplaceMode::Delete),
-            EditKey::Left { select, word } => map_selections(
-                &mut self.caret,
-                &mut self.anchor,
-                &mut self.secondary,
-                |selection| {
-                    let range = selection.range();
-                    let target = if !*select && !*word && selection.caret != selection.anchor {
-                        range.0
-                    } else if *word {
-                        prev_word(&self.value, selection.caret)
-                    } else {
-                        prev_boundary(&self.value, selection.caret)
-                    };
-                    TextSelection {
-                        caret: target,
-                        anchor: if *select { selection.anchor } else { target },
-                    }
-                },
-            ),
-            EditKey::Right { select, word } => map_selections(
-                &mut self.caret,
-                &mut self.anchor,
-                &mut self.secondary,
-                |selection| {
-                    let range = selection.range();
-                    let target = if !*select && !*word && selection.caret != selection.anchor {
-                        range.1
-                    } else if *word {
-                        next_word(&self.value, selection.caret)
-                    } else {
-                        next_boundary(&self.value, selection.caret)
-                    };
-                    TextSelection {
-                        caret: target,
-                        anchor: if *select { selection.anchor } else { target },
-                    }
-                },
-            ),
+            EditKey::Left { .. } | EditKey::Right { .. } => {
+                let cache = &self.cache;
+                horizontal(
+                    &self.value,
+                    &mut self.caret,
+                    &mut self.anchor,
+                    &mut self.secondary,
+                    &mut self.affinity,
+                    key,
+                    |at| {
+                        let line = cache.line_of(at);
+                        let info = cache.lines.get(line)?;
+                        if !cache.usable() || info.epoch != cache.epoch {
+                            return None;
+                        }
+                        Some((cache.starts[line], info.shape.as_deref()?))
+                    },
+                )
+            }
             // Home/End stop at the visual row of a wrapped line, the way Up
             // and Down step by visual row; otherwise they cover the line.
             EditKey::Home { select } => map_selections(
@@ -1111,6 +1093,7 @@ pub(crate) fn inherit_area_selection(
                 if curr.value != prev.value {
                     return false;
                 }
+                curr.affinity = prev.affinity.clone();
                 curr.caret = prev.caret;
                 curr.anchor = prev.anchor;
                 if !prev.secondary.is_empty() || !curr.secondary.is_empty() {
@@ -1139,6 +1122,7 @@ pub(crate) fn inherit_area_selection(
             (
                 preedit,
                 state.value.clone(),
+                state.affinity.clone(),
                 state.caret,
                 state.anchor,
                 state.secondary.clone(),
@@ -1153,6 +1137,7 @@ pub(crate) fn inherit_area_selection(
     let Some((
         preedit,
         value,
+        affinity,
         caret,
         anchor,
         secondary,
@@ -1173,6 +1158,7 @@ pub(crate) fn inherit_area_selection(
         if state.value != value {
             return false;
         }
+        state.affinity = affinity;
         state.caret = caret;
         state.anchor = anchor;
         state.secondary = secondary;
@@ -1217,14 +1203,9 @@ pub(crate) fn area_face() -> FontFace {
 /// Shapes one raw source line in the regular mono face — the caret/pointer
 /// mapping shape (the mono family's uniform advances make it metric-identical
 /// to the highlighted paint shape).
-fn shape_area_line_into(
-    shaper: &mut TextShaper,
-    line: &str,
-    phys: f32,
-    out: &mut schnellui::text::ShapedText,
-) {
+fn shape_area_line_into(shaper: &mut TextShaper, line: &str, phys: f32, out: &mut EditLayout) {
     note_shape();
-    shaper.shape_into(
+    shaper.shape_editor_into(
         line,
         &ShapeOptions::new(phys)
             .wrap(WrapMode::NoWrap)
@@ -1234,8 +1215,8 @@ fn shape_area_line_into(
     );
 }
 
-fn shape_area_line(shaper: &mut TextShaper, line: &str, phys: f32) -> schnellui::text::ShapedText {
-    let mut out = schnellui::text::ShapedText::default();
+fn shape_area_line(shaper: &mut TextShaper, line: &str, phys: f32) -> EditLayout {
+    let mut out = EditLayout::default();
     shape_area_line_into(shaper, line, phys, &mut out);
     out
 }
@@ -1250,10 +1231,10 @@ fn shape_area_line_wrapped_into(
     phys: f32,
     wrap: WrapMode,
     max_width: Option<f32>,
-    out: &mut schnellui::text::ShapedText,
+    out: &mut EditLayout,
 ) {
     note_shape();
-    shaper.shape_into(
+    shaper.shape_editor_into(
         line,
         &ShapeOptions::new(phys)
             .max_width(max_width)
@@ -1270,8 +1251,8 @@ fn shape_area_line_wrapped(
     phys: f32,
     wrap: WrapMode,
     max_width: Option<f32>,
-) -> schnellui::text::ShapedText {
-    let mut out = schnellui::text::ShapedText::default();
+) -> EditLayout {
+    let mut out = EditLayout::default();
     shape_area_line_wrapped_into(shaper, line, phys, wrap, max_width, &mut out);
     out
 }
@@ -1296,105 +1277,6 @@ pub(crate) fn line_number_gutter_width(
     shape_area_line(shaper, &last.to_string(), phys).width * inv + GUTTER_GAP
 }
 
-/// Returns (visual sub-row index, x in logical px) for byte offset `rel` inside a wrapped shaped line.
-fn caret_x_in_wrapped(
-    shaped: &schnellui::text::ShapedText,
-    rel: usize,
-    source_len: usize,
-    inv: f32,
-) -> (usize, f32) {
-    // Walk glyphs to find which visual line the caret sits on.
-    // Each glyph's cluster maps to a byte; the line's glyphs are contiguous but split across lines.
-    // We use ShapedLine ranges to locate the caret.
-    for (li, line) in shaped.lines.iter().enumerate() {
-        let g0 = line.glyph_start as usize;
-        let g1 = g0 + line.glyph_count as usize;
-        let slice = &shaped.glyphs[g0..g1.min(shaped.glyphs.len())];
-        if slice.is_empty() {
-            // A soft wrap after trailing whitespace can produce an empty final
-            // visual line whose glyph_start is exactly glyphs.len(). The
-            // end-of-text caret belongs at the start of that line.
-            if rel == 0 || (rel == source_len && li + 1 == shaped.lines.len()) {
-                return (li, 0.0);
-            }
-            continue;
-        }
-        let first_cluster = slice[0].cluster as usize;
-        // If caret is within this visual line's cluster range (or at its end), place it.
-        let line_end_exclusive = if li + 1 < shaped.lines.len() {
-            shaped.lines[li + 1..]
-                .iter()
-                .find_map(|next| {
-                    shaped
-                        .glyphs
-                        .get(next.glyph_start as usize)
-                        .map(|glyph| glyph.cluster as usize)
-                })
-                .unwrap_or(source_len)
-        } else {
-            usize::MAX
-        };
-        if rel >= first_cluster && rel < line_end_exclusive {
-            // x relative to this visual line's origin
-            let mut x_phys = 0.0f32;
-            for g in slice {
-                if (g.cluster as usize) < rel {
-                    x_phys += g.x_advance;
-                } else {
-                    break;
-                }
-            }
-            // Note: shaped.lines[li].x is the alignment offset (0 for Start). For wrapping with Start it is 0.
-            // We return phys x divided to logical.
-            return (li, (line.x + x_phys) * inv);
-        }
-    }
-    // Fallback: end of last line.
-    let last = shaped.lines.last();
-    if let Some(line) = last {
-        let g0 = line.glyph_start as usize;
-        let g1 = g0 + line.glyph_count as usize;
-        let mut x_phys = 0.0f32;
-        for g in &shaped.glyphs[g0..g1.min(shaped.glyphs.len())] {
-            x_phys += g.x_advance;
-        }
-        return (
-            shaped.lines.len().saturating_sub(1),
-            (line.x + x_phys) * inv,
-        );
-    }
-    (0, 0.0)
-}
-
-/// Visual row `row` of a wrapped line of `len` bytes: the byte where it
-/// starts, the byte where the next row starts (`len` on the last row), and
-/// its glyphs.
-fn wrapped_row(
-    shaped: &ShapedText,
-    row: usize,
-    len: usize,
-) -> (usize, usize, &[schnellui::text::ShapedGlyph]) {
-    let first_cluster = |line: &schnellui::text::ShapedLine| {
-        shaped
-            .glyphs
-            .get(line.glyph_start as usize)
-            .map(|g| g.cluster as usize)
-    };
-    let line = &shaped.lines[row];
-    let start = if row == 0 {
-        0
-    } else {
-        first_cluster(line).unwrap_or(len)
-    };
-    let end = shaped.lines[row + 1..]
-        .iter()
-        .find_map(first_cluster)
-        .unwrap_or(len);
-    let g0 = (line.glyph_start as usize).min(shaped.glyphs.len());
-    let g1 = (g0 + line.glyph_count as usize).min(shaped.glyphs.len());
-    (start, end, &shaped.glyphs[g0..g1])
-}
-
 /// The start (`end == false`) or end of the visual row holding `caret` in a
 /// wrapped line, or `None` when the line is not wrapped or its shape is stale.
 /// A row that a later row continues ends before its last glyph, the rule the
@@ -1413,43 +1295,20 @@ fn visual_row_edge(cache: &AreaCache, value: &str, caret: usize, end: bool) -> O
         return None;
     }
     let ls = cache.starts[line];
-    let len = cache.line_end(line, value.len()) - ls;
-    let (sub, _) = caret_x_in_wrapped(shaped, caret - ls, len, 1.0);
+    let (sub, _) = shaped.position(CaretStop::at(caret - ls));
     if sub >= shaped.lines.len() {
         return None;
     }
     Some(if end {
-        ls + wrapped_row_hit(shaped, sub, len, f32::INFINITY).0
+        let bytes = shaped.row_bytes(sub);
+        if sub + 1 < shaped.lines.len() && !bytes.is_empty() {
+            crate::widgets::text_edit::prev_boundary(value, ls + bytes.end)
+        } else {
+            ls + bytes.end
+        }
     } else {
-        ls + wrapped_row(shaped, sub, len).0
+        ls + shaped.row_bytes(sub).start
     })
-}
-
-/// The caret byte and the byte under physical offset `x` (from the line's
-/// origin) on visual row `sub` of a wrapped line of `len` bytes.
-fn wrapped_row_hit(shaped: &ShapedText, sub: usize, len: usize, x: f32) -> (usize, usize) {
-    let (start, end, glyphs) = wrapped_row(shaped, sub, len);
-    let x = x - shaped.lines[sub].x;
-    let (mut caret, mut hit) = (None, None);
-    let mut pen = 0.0f32;
-    for g in glyphs {
-        if caret.is_none() && x < pen + g.x_advance * 0.5 {
-            caret = Some(g.cluster as usize);
-        }
-        if hit.is_none() && x < pen + g.x_advance {
-            hit = Some(g.cluster as usize);
-        }
-        pen += g.x_advance;
-    }
-    // Past the end of a row that a later row continues: `end` would put the
-    // caret at the start of that later row, so stop before the row's last
-    // glyph instead.
-    let tail = if sub + 1 < shaped.lines.len() {
-        glyphs.last().map_or(start, |g| g.cluster as usize)
-    } else {
-        end
-    };
-    (caret.unwrap_or(tail), hit.unwrap_or(tail))
 }
 
 // ---------------------------------------------------------------------------
@@ -1743,7 +1602,19 @@ pub(crate) fn dispatch_area_key(
         ) {
         Change::None
     } else {
-        st.apply(&key, kind, shaper)
+        let change = st.apply(&key, kind, shaper);
+        if change == Change::Caret
+            && !matches!(
+                key,
+                EditKey::Left { .. }
+                    | EditKey::Right { .. }
+                    | EditKey::Up { .. }
+                    | EditKey::Down { .. }
+            )
+        {
+            st.affinity = Affinity::default();
+        }
+        change
     };
     runtime.with(|rt| {
         rt.borrow_mut().areas.insert(id, st);
@@ -1861,7 +1732,14 @@ pub(crate) fn dispatch_area_pointer(
                 }
             };
         let ls = st.cache.starts[row];
-        let (caret_idx, hit_idx) = (ls + rel_caret, ls + rel_hit);
+        let (caret_idx, hit_idx) = (ceil_grapheme(&st.value, ls + rel_caret.byte), ls + rel_hit);
+        let moved = st.affinity.set(
+            CaretStop {
+                byte: caret_idx,
+                ..rel_caret
+            },
+            action == TextPointerAction::AddCaret,
+        );
         st.goal_x = None;
         if action == TextPointerAction::AddCaret {
             st.pointer_origin = None;
@@ -1886,11 +1764,13 @@ pub(crate) fn dispatch_area_pointer(
             action,
             true,
         );
-        Some(if (st.caret, st.anchor) == before && !cleared_secondary {
-            Change::None
-        } else {
-            Change::Caret
-        })
+        Some(
+            if (st.caret, st.anchor) == before && !cleared_secondary && !moved {
+                Change::None
+            } else {
+                Change::Caret
+            },
+        )
     });
     let Some(change) = change else { return ended };
     commit_area_change(runtime, scene, shaper, atlas, id, change) | ended
@@ -1924,6 +1804,7 @@ pub(crate) fn dispatch_area_set_value(
         st.value.clear();
         st.value.push_str(value);
         st.cache.reset(&st.value);
+        st.affinity = Affinity::default();
         st.caret = st.value.len();
         st.anchor = st.caret;
         st.secondary.clear();
@@ -2753,9 +2634,8 @@ mod tests {
                 let st = rt.areas.get(self.id).unwrap();
                 let c = &st.cache;
                 let shaped = c.lines[line].shape.as_deref().unwrap();
-                let len = c.line_end(line, st.value.len()) - c.starts[line];
                 (0..shaped.lines.len())
-                    .map(|r| c.starts[line] + wrapped_row(shaped, r, len).0)
+                    .map(|r| c.starts[line] + shaped.row_bytes(r).start)
                     .collect()
             })
         }
@@ -3502,7 +3382,7 @@ mod tests {
         let value = "x ";
         let shaped =
             shape_area_line_wrapped(&mut shaper, value, 16.0, WrapMode::Anywhere, Some(1.0));
-        let caret = caret_x_in_wrapped(&shaped, value.len(), value.len(), 1.0);
+        let caret = shaped.position(CaretStop::at(value.len()));
         #[cfg(not(feature = "parley-0-13"))]
         {
             assert_eq!(shaped.lines.last().unwrap().glyph_count, 0);

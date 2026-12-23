@@ -38,14 +38,21 @@ pub(crate) enum EditKind {
 /// A caret, anchor and any additional selections.
 #[derive(Clone, Default)]
 struct Selection {
+    affinity: Affinity,
     caret: usize,
     anchor: usize,
     secondary: SmallVec<[TextSelection; 1]>,
 }
 
 impl Selection {
-    fn capture(caret: usize, anchor: usize, secondary: &[TextSelection]) -> Selection {
+    fn capture(
+        caret: usize,
+        anchor: usize,
+        secondary: &[TextSelection],
+        affinity: &Affinity,
+    ) -> Selection {
         Selection {
+            affinity: affinity.clone(),
             caret,
             anchor,
             secondary: SmallVec::from_slice(secondary),
@@ -107,6 +114,7 @@ impl Stack {
 /// What [`EditHistory::begin`] decided, handed back to [`EditHistory::finish`].
 pub(crate) struct Open {
     plan: Plan,
+    inserting: bool,
     kind: EditKind,
     /// The span of the value the edit may rewrite: bytes `lo..hi` of the old value.
     lo: usize,
@@ -170,6 +178,7 @@ impl EditHistory {
         caret: usize,
         anchor: usize,
         secondary: &[TextSelection],
+        affinity: &Affinity,
         kind: EditKind,
         inserted: &str,
         mode: ReplaceMode,
@@ -191,6 +200,7 @@ impl EditHistory {
         }
         let mut open = Open {
             plan: Plan::Skip,
+            inserting: !inserted.is_empty(),
             kind,
             lo,
             hi,
@@ -234,12 +244,13 @@ impl EditHistory {
             }
         }
         self.undo.arena.push_str(&value[lo..hi]);
-        open.before = Selection::capture(caret, anchor, secondary);
+        open.before = Selection::capture(caret, anchor, secondary, affinity);
         open.plan = Plan::New;
         open
     }
 
     /// Completes what [`begin`](Self::begin) started, once the edit has run.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish(
         &mut self,
         open: Open,
@@ -247,10 +258,12 @@ impl EditHistory {
         caret: usize,
         anchor: usize,
         secondary: &[TextSelection],
+        affinity: &mut Affinity,
         change: Change,
     ) {
         let Open {
             plan,
+            inserting,
             kind,
             lo,
             hi,
@@ -258,6 +271,22 @@ impl EditHistory {
             before,
         } = open;
         let applied = change == Change::Text;
+        if applied {
+            // After typing, attach the caret to the last character typed.
+            // This matters when its direction differs from the suffix.
+            *affinity = Affinity::default();
+            if inserting {
+                for s in selection_list(caret, anchor, secondary) {
+                    affinity.set(
+                        CaretStop {
+                            byte: s.caret,
+                            upstream: true,
+                        },
+                        true,
+                    );
+                }
+            }
+        }
         match plan {
             Plan::Skip => {}
             Plan::New if !applied => {
@@ -279,7 +308,7 @@ impl EditHistory {
                     len: (hi + value.len()).saturating_sub(old_len + lo),
                     text: end - (hi - lo)..end,
                     before,
-                    after: Selection::capture(caret, anchor, secondary),
+                    after: Selection::capture(caret, anchor, secondary, affinity),
                 });
                 self.undo.trim();
                 self.run_open = true;
@@ -313,6 +342,7 @@ impl EditHistory {
                     EditKind::Type => last.len = last.len + value.len() - old_len,
                     _ => last.at = lo,
                 }
+                last.after.affinity.clone_from(affinity);
                 last.after.caret = caret;
                 last.after.anchor = anchor;
                 last.after.secondary.clear();
@@ -330,8 +360,9 @@ impl EditHistory {
         caret: &mut usize,
         anchor: &mut usize,
         secondary: &mut SmallVec<[TextSelection; 4]>,
+        affinity: &mut Affinity,
     ) -> Option<Rewrite> {
-        self.step(true, value, caret, anchor, secondary)
+        self.step(true, value, caret, anchor, secondary, affinity)
     }
 
     /// Reapplies the edit the last undo took back.
@@ -341,8 +372,9 @@ impl EditHistory {
         caret: &mut usize,
         anchor: &mut usize,
         secondary: &mut SmallVec<[TextSelection; 4]>,
+        affinity: &mut Affinity,
     ) -> Option<Rewrite> {
-        self.step(false, value, caret, anchor, secondary)
+        self.step(false, value, caret, anchor, secondary, affinity)
     }
 
     fn step(
@@ -352,6 +384,7 @@ impl EditHistory {
         caret: &mut usize,
         anchor: &mut usize,
         secondary: &mut SmallVec<[TextSelection; 4]>,
+        affinity: &mut Affinity,
     ) -> Option<Rewrite> {
         if !self.check(value) {
             return None;
@@ -377,6 +410,7 @@ impl EditHistory {
         let restored = text.len();
         from.arena.truncate(step.text.start);
         let selection = if undoing { &step.before } else { &step.after };
+        affinity.clone_from(&selection.affinity);
         *caret = selection.caret;
         *anchor = selection.anchor;
         secondary.clear();

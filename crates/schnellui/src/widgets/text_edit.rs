@@ -15,20 +15,20 @@
 //! **Composition** (IME): an input method's preedit is drawn inline at the caret,
 //! over the selection, underlined, by the field's own paint. The value, the
 //! accessible value, `on_input` and the undo history change only on the commit,
-//! which is an ordinary insert. Any key, click, `SetValue`, blur or remount ends
+//! which is one undo step. Editing keys, clicks, `SetValue`, and blur end
 //! it. A composition frame allocates (it composes the shown text); a frame without
 //! one costs nothing extra.
 //!
 //! **Budget** (SOUL §4.1): an edit is user-initiated, `text_edit`-class work — it
 //! may re-shape the line and clone the value for a11y. It never runs on the
 //! steady-state re-render path (a clean frame does zero work here), and paint is
-//! cleared-and-refilled in place (grow-only `Vec`, §4.4). Caret math is plain
-//! byte-index and advance arithmetic; **LTR is assumed** for caret↔x mapping
-//! (v0 — clusters are carried by the shaper for the bidi refinement).
+//! cleared-and-refilled in place (grow-only `Vec`, §4.4).
+//! Carets retain logical byte offsets and use visual cluster edges for paint,
+//! pointer hits and navigation.
 
 use schnellui::a11y::{ActionFlags, StateFlags};
 use schnellui::scene::{DirtyFlags, Point, Primitive, Rect, Scene, Size, WidgetId, WidgetKind};
-use schnellui::text::{GlyphAtlas, ShapedText, TextShaper};
+use schnellui::text::{CaretStop, EditLayout, GlyphAtlas, ShapeOptions, TextShaper};
 use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -36,6 +36,7 @@ use crate::widgets::{
     node_rect, norm_scale, phys_size_px, rasterize_and_push, EMPTY_LINE_RATIO, PAD_H, PAD_V,
 };
 
+pub(crate) use crate::text::{ceil_grapheme, floor_grapheme, next_boundary, prev_boundary};
 mod pointer;
 pub(crate) use pointer::*;
 pub use pointer::{EditKey, TextPointerAction};
@@ -104,6 +105,7 @@ pub(crate) struct EditState {
     pub(crate) min_height: f32,
     pub(crate) caret: usize,
     pub(crate) anchor: usize,
+    affinity: Affinity,
     pub(crate) size_px: f32,
     /// Painted width requested by the view; the label does not widen it.
     pub(crate) width: Option<f32>,
@@ -157,35 +159,34 @@ pub(crate) const PREEDIT_RULE_W: f32 = 1.0;
 /// Stroke of the segment the input method marks as its cursor range.
 pub(crate) const PREEDIT_CURSOR_RULE_W: f32 = 2.0;
 
-/// The composition an input method reported, made safe to draw: control
-/// characters (a newline would break a line the field does not own) are
-/// dropped, and the cursor is clamped onto character boundaries. `None` when
-/// nothing is left, which ends the composition.
+/// Drop controls without losing the input method's cursor or its request
+/// to hide the caret. Offsets refer to the original UTF-8 bytes.
 pub(crate) fn clean_preedit(text: &str, cursor: Option<(usize, usize)>) -> Option<Preedit> {
-    let cleaned: String;
-    let (text, cursor) = if text.chars().any(char::is_control) {
-        cleaned = text.chars().filter(|c| !c.is_control()).collect();
-        // The reported offsets no longer line up: park the caret at the end.
-        (cleaned.as_str(), Some((cleaned.len(), cleaned.len())))
-    } else {
-        (text, cursor)
-    };
-    if text.is_empty() {
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.is_empty() {
         return None;
     }
-    let floor = |mut at: usize| {
-        at = at.min(text.len());
-        while !text.is_char_boundary(at) {
-            at -= 1;
-        }
-        at
+    let map = |at: usize| {
+        text[..text.floor_char_boundary(at)]
+            .chars()
+            .filter(|c| !c.is_control())
+            .map(char::len_utf8)
+            .sum::<usize>()
     };
     let cursor = cursor.map(|(a, b)| {
-        let (a, b) = (floor(a), floor(b));
-        (a.min(b), a.max(b))
+        let (lo, hi) = (map(a.min(b)), map(a.max(b)));
+        let end = ceil_grapheme(&cleaned, hi);
+        (
+            if lo == hi {
+                end
+            } else {
+                floor_grapheme(&cleaned, lo)
+            },
+            end,
+        )
     });
     Some(Preedit {
-        text: text.to_owned(),
+        text: cleaned,
         cursor,
     })
 }
@@ -217,6 +218,7 @@ pub(crate) fn copy_edit_selection(curr: &mut EditState, prev: &mut EditState) ->
     if curr.value != prev.value || curr.password != prev.password {
         return false;
     }
+    curr.affinity = prev.affinity.clone();
     curr.caret = prev.caret;
     curr.anchor = prev.anchor;
     if !prev.secondary.is_empty() || !curr.secondary.is_empty() {
@@ -271,6 +273,7 @@ pub(crate) fn inherit_edit_selection(
                 state.value.clone(),
                 state.password,
                 state.placeholder.clone(),
+                state.affinity.clone(),
                 state.caret,
                 state.anchor,
                 state.secondary.clone(),
@@ -286,6 +289,7 @@ pub(crate) fn inherit_edit_selection(
         value,
         password,
         placeholder,
+        affinity,
         caret,
         anchor,
         secondary,
@@ -312,6 +316,7 @@ pub(crate) fn inherit_edit_selection(
         if state.value != value || state.password != password {
             return false;
         }
+        state.affinity = affinity;
         state.caret = caret;
         state.anchor = anchor;
         state.secondary = secondary;
@@ -503,6 +508,19 @@ pub(crate) fn replace_selections(
         value.replace_range(edit.start..edit.end, replacement);
     }
 
+    // Splicing can join the two neighbours (a ZWJ, combining mark,
+    // regional indicators, or even deleting a newline). Recheck the final
+    // string, after all replacements, before recording the undo selection.
+    for (at, _) in &mut results {
+        *at = ceil_grapheme(value, *at);
+    }
+    results.dedup_by(|later, first| {
+        if later.0 != first.0 {
+            return false;
+        }
+        first.1 |= later.1;
+        true
+    });
     let primary_index = results
         .iter()
         .position(|(_, primary)| *primary)
@@ -558,6 +576,7 @@ impl EditState {
             self.caret,
             self.anchor,
             &self.secondary,
+            &self.affinity,
             kind,
             inserted,
             mode,
@@ -569,6 +588,7 @@ impl EditState {
             self.caret,
             self.anchor,
             &self.secondary,
+            &mut self.affinity,
             change,
         );
         change
@@ -612,7 +632,7 @@ impl EditState {
 
     /// Applies `key`. `kind` overrides how an `Insert` is classified for the
     /// undo history (a paste is never part of a typed run).
-    fn apply(&mut self, key: &EditKey, kind: Option<EditKind>) -> Change {
+    fn apply(&mut self, key: &EditKey, kind: Option<EditKind>, shaper: &mut TextShaper) -> Change {
         match key {
             EditKey::Insert(t) => self.insert(t, kind),
             EditKey::Backspace => self.erase(ReplaceMode::Backspace),
@@ -620,6 +640,7 @@ impl EditState {
             EditKey::Undo => {
                 let Self {
                     history,
+                    affinity,
                     value,
                     caret,
                     anchor,
@@ -627,12 +648,13 @@ impl EditState {
                     ..
                 } = self;
                 history
-                    .undo(value, caret, anchor, secondary)
+                    .undo(value, caret, anchor, secondary, affinity)
                     .map_or(Change::None, |_| Change::Text)
             }
             EditKey::Redo => {
                 let Self {
                     history,
+                    affinity,
                     value,
                     caret,
                     anchor,
@@ -640,51 +662,23 @@ impl EditState {
                     ..
                 } = self;
                 history
-                    .redo(value, caret, anchor, secondary)
+                    .redo(value, caret, anchor, secondary, affinity)
                     .map_or(Change::None, |_| Change::Text)
             }
-            EditKey::Left { select, word } => {
-                // A plain Left over a selection collapses to its start (standard
-                // editor behavior); otherwise step a char (or word) boundary.
-                map_selections(
+            EditKey::Left { .. } | EditKey::Right { .. } => {
+                let shaped = (!self.password && !self.value.is_ascii()).then(|| {
+                    input_layout(shaper, &self.value, phys_size_px(self.size_px, self.scale))
+                });
+                horizontal(
+                    &self.value,
                     &mut self.caret,
                     &mut self.anchor,
                     &mut self.secondary,
-                    |selection| {
-                        let range = selection.range();
-                        let target = if !*select && !*word && selection.caret != selection.anchor {
-                            range.0
-                        } else if *word {
-                            prev_word(&self.value, selection.caret)
-                        } else {
-                            prev_boundary(&self.value, selection.caret)
-                        };
-                        TextSelection {
-                            caret: target,
-                            anchor: if *select { selection.anchor } else { target },
-                        }
-                    },
+                    &mut self.affinity,
+                    key,
+                    |_| shaped.as_ref().map(|l| (0, l)),
                 )
             }
-            EditKey::Right { select, word } => map_selections(
-                &mut self.caret,
-                &mut self.anchor,
-                &mut self.secondary,
-                |selection| {
-                    let range = selection.range();
-                    let target = if !*select && !*word && selection.caret != selection.anchor {
-                        range.1
-                    } else if *word {
-                        next_word(&self.value, selection.caret)
-                    } else {
-                        next_boundary(&self.value, selection.caret)
-                    };
-                    TextSelection {
-                        caret: target,
-                        anchor: if *select { selection.anchor } else { target },
-                    }
-                },
-            ),
             EditKey::Home { select } | EditKey::DocStart { select } => map_selections(
                 &mut self.caret,
                 &mut self.anchor,
@@ -764,6 +758,7 @@ pub(crate) fn register_edit_state(
             min_height: 0.0,
             caret: end,
             anchor: end,
+            affinity: Affinity::default(),
             size_px,
             scale,
             width,
@@ -1558,6 +1553,52 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_word_ranges_keep_context_on_both_sides_of_the_caret() {
+        for (first, second) in [
+            ("ภาษา", "ไทย"),
+            ("ພາສາ", "ລາວ"),
+            ("ភាសាខ្មែរ", "ភាសាខ្មែរ"),
+            ("မြန်မာ", "စာ"),
+            ("こんにちは", "世界"),
+        ] {
+            let value = format!("abc\n  {first}{second},");
+            let a = "abc\n  ".len();
+            let b = a + first.len();
+            let c = b + second.len();
+            assert_eq!(next_word(&value, 0), a);
+            assert_eq!(prev_word(&value, a), 0);
+            for (start, end) in [(a, b), (b, c)] {
+                for (offset, cluster) in value[start..end].grapheme_indices(true) {
+                    let at = start + offset;
+                    assert_eq!(word_range_at(&value, at), (start, end), "{value} @ {at}");
+                    assert_eq!(next_word(&value, at), end, "{value} @ {at}");
+                    assert_eq!(
+                        prev_word(&value, at + cluster.len()),
+                        start,
+                        "{value} @ {at}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dictionary_breaks_preserve_graphemes_and_whitespace() {
+        let value = "น้ำ\t👍🏽  ทุก\r\nที่ทุกเวลา";
+        for expected in ["น้ำ", "\t", "👍🏽", "  ", "ทุก", "\r\n", "ที่", "เวลา"]
+        {
+            let start = value.find(expected).unwrap();
+            for byte in start..start + expected.len() {
+                assert_eq!(
+                    word_range_at(value, byte),
+                    (start, start + expected.len()),
+                    "{byte}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unicode_word_ranges_keep_words_punctuation_and_space_distinct() {
         let runtime_handle = crate::widgets::Runtime::new();
         #[allow(unused_variables)]
@@ -1654,10 +1695,10 @@ mod tests {
         );
         dispatch_focus(runtime, &mut scene, &mut text, &mut atlas, Some(id));
 
-        let shaped = text.shape(
+        let shaped = input_layout(
+            &mut text,
             value,
             phys_size_px(crate::widgets::BUTTON_TEXT_SIZE, 1.0),
-            None,
         );
         let final_word_glyph = shaped.glyphs.iter().find(|g| g.cluster == 6).unwrap();
         let in_two = Point {
@@ -1665,7 +1706,7 @@ mod tests {
             // the word, but it is still geometrically over the word.
             x: rect.x
                 + input_pads(runtime, id).0
-                + advance_before(&shaped, 6)
+                + shaped.position(CaretStop::at(6)).1
                 + final_word_glyph.x_advance * 0.75,
             y: rect.y + rect.height * 0.5,
         };

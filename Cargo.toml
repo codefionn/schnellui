@@ -76,6 +76,11 @@ taffy = ">=0.15.1, <0.18"
 # apps that also link Servo 0.8 or 0.9, which pin ICU 2.1 (parley 0.12 and later need 2.3).
 parley = ">=0.13, <0.15"
 parley_0_11 = { package = "parley", version = "0.11" }
+# Editing borrows ICU's built-in word dictionaries. Servo needs 2.1.2.
+# For a direct-minimal-versions check of the main workspace alone, temporarily
+# set this floor to 2.3.0 to match parley_engine 0.13. Cargo otherwise pins
+# 2.1.2 before considering Parley's transitive requirement.
+icu_segmenter = { version = "2.1.2", default-features = false, features = ["compiled_data"] }
 # Only for its `logging` feature. Without it, debug builds of ICU eprintln! a
 # warning each time parley segments Chinese or Japanese text, because parley ships
 # no CJ dictionary. With it the warning goes to `log`, which drops it unformatted

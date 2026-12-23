@@ -1,3 +1,5 @@
+mod editor;
+pub(crate) use editor::*;
 mod shaper;
 #[cfg(test)]
 mod tests;

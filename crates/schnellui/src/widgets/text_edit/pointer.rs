@@ -89,85 +89,55 @@ pub(crate) struct PointerOrigin {
 // caret / boundary helpers (byte indices, grapheme-cluster steps)
 // ---------------------------------------------------------------------------
 
-/// The grapheme-cluster boundary before byte `i`. Caret steps, Backspace and
-/// Delete move by user-perceived characters (UAX #29), so a combining accent,
-/// an emoji modifier sequence or a flag is never split.
-pub(crate) fn prev_boundary(s: &str, i: usize) -> usize {
-    let i = floor_char_boundary(s, i);
-    unicode_segmentation::GraphemeCursor::new(i, s.len(), true)
-        .prev_boundary(s, 0)
-        .ok()
-        .flatten()
-        .unwrap_or(0)
-}
-
-/// The grapheme-cluster boundary after byte `i`; see [`prev_boundary`].
-pub(crate) fn next_boundary(s: &str, i: usize) -> usize {
-    let i = floor_char_boundary(s, i);
-    unicode_segmentation::GraphemeCursor::new(i, s.len(), true)
-        .next_boundary(s, 0)
-        .ok()
-        .flatten()
-        .unwrap_or(s.len())
-}
-
-fn floor_char_boundary(s: &str, i: usize) -> usize {
-    let mut i = i.min(s.len());
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// Ctrl+Left target: skip whitespace, then the word, leftwards.
+/// Move by the same Unicode segments as a double click. Going backwards
+/// skips preceding whitespace, going forwards skips following whitespace.
 pub(crate) fn prev_word(s: &str, i: usize) -> usize {
-    let mut j = i.min(s.len());
-    while j > 0
-        && s[..j]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_whitespace())
-    {
-        j = prev_boundary(s, j);
+    let end = s[..i].trim_end().len();
+    if end == 0 {
+        return 0;
     }
-    while j > 0
-        && s[..j]
-            .chars()
-            .next_back()
-            .is_some_and(|c| !c.is_whitespace())
-    {
-        j = prev_boundary(s, j);
-    }
-    j
+    word_range_at(s, prev_boundary(s, end)).0
 }
 
-/// Ctrl+Right target: skip the word, then whitespace, rightwards.
 pub(crate) fn next_word(s: &str, i: usize) -> usize {
-    let mut j = i.min(s.len());
-    while j < s.len() && s[j..].chars().next().is_some_and(|c| !c.is_whitespace()) {
-        j = next_boundary(s, j);
-    }
-    while j < s.len() && s[j..].chars().next().is_some_and(|c| c.is_whitespace()) {
-        j = next_boundary(s, j);
-    }
-    j
+    let (_, end) = word_range_at(s, i);
+    ceil_grapheme(s, s.len() - s[end..].trim_start().len())
 }
 
-/// The Unicode word-boundary segment containing `i`. Word-like segments,
-/// punctuation runs, and whitespace runs remain distinct, matching native
-/// editors more closely than whitespace-only splitting. A pointer beyond the
-/// final glyph produces a collapsed range at the end.
+/// Give the dictionary context on both sides of the caret.
+/// Starting the dictionary at the caret could turn a word suffix into a
+/// different word, making keyboard movement and double-click disagree.
+/// ICU borrows its compiled dictionaries. No segmentation runs during paint.
 pub(crate) fn word_range_at(s: &str, i: usize) -> (usize, usize) {
-    let i = i.min(s.len());
+    let i = s.floor_char_boundary(i);
     if i == s.len() {
         return (i, i);
     }
-    s.split_word_bound_indices()
-        .find_map(|(start, segment)| {
-            let end = start + segment.len();
-            (i >= start && i < end).then_some((start, end))
-        })
-        .unwrap_or((i, i))
+    // Keep word motion local even on long lines. Ordinary spaces and tabs
+    // delimit dictionary runs. When selecting whitespace itself, keep the
+    // whole run so ICU can distinguish spaces, tabs and line breaks.
+    let (base, limit) = if s.as_bytes()[i].is_ascii_whitespace() {
+        line_range_at(s, i)
+    } else {
+        let start = s[..i].rfind([' ', '\t', '\n']).map_or(0, |p| p + 1);
+        let end = s[i..].find([' ', '\t', '\n']).map_or(s.len(), |p| i + p);
+        (floor_grapheme(s, start), ceil_grapheme(s, end))
+    };
+    let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
+    let mut start = base;
+    for offset in segmenter.segment_str(&s[base..limit]).skip(1) {
+        let end = base + offset;
+        // A dictionary break must never split an editor grapheme, even
+        // when ICU and unicode-segmentation use different Unicode versions.
+        if floor_grapheme(s, end) != end {
+            continue;
+        }
+        if end > i {
+            return (start, end);
+        }
+        start = end;
+    }
+    (start, limit)
 }
 
 /// The line containing `i`, including its trailing newline when one exists.
@@ -280,13 +250,154 @@ pub(crate) fn pointer_selection_index(
     }
 }
 
-/// The physical pen advance in front of byte index `byte` (LTR: the sum of the
-/// advances of every glyph whose cluster starts before it).
-pub(crate) fn advance_before(shaped: &ShapedText, byte: usize) -> f32 {
-    shaped
-        .glyphs
-        .iter()
-        .filter(|g| (g.cluster as usize) < byte)
-        .map(|g| g.x_advance)
-        .sum()
+/// Only upstream exceptions need storage. Offsets refer to the current
+/// value, and are discarded when an edit replaces that value.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Affinity(SmallVec<[usize; 2]>);
+
+impl Affinity {
+    pub fn composition(at: usize, end: usize) -> Self {
+        let mut affinity = Self::default();
+        affinity.set(
+            CaretStop {
+                byte: at,
+                upstream: at == end,
+            },
+            false,
+        );
+        affinity
+    }
+
+    pub fn stop(&self, byte: usize) -> CaretStop {
+        CaretStop {
+            byte,
+            upstream: self.0.contains(&byte),
+        }
+    }
+
+    pub fn set(&mut self, stop: CaretStop, additional: bool) -> bool {
+        let changed = self.0.contains(&stop.byte) != stop.upstream;
+        if !additional {
+            self.0.clear();
+        }
+        if stop.upstream && !self.0.contains(&stop.byte) {
+            self.0.push(stop.byte);
+        }
+        changed
+    }
+}
+
+/// Move in screen order within a paragraph. A password consists of
+/// left-to-right bullets, irrespective of the hidden characters.
+pub(crate) fn horizontal<'a>(
+    value: &str,
+    caret: &mut usize,
+    anchor: &mut usize,
+    secondary: &mut SmallVec<[TextSelection; 4]>,
+    affinity: &mut Affinity,
+    key: &EditKey,
+    layout: impl Fn(usize) -> Option<(usize, &'a EditLayout)>,
+) -> Change {
+    let (right, select, word) = match *key {
+        EditKey::Left { select, word } => (false, select, word),
+        EditKey::Right { select, word } => (true, select, word),
+        _ => unreachable!(),
+    };
+    let mut next = Affinity::default();
+    let change = map_selections(caret, anchor, secondary, |selection| {
+        let at = selection.caret;
+        let visual = layout(at).filter(|(_, l)| l.has_rtl);
+        let logical = |at, forward| match (forward, word) {
+            (true, false) => next_boundary(value, at),
+            (false, false) => prev_boundary(value, at),
+            (true, true) => next_word(value, at),
+            (false, true) => prev_word(value, at),
+        };
+        let mut target = if !select && !word && at != selection.anchor {
+            let (lo, hi) = selection.range();
+            if let Some((base, l)) = visual {
+                // Use the two edges *inside* the selection. At a bidi
+                // transition the outside edges can coincide on screen.
+                let reversed =
+                    if lo < base || hi > base + l.row_bytes(l.lines.len().saturating_sub(1)).end {
+                        l.rtl
+                    } else {
+                        let start = l.position(CaretStop::at(lo - base));
+                        let end = l.position(CaretStop {
+                            byte: hi - base,
+                            upstream: true,
+                        });
+                        if start.0 == end.0 {
+                            start.1 > end.1
+                        } else {
+                            l.rtl
+                        }
+                    };
+                let upstream = right != reversed;
+                CaretStop {
+                    byte: if upstream { hi } else { lo },
+                    upstream,
+                }
+            } else {
+                affinity.stop(if right { hi } else { lo })
+            }
+        } else if let Some((base, l)) = visual {
+            let current = CaretStop {
+                byte: at - base,
+                upstream: affinity.stop(at).upstream,
+            };
+            if let Some((near, far)) = l.neighbour(current, right) {
+                let mut dest = CaretStop {
+                    byte: base + far.byte,
+                    ..far
+                };
+                if word && near.byte != far.byte {
+                    let forward = far.byte > near.byte;
+                    let word = logical(base + near.byte, forward);
+                    let limit = base + l.word_limit(near, far, right);
+                    dest.byte = if forward {
+                        word.min(limit)
+                    } else {
+                        word.max(limit)
+                    };
+                    dest.upstream = forward;
+                }
+                dest
+            } else {
+                let forward = right != l.rtl;
+                let edge = if forward {
+                    base + l.row_bytes(l.lines.len().saturating_sub(1)).end
+                } else {
+                    base
+                };
+                if edge == at {
+                    CaretStop::at(logical(at, forward))
+                } else {
+                    affinity.stop(at)
+                }
+            }
+        } else {
+            CaretStop::at(logical(at, right))
+        };
+        target.byte = ceil_grapheme(value, target.byte);
+        if target.byte == at && visual.is_none() {
+            target = affinity.stop(at);
+        }
+        next.set(target, true);
+        TextSelection {
+            caret: target.byte,
+            anchor: if select {
+                selection.anchor
+            } else {
+                target.byte
+            },
+        }
+    });
+    let moved = *affinity != next;
+    *affinity = next;
+    if moved && change == Change::None {
+        Change::Caret
+    } else {
+        change
+    }
 }

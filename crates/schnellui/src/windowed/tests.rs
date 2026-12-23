@@ -4434,3 +4434,29 @@ mod multi_window {
         assert!(rig.shows(Some(key), "count 0"));
     }
 }
+
+#[test]
+fn altgr_printable_text_reaches_a_focused_editor() {
+    let mut app = App::mount_with_size(crate::widgets::TextInput::new(""), 320, 100);
+    app.frame();
+    let id = app.find_widget(Role::TextInput, None).unwrap();
+    app.focus(Some(id));
+    let mut host = windowed_host(app, None);
+    for text in ["@", "€", "{"] {
+        assert!(host.handle_key_chord(super::host::KeyChord {
+            logical_key: &Key::Character(text.into()),
+            physical_key: PhysicalKey::Code(KeyCode::KeyQ),
+            text: Some(text),
+            modifier_text: Some(text),
+            repeat: false,
+            shift: false,
+            ctrl: true,
+            alt: true,
+            super_key: false,
+        }));
+    }
+    assert_eq!(
+        host.app.scene().a11y(id).unwrap().value.as_deref(),
+        Some("@€{")
+    );
+}

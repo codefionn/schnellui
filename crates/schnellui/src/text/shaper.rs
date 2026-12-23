@@ -1959,6 +1959,32 @@ impl TextShaper {
         if font_family.is_none() && self.try_shape_ascii(text, opts, out) {
             return;
         }
+        self.shape_parley(text, opts, font_family, out);
+    }
+
+    /// Keep caret information only for editable text. The ASCII fast path
+    /// already has exactly one glyph per byte, so needs no extra storage.
+    pub(crate) fn shape_editor_into(
+        &mut self,
+        text: &str,
+        opts: &ShapeOptions,
+        out: &mut super::EditLayout,
+    ) {
+        if text.is_ascii() && self.try_shape_ascii(text, opts, &mut out.shaped) {
+            out.clear_clusters();
+            return;
+        }
+        self.shape_parley(text, opts, None, &mut out.shaped);
+        out.collect_clusters(text, &self.scratch_layout);
+    }
+
+    fn shape_parley(
+        &mut self,
+        text: &str,
+        opts: &ShapeOptions,
+        font_family: Option<&str>,
+        out: &mut ShapedText,
+    ) {
         let mut layout = std::mem::take(&mut self.scratch_layout);
         self.build_uniform_layout(&mut layout, text, opts, font_family);
         break_and_align(&mut layout, opts.max_width, opts.align);
