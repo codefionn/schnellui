@@ -128,6 +128,10 @@ schnellui-debug release 200 80               # move, then release left
 schnellui-debug drag 10 80 300 80 --steps 12 # press, 12 moves, release
 schnellui-debug leave                        # pointer leaves the window
 schnellui-debug wheel 120 80 0 -3             # 3 notches down at 120,80
+schnellui-debug tap 120 80                    # one finger down and up
+schnellui-debug long-press 120 80             # --hold 600ms by default
+schnellui-debug swipe 120 300 120 80          # --duration 200ms by default; flings on
+schnellui-debug touch start 120 80 --id 1     # also: touch move, end, cancel
 schnellui-debug resize 800 600               # headless-windowed surface, logical px
 schnellui-debug ime commit '日本'             # also: ime preedit TEXT --cursor A,B, ime cancel
 ```
@@ -138,6 +142,9 @@ schnellui-debug ime commit '日本'             # also: ime preedit TEXT --curso
 frame and prints the same status JSON as `move`, with `cursor`,
 `cursor_inside`, `hit_path`, `focused` and a `pointer` object
 (`left_down`, `raw_captured`, `text_drag`, `slider_drag`, `scrollbar_drag`).
+The `touch` object has the `gesture` (`idle`, `pending`, `pan`, `drag`, ...) and how many
+`fingers` are down. The touch commands run the window's own `Touch` handler, and the
+trace records each event as `touch`.
 Presses close together in app time at one spot count as double and triple
 clicks, as they do with a mouse. A press on a plain button clicks at once, as
 the window does; only drag-source widgets wait for the release.

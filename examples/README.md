@@ -109,6 +109,9 @@ content up), `resize WIDTH HEIGHT` resizes the surface live, keeping dialogs and
 focus, and `ime preedit TEXT [--cursor A,B]`, `ime commit TEXT` and `ime cancel`
 send input-method events, all through the window's own handlers.
 
+`tap X Y`, `long-press X Y [--hold 600ms]`, `swipe X1 Y1 X2 Y2 [--duration 200ms]` and
+`touch start|move|end|cancel X Y [--id N]` send fingers instead of a mouse.
+
 The viewport stays at `--width` and `--height`; `--scale` sets PNG pixel size.
 The process exits on `schnellui-debug quit` or `SCHNELLUI_AUTOCLOSE_MS`.
 One-shot output remains the default, and the two live-mode flags conflict.

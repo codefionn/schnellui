@@ -734,6 +734,39 @@ pub(crate) fn is_content_drag_source(runtime: &Runtime, id: WidgetId) -> bool {
     })
 }
 
+/// What a press at a control drags, for a touch that has to tell a drag from a
+/// scroll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TouchDrag {
+    /// A splitter's bar: only ever dragged.
+    Splitter,
+    /// Content with an `on_drag` handler, or a reorderable tab.
+    Content,
+}
+
+/// What a press on `hit` would drag. A link in rich text is a drag source only
+/// so that it clicks on release, so it is not one here.
+pub(crate) fn touch_drag_at(runtime: &Runtime, scene: &Scene, hit: WidgetId) -> Option<TouchDrag> {
+    let source = drag_source_ancestor(runtime, scene, hit)?;
+    let disabled = scene
+        .a11y(source)
+        .is_some_and(|a| StateFlags(a.state).contains(StateFlags::DISABLED));
+    if disabled || runtime.with(|rt| is_active_rich_link(&rt.borrow(), source)) {
+        return None;
+    }
+    let splitter = splitter_offset(runtime, source, Point { x: 0.0, y: 0.0 }).is_some();
+    Some(if splitter {
+        TouchDrag::Splitter
+    } else {
+        TouchDrag::Content
+    })
+}
+
+/// Ends a drag or a press on a drag source with neither a drop nor a click.
+pub(crate) fn abort_drag(runtime: &Runtime, scene: &mut Scene) -> bool {
+    cancel_drag(runtime, scene) || runtime.with(|rt| rt.borrow_mut().drag_pointer.take().is_some())
+}
+
 /// Puts back a drag that a subtree replacement's purge ended, on `source`:
 /// the same source, or its counterpart in the rebuilt branch. A press that
 /// has not crossed the drag threshold stays one, so its release still clicks.

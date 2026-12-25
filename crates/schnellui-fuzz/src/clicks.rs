@@ -123,7 +123,7 @@ pub fn any_broken() -> impl Strategy<Value = Broken> {
 }
 
 /// Where `p` ends up when a host is told to point there: inside the window.
-fn clamped(host: &HeadlessHost, p: Point) -> Point {
+pub(crate) fn clamped(host: &HeadlessHost, p: Point) -> Point {
     let size = host.app().size();
     Point {
         x: p.x.clamp(0.0, (size.width - 1.0).max(0.0)),
@@ -137,7 +137,7 @@ fn outside_slop(a: Point, b: Point) -> bool {
 
 /// Mounts the component and replays `before` on it, a frame after every op
 /// and every press a single click, then lets go of the buttons.
-fn prepared(component: &Component, mount: Mount, before: &[Op]) -> HeadlessHost {
+pub(crate) fn prepared(component: &Component, mount: Mount, before: &[Op]) -> HeadlessHost {
     let mut host = (component.mount)(&mount);
     for op in before {
         apply(&mut host, op, mount.size, false);
@@ -149,12 +149,12 @@ fn prepared(component: &Component, mount: Mount, before: &[Op]) -> HeadlessHost 
     host
 }
 
-fn ms(ms: u32) -> Duration {
+pub(crate) fn ms(ms: u32) -> Duration {
     Duration::from_millis(u64::from(ms))
 }
 
 /// Both hosts read, select and paint the same, now and once quiet.
-fn same(
+pub(crate) fn same(
     a: &mut HeadlessHost,
     label_a: &str,
     b: &mut HeadlessHost,

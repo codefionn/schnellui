@@ -597,6 +597,13 @@ impl App {
                 .flatten();
             (held, identity(self, source), place)
         });
+        // So does a pan or fling, on the viewport that takes the offset over.
+        let held_touch = schnellui::widgets::touch_scroll(&self.widgets)
+            .filter(|touch| removed_nodes.contains(&touch.id))
+            .and_then(|touch| {
+                let key = schnellui::widgets::scroll_restoration_key(&self.widgets, touch.id)?;
+                Some((touch, key))
+            });
         schnellui::widgets::purge_nodes(&self.widgets, &mut self.scene, &removed_nodes);
         self.layout.remove_nodes(&removed_nodes);
         let removed = self
@@ -636,6 +643,9 @@ impl App {
                 if let Some((_, offset)) = keyed_offsets.iter().find(|(k, _)| *k == key) {
                     self.scene
                         .set_scroll_offset(id, Point { x: 0.0, y: *offset });
+                }
+                if let Some((touch, _)) = held_touch.as_ref().filter(|(_, k)| *k == key) {
+                    schnellui::widgets::transfer_touch_scroll(&self.widgets, id, *touch);
                 }
             }
         }
@@ -854,6 +864,7 @@ impl App {
             || (self.animations_enabled
                 && schnellui::widgets::has_floating_label_animations(&self.widgets))
             || schnellui::widgets::has_active_edge_auto_scroll(&self.widgets, &self.scene)
+            || schnellui::widgets::touch_fling_active(&self.widgets)
             || self.theme_transition_active()
     }
 
@@ -896,7 +907,14 @@ impl App {
     /// present pixels before retiring the frame; headless callers use [`App::frame`].
     pub(crate) fn settle_frame(&mut self) -> bool {
         let outer = std::mem::replace(&mut self.settling, true);
-        let changed = self.settle_frame_passes();
+        // A fling moves on content that is laid out, so what a rebuild or a
+        // resize changed settles first.
+        let unsettled =
+            self.layout_pending() && schnellui::widgets::touch_fling_active(&self.widgets);
+        let mut changed = self.settle_frame_passes();
+        if unsettled {
+            changed |= self.settle_frame_passes();
+        }
         self.settling = outer;
         changed
     }
@@ -974,6 +992,10 @@ impl App {
         // pointer rather than adding decorative motion.
         if activity.has(FrameActivity::EDGE_AUTO_SCROLL) {
             schnellui::widgets::tick_edge_auto_scroll(&self.widgets, &mut self.scene);
+        }
+        // So does a fling: it is where the finger's flick sends the content.
+        if activity.has(FrameActivity::TOUCH_FLING) && !self.layout_pending() {
+            schnellui::widgets::tick_touch_fling(&self.widgets, &mut self.scene);
         }
         // Continuously animated indicators and short input-label transitions mutate
         // retained fragments in place. Trees without either pay only sparse-map

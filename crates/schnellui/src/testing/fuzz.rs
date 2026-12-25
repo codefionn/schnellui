@@ -9,7 +9,7 @@
 //! moved, or a tooltip or floating layer that left the window.
 
 pub use crate::windowed::headless::{
-    ClipboardAction, HeadlessHost, HostKey, PointerButton, PointerRoute,
+    ClipboardAction, HeadlessHost, HostKey, PointerButton, PointerRoute, TouchPhase,
 };
 /// How soon after a press the next press on the same text field still counts
 /// as the next click of a double or triple click.

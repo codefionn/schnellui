@@ -340,6 +340,7 @@ impl WindowedApp {
             last_text_click: None,
             drag_slider: None,
             backdrop_press: None,
+            touch: Default::default(),
             left_pointer_down: false,
             remount: None,
             multi: MultiWindow::default(),

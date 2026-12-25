@@ -232,6 +232,10 @@ impl WindowedApp {
                 window.request_redraw();
             }
         }
+        // A finger that rests is a long press with no further event.
+        if self.run_touch_timers() {
+            self.poll_remount();
+        }
         // Async SVG rasterizations in flight (SOUL §8.1): keep redrawing —
         // each frame drains what finished, vsync paces the loop, and the
         // requests stop the moment the count hits zero. Windowed mode never
@@ -260,6 +264,7 @@ impl WindowedApp {
         let scroll_wake = schnellui::widgets::next_scroll_callback_deadline(&self.app.widgets);
         let geometry_wake = self.multi.geometry.deadline();
         [
+            self.touch_deadline(),
             self.deadline,
             interval_wake,
             animation_wake,
@@ -324,6 +329,11 @@ impl WindowedApp {
             WindowEvent::CursorLeft { .. } => self.on_cursor_left(),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_input(state, button),
             WindowEvent::MouseWheel { delta, .. } => self.on_mouse_wheel(delta),
+            WindowEvent::Touch(touch) => self.on_touch(
+                touch.phase,
+                (Some(touch.device_id), touch.id),
+                touch.location,
+            ),
             WindowEvent::Resized(size) => self.on_resized(size),
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
@@ -645,6 +655,7 @@ impl WindowedApp {
         self.backdrop_press = None;
         self.left_pointer_down = false;
         self.raw_pointer_capture.clear();
+        self.touch = Default::default();
         self.ime_area = None;
         self.ime_purpose = crate::ImePurpose::Normal;
         self.cursor_synced_key = None;
@@ -679,6 +690,7 @@ impl WindowedApp {
     }
 
     pub(super) fn on_focus_lost(&mut self) -> EventTail {
+        self.reset_touch();
         let before = self.interaction_snapshot(self.cursor_logical());
         let widget_state = schnellui::widgets::interaction_debug_state(&self.app.widgets);
         if !self.raw_pointer_capture.is_empty()
@@ -782,6 +794,7 @@ impl WindowedApp {
         // went to a raw surface such as a terminal.
         if event.state == ElementState::Pressed {
             self.app.keyboard_modality = true;
+            let _ = self.app.stop_touch_scroll();
         }
         // Any key that does something (a highlight move, Enter, Space, a
         // typed character, a shortcut) takes hover from the resting pointer,
@@ -905,6 +918,10 @@ impl WindowedApp {
     }
 
     pub(super) fn on_ime(&mut self, ime: winit::event::Ime) -> EventTail {
+        // An on-screen keyboard types this way.
+        if matches!(ime, winit::event::Ime::Commit(_)) {
+            let _ = self.app.stop_touch_scroll();
+        }
         let ime = match ime {
             winit::event::Ime::Enabled => RawImeEvent::Enabled,
             winit::event::Ime::Disabled => RawImeEvent::Disabled,
@@ -954,6 +971,14 @@ impl WindowedApp {
     }
 
     pub(super) fn on_cursor_moved(&mut self, position: PhysicalPosition<f64>) -> EventTail {
+        if self.touch_takes_mouse_move(Some(position)) {
+            return EventTail::Skip;
+        }
+        self.pointer_moved(position)
+    }
+
+    /// The pointer moved, by the mouse or by a finger that drags.
+    pub(super) fn pointer_moved(&mut self, position: PhysicalPosition<f64>) -> EventTail {
         self.cursor = position;
         self.cursor_inside = true;
         let p = self.cursor_logical();
@@ -1037,6 +1062,14 @@ impl WindowedApp {
     }
 
     pub(super) fn on_cursor_left(&mut self) -> EventTail {
+        if self.touch_takes_mouse_move(None) {
+            return EventTail::Skip;
+        }
+        self.pointer_left()
+    }
+
+    /// The pointer left the window, or the finger that stood in for it lifted.
+    pub(super) fn pointer_left(&mut self) -> EventTail {
         self.cursor_inside = false;
         let snapshot = self.interaction_snapshot(self.cursor_logical());
         self.trace("pointer_left", snapshot);
@@ -1076,6 +1109,14 @@ impl WindowedApp {
     }
 
     pub(super) fn on_mouse_input(&mut self, state: ElementState, button: MouseButton) -> EventTail {
+        if state == ElementState::Pressed {
+            self.yield_touch_to_mouse();
+        }
+        self.pointer_button(state, button)
+    }
+
+    /// A button went down or up, on the mouse or by a finger.
+    pub(super) fn pointer_button(&mut self, state: ElementState, button: MouseButton) -> EventTail {
         // Several events can land between two redraws. A press or release
         // must find widgets where the earlier ones put them (a dragged dialog
         // grabbed again), not where the last frame drew them.
@@ -1333,7 +1374,8 @@ impl WindowedApp {
                             && !schnellui::a11y::StateFlags(a.state)
                                 .contains(schnellui::a11y::StateFlags::EXPANDED)
                     });
-                    if collapsed_combo {
+                    // A long press selects a word; only a tap opens the list.
+                    if collapsed_combo && !self.touch.selects_word() {
                         redraw |= schnellui::widgets::dispatch_click(
                             &self.app.widgets.clone(),
                             self.app.scene_mut(),
@@ -1472,6 +1514,10 @@ impl WindowedApp {
     }
 
     pub(super) fn on_mouse_wheel(&mut self, delta: MouseScrollDelta) -> EventTail {
+        if self.touch_owns_pointer() {
+            return EventTail::Skip;
+        }
+        self.yield_touch_to_mouse();
         // A reveal an edit queued for the next frame runs first, or it would
         // run after this wheel and scroll back. A resize or a rebuild not laid
         // out yet is laid out first, so the wheel finds the viewport where it
@@ -1584,6 +1630,7 @@ impl WindowedApp {
         if (scale_factor - old).abs() < 1e-9 {
             return None;
         }
+        self.reset_touch();
         self.dpi_ratio *= scale_factor / old;
         let target = self.app.scale() * (scale_factor / old) as f32;
         let _ = self.app.dismiss_context_menu();
@@ -1652,6 +1699,7 @@ impl WindowedApp {
     }
 
     pub(super) fn on_redraw_requested(&mut self) -> EventTail {
+        let _ = self.run_touch_timers();
         // Fold the newest structural update into this frame before
         // producing pixels. Polling again below would consume a later
         // update after rendering and make the displayed tree chase one

@@ -10,7 +10,7 @@ use schnellui::scene::{Point, WidgetId, WidgetKind};
 use schnellui::testing::fuzz::scrollbars;
 use schnellui::App;
 
-use crate::{ClipboardAction, HeadlessHost, HostKey, PointerButton, THEMES};
+use crate::{ClipboardAction, HeadlessHost, HostKey, PointerButton, TouchPhase, THEMES};
 
 /// One input event. Pointer targets are resolved when the op runs, against
 /// whatever is on screen then, so a sequence stays meaningful after layout
@@ -162,6 +162,62 @@ pub enum Op {
         to: (f32, f32),
         steps: u8,
     },
+    /// One event of one finger at a point of the window. Fingers go down and
+    /// up in any order, and events of a finger that is not down do nothing.
+    Touch {
+        finger: u8,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+    },
+    /// A finger goes down on the `n`th actionable widget.
+    TouchOn {
+        finger: u8,
+        n: u8,
+        corner: bool,
+    },
+    /// Taps on the `n`th actionable widget: `count` of them, each held for
+    /// `hold` milliseconds. Held long enough, a tap is a long press.
+    TouchTapOn {
+        n: u8,
+        corner: bool,
+        count: u8,
+        hold: u32,
+    },
+    /// The same taps at a fixed point, as fractions of the window.
+    TouchTap {
+        x: f32,
+        y: f32,
+        count: u8,
+        hold: u32,
+    },
+    /// A finger's whole stroke from the centre of the `n`th node on screen.
+    SwipeFrom {
+        n: u8,
+        to: (f32, f32),
+        stroke: Stroke,
+    },
+    /// The same stroke between two fixed points.
+    Swipe {
+        from: (f32, f32),
+        to: (f32, f32),
+        stroke: Stroke,
+    },
+}
+
+/// How a finger moves in a stroke, all in milliseconds of virtual time.
+#[derive(Clone, Copy, Debug)]
+pub struct Stroke {
+    /// How long it rests before it moves. Past the long press it picks things
+    /// up or extends a selection.
+    pub rest: u32,
+    /// How many moves it makes, and the time before each.
+    pub steps: u8,
+    pub pace: u32,
+    /// How long it rests before it lifts. Long enough, nothing flings.
+    pub settle: u32,
+    /// The window system takes the finger away instead of a lift.
+    pub cancel: bool,
 }
 
 /// What an input method sends.
@@ -352,6 +408,114 @@ fn mod_click() -> impl Strategy<Value = Op> {
         })
 }
 
+/// How long a finger rests: not at all, long enough to show the press, about
+/// as long as a long press takes, or longer.
+fn hold() -> impl Strategy<Value = u32> {
+    prop_oneof![4 => Just(0u32), 2 => 1u32..450, 1 => 450u32..550, 2 => 550u32..900]
+}
+
+fn stroke() -> impl Strategy<Value = Stroke> {
+    (
+        hold(),
+        1u8..8,
+        prop_oneof![1 => Just(0u32), 6 => 4u32..40, 1 => 40u32..200],
+        prop_oneof![2 => Just(0u32), 1 => 0u32..200],
+        proptest::bool::weighted(0.1),
+    )
+        .prop_map(|(rest, steps, pace, settle, cancel)| Stroke {
+            rest,
+            steps,
+            pace,
+            settle,
+            cancel,
+        })
+}
+
+fn touch_tap() -> impl Strategy<Value = Op> {
+    let count = prop_oneof![4 => Just(1u8), 1 => Just(2u8), 1 => Just(3u8)];
+    (any::<u8>(), any::<bool>(), count, hold()).prop_map(|(n, corner, count, hold)| {
+        Op::TouchTapOn {
+            n,
+            corner,
+            count,
+            hold,
+        }
+    })
+}
+
+fn swipe() -> impl Strategy<Value = Op> {
+    let spot = || (0.0f32..1.0, 0.0f32..1.0);
+    prop_oneof![
+        3 => (any::<u8>(), spot(), stroke()).prop_map(|(n, to, stroke)| Op::SwipeFrom { n, to, stroke }),
+        1 => (spot(), spot(), stroke()).prop_map(|(from, to, stroke)| Op::Swipe { from, to, stroke }),
+    ]
+}
+
+/// Single finger events, for gestures that mix with each other and with the
+/// mouse, the keys and rebuilds.
+pub(crate) fn finger() -> impl Strategy<Value = Op> {
+    let phase = prop_oneof![
+        3 => Just(TouchPhase::Down),
+        5 => Just(TouchPhase::Move),
+        3 => Just(TouchPhase::Up),
+        1 => Just(TouchPhase::Cancel),
+    ];
+    let id = || prop_oneof![4 => Just(0u8), 2 => Just(1u8), 1 => Just(2u8)];
+    prop_oneof![
+        3 => (id(), phase, 0.0f32..1.0, 0.0f32..1.0)
+            .prop_map(|(finger, phase, x, y)| Op::Touch { finger, phase, x, y }),
+        1 => (id(), any::<u8>(), any::<bool>())
+            .prop_map(|(finger, n, corner)| Op::TouchOn { finger, n, corner }),
+    ]
+}
+
+/// A fast stroke up or down the window that lifts while it moves.
+pub fn flick() -> impl Strategy<Value = Op> {
+    (0.0f32..1.0, 0.0f32..1.0, 0.0f32..1.0, 2u8..8, 6u32..24).prop_map(
+        |(x, from, to, steps, pace)| Op::Swipe {
+            from: (x, from),
+            to: (x, to),
+            stroke: Stroke {
+                rest: 0,
+                steps,
+                pace,
+                settle: 0,
+                cancel: false,
+            },
+        },
+    )
+}
+
+/// What fingers do on a touch screen: taps, long presses, scrolls, flicks and
+/// drags, and loose events of up to three fingers.
+pub fn touch() -> impl Strategy<Value = Op> {
+    prop_oneof![2 => touch_tap(), 3 => swipe(), 3 => finger()]
+}
+
+/// Whole gestures that leave nothing moving, so that what follows does not
+/// depend on when it comes.
+fn touch_at_rest() -> impl Strategy<Value = Op> {
+    prop_oneof![touch_tap(), swipe()].prop_map(|op| match op {
+        Op::SwipeFrom { n, to, stroke } => Op::SwipeFrom {
+            n,
+            to,
+            stroke: Stroke {
+                settle: 100,
+                ..stroke
+            },
+        },
+        Op::Swipe { from, to, stroke } => Op::Swipe {
+            from,
+            to,
+            stroke: Stroke {
+                settle: 100,
+                ..stroke
+            },
+        },
+        other => other,
+    })
+}
+
 /// Ops that only some of the properties replay, mixed into all of them: a
 /// modified click, a Ctrl+Shift chord, input-method events, the window
 /// losing focus, and pointing at or dragging from anything on screen.
@@ -404,6 +568,7 @@ pub fn op() -> impl Strategy<Value = Op> {
         1 => (0..THEMES.len()).prop_map(Op::Theme),
         1 => clipboard(),
         3 => extra(),
+        6 => touch(),
     ]
 }
 
@@ -441,6 +606,7 @@ pub fn pace_op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Blur),
         1 => clipboard(),
         2 => extra(),
+        3 => touch_at_rest(),
     ]
 }
 
@@ -466,6 +632,7 @@ pub fn route_op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Leave),
         5 => (key(), proptest::bool::weighted(0.2)).prop_map(|(k, shift)| Op::Key(k, shift)),
         2 => scroll_input_fixed(),
+        5 => touch(),
         1 => Just(Op::Blur),
         1 => clipboard(),
         1 => prop_oneof![0u32..20, 20u32..250, 250u32..1500].prop_map(Op::Wait),
@@ -651,8 +818,93 @@ pub fn pinned(app: &App, op: &Op) -> Option<Op> {
                 button,
             }
         }
+        Op::TouchOn { finger, n, corner } => {
+            let p = aim_point(app, n, corner)?;
+            Op::Touch {
+                finger,
+                phase: TouchPhase::Down,
+                x: p.x / size.width,
+                y: p.y / size.height,
+            }
+        }
+        Op::TouchTapOn {
+            n,
+            corner,
+            count,
+            hold,
+        } => {
+            let p = aim_point(app, n, corner)?;
+            Op::TouchTap {
+                x: p.x / size.width,
+                y: p.y / size.height,
+                count,
+                hold,
+            }
+        }
+        Op::SwipeFrom { n, to, stroke } => {
+            let p = any_point(app, n)?;
+            Op::Swipe {
+                from: (p.x / size.width, p.y / size.height),
+                to,
+                stroke,
+            }
+        }
         ref other => other.clone(),
     })
+}
+
+/// Whether `op` presses something, with a button or a finger.
+pub fn presses(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Press(_)
+            | Op::Click { .. }
+            | Op::ClickAt { .. }
+            | Op::ModClick { .. }
+            | Op::ModClickAt { .. }
+            | Op::DragAny { .. }
+            | Op::DragFrom { .. }
+            | Op::Drag { .. }
+            | Op::Touch { .. }
+            | Op::TouchOn { .. }
+            | Op::TouchTapOn { .. }
+            | Op::TouchTap { .. }
+            | Op::SwipeFrom { .. }
+            | Op::Swipe { .. }
+    )
+}
+
+/// The finger the whole gestures use, one the loose events never do.
+const GESTURE_FINGER: u64 = 9;
+
+fn swipe_between(host: &mut HeadlessHost, from: Point, to: Point, stroke: Stroke) {
+    let ms = |ms: u32| Duration::from_millis(u64::from(ms));
+    let wait = |host: &mut HeadlessHost, time: u32| {
+        if time > 0 {
+            host.advance(ms(time));
+        }
+    };
+    host.touch(TouchPhase::Down, GESTURE_FINGER, from);
+    wait(host, stroke.rest);
+    for step in 1..=stroke.steps {
+        wait(host, stroke.pace);
+        let t = f32::from(step) / f32::from(stroke.steps);
+        host.touch(
+            TouchPhase::Move,
+            GESTURE_FINGER,
+            Point {
+                x: from.x + (to.x - from.x) * t,
+                y: from.y + (to.y - from.y) * t,
+            },
+        );
+    }
+    wait(host, stroke.settle);
+    let end = if stroke.cancel {
+        TouchPhase::Cancel
+    } else {
+        TouchPhase::Up
+    };
+    host.touch(end, GESTURE_FINGER, to);
 }
 
 /// Where a drag of the `n`th native scrollbar's thumb (wrapping) starts and
@@ -727,10 +979,39 @@ fn spot(host: &HeadlessHost, fx: f32, fy: f32) -> Point {
 /// Replays one op. `plain` hosts get the undecorated version of a theme.
 pub fn apply(host: &mut HeadlessHost, op: &Op, mounted: (u32, u32), plain: bool) {
     match op {
-        Op::TapOn { .. } | Op::DragFrom { .. } | Op::AimAny { .. } | Op::DragAny { .. } => {
+        Op::TapOn { .. }
+        | Op::DragFrom { .. }
+        | Op::AimAny { .. }
+        | Op::DragAny { .. }
+        | Op::TouchOn { .. }
+        | Op::TouchTapOn { .. }
+        | Op::SwipeFrom { .. } => {
             if let Some(op) = pinned(host.app(), op) {
                 apply(host, &op, mounted, plain);
             }
+        }
+        Op::Touch {
+            finger,
+            phase,
+            x,
+            y,
+        } => {
+            let p = spot(host, *x, *y);
+            host.touch(*phase, u64::from(*finger), p);
+        }
+        Op::TouchTap { x, y, count, hold } => {
+            let p = spot(host, *x, *y);
+            for _ in 0..*count {
+                host.touch(TouchPhase::Down, GESTURE_FINGER, p);
+                if *hold > 0 {
+                    host.advance(Duration::from_millis(u64::from(*hold)));
+                }
+                host.touch(TouchPhase::Up, GESTURE_FINGER, p);
+            }
+        }
+        Op::Swipe { from, to, stroke } => {
+            let (from, to) = (spot(host, from.0, from.1), spot(host, to.0, to.1));
+            swipe_between(host, from, to, *stroke);
         }
         Op::Tap(x, y) => {
             let p = spot(host, *x, *y);
@@ -904,11 +1185,15 @@ pub fn apply(host: &mut HeadlessHost, op: &Op, mounted: (u32, u32), plain: bool)
     }
 }
 
-/// Takes the pointer away, lets go of both buttons, closes menus and
-/// clears focus, so no hover, press or focus decoration should remain.
+/// Takes the pointer and the fingers away, lets go of both buttons, closes
+/// menus and clears focus, so no hover, press or focus decoration should
+/// remain.
 pub fn quiesce(host: &mut HeadlessHost) {
     host.set_batching(false);
     host.window_focus(true);
+    for finger in (0..3).chain([GESTURE_FINGER]) {
+        host.touch(TouchPhase::Cancel, finger, Point { x: 0.0, y: 0.0 });
+    }
     host.release(PointerButton::Left);
     host.release(PointerButton::Right);
     host.pointer_leave();

@@ -62,7 +62,7 @@ use super::{
 use crate::debug_server::{
     DebugAction, DebugButton, DebugCommand, DebugDrag, DebugDropFiles, DebugGlobalMenuItem,
     DebugGlobalShortcut, DebugIme, DebugKey, DebugPoint, DebugPress, DebugReply, DebugRequest,
-    DebugResize, DebugTarget, DebugWheel, DebugWheelUnit,
+    DebugResize, DebugTarget, DebugTouch, DebugTouchPhase, DebugWheel, DebugWheelUnit,
 };
 use crate::interaction_debug::InteractionRecorder;
 use crate::{Remount, SubtreeReplacement, WindowUpdate};
@@ -458,6 +458,7 @@ fn window_event_name(event: &WindowEvent) -> &'static str {
         WindowEvent::CursorLeft { .. } => "pointer_left",
         WindowEvent::MouseInput { .. } => "pointer_button",
         WindowEvent::MouseWheel { .. } => "pointer_wheel",
+        WindowEvent::Touch(_) => "touch",
         WindowEvent::Resized(_) => "resize",
         WindowEvent::RedrawRequested => "redraw",
         _ => "other_window_event",
@@ -750,6 +751,8 @@ struct WindowedApp {
     /// the release, and only when that release is on the same backdrop, the
     /// way a browser click needs the press and the release on one target.
     backdrop_press: Option<SceneWidgetId>,
+    /// The fingers on the window and what they are doing.
+    touch: touch::TouchState,
     /// Tracks the ordinary left-button stream for opt-in pointer-edge scrolling.
     left_pointer_down: bool,
     /// The host's structural update hook. Ordinary input polls it immediately;
@@ -767,6 +770,7 @@ mod multi;
 #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
 pub(crate) mod headless;
 mod host;
+mod touch;
 mod window_renderer;
 pub(crate) use host::{run, run_headless};
 #[cfg(test)]

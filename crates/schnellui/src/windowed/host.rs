@@ -294,6 +294,10 @@ impl WindowedApp {
         target: SceneWidgetId,
         position: Point,
     ) -> TextPointerAction {
+        if self.touch.selects_word() {
+            self.last_text_click = None;
+            return TextPointerAction::SelectWord;
+        }
         if self.modifiers.alt_key() {
             self.last_text_click = None;
             return TextPointerAction::AddCaret;
@@ -305,13 +309,18 @@ impl WindowedApp {
         // The app clock: the wall clock in a window, the pinned time in a
         // simulation, so a replay counts clicks from the gaps it chose.
         let now = self.app.clock_now();
+        let slop = if self.touch_owns_pointer() {
+            touch::MULTI_TAP_SLOP
+        } else {
+            MULTI_CLICK_SLOP
+        };
         let count = self
             .last_text_click
             .filter(|last| {
                 last.target == target
                     && now.duration_since(last.at) <= MULTI_CLICK_INTERVAL
-                    && (last.position.x - position.x).abs() <= MULTI_CLICK_SLOP
-                    && (last.position.y - position.y).abs() <= MULTI_CLICK_SLOP
+                    && (last.position.x - position.x).abs() <= slop
+                    && (last.position.y - position.y).abs() <= slop
             })
             .map(|last| if last.count < 3 { last.count + 1 } else { 1 })
             .unwrap_or(1);
@@ -1092,6 +1101,7 @@ impl WindowedApp {
                 "slider_drag": self.drag_slider.is_some(),
                 "scrollbar_drag": self.app.scrollbar_pointer_active(),
             },
+            "touch": self.touch.debug_status(),
             "focused": focused_json(&self.app),
             "ime_area": self.ime_area.map(|rect| json!({
                 "x": rect.x,
@@ -1315,6 +1325,33 @@ impl WindowedApp {
         self.debug_pointer_reply()
     }
 
+    /// One finger event through the window's `Touch` handler.
+    fn handle_debug_touch(&mut self, request: &DebugTouch) -> DebugReply {
+        use winit::event::TouchPhase;
+        let point = Point {
+            x: request.x,
+            y: request.y,
+        };
+        if let Err(error) = self.check_debug_point(point) {
+            return DebugReply::error(422, error);
+        }
+        let phase = match request.phase {
+            DebugTouchPhase::Start => TouchPhase::Started,
+            DebugTouchPhase::Move => TouchPhase::Moved,
+            DebugTouchPhase::End => TouchPhase::Ended,
+            DebugTouchPhase::Cancel => TouchPhase::Cancelled,
+        };
+        let scale = f64::from(self.app.scale());
+        self.remount_trigger = "touch";
+        let tail = self.on_touch(
+            phase,
+            (None, request.id),
+            PhysicalPosition::new(f64::from(point.x) * scale, f64::from(point.y) * scale),
+        );
+        self.finish_debug_pointer(tail);
+        self.debug_pointer_reply()
+    }
+
     /// Resizes the headless surface through `WindowEvent::Resized`'s handler,
     /// so open dialogs, focus and hover stay and the tree is laid out again.
     fn handle_debug_resize(&mut self, request: &DebugResize) -> DebugReply {
@@ -1463,6 +1500,7 @@ impl WindowedApp {
         // As the windowed host does: a key takes hover from the resting
         // pointer until the pointer moves again.
         let _ = self.app.hold_pointer_hover();
+        let _ = self.app.stop_touch_scroll();
         // As the windowed host does: a raw surface with its own key handler
         // (a terminal grid) gets the key first, unless a menu is open.
         if let Some(raw) =
@@ -1896,6 +1934,7 @@ impl WindowedApp {
             DebugCommand::PointerDrag(request) => self.handle_debug_drag(&request),
             DebugCommand::PointerLeave => self.handle_debug_leave(),
             DebugCommand::PointerWheel(request) => self.handle_debug_wheel(&request),
+            DebugCommand::Touch(request) => self.handle_debug_touch(&request),
             DebugCommand::Resize(request) => self.handle_debug_resize(&request),
             DebugCommand::Ime(request) => self.handle_debug_ime(&request),
             DebugCommand::PointerClick(point) => {
@@ -2254,6 +2293,7 @@ pub fn run(
         last_text_click: None,
         drag_slider: None,
         backdrop_press: None,
+        touch: Default::default(),
         left_pointer_down: false,
         remount,
         multi: Default::default(),
@@ -2367,6 +2407,7 @@ pub(crate) fn run_headless(
         last_text_click: None,
         drag_slider: None,
         backdrop_press: None,
+        touch: Default::default(),
         left_pointer_down: false,
         remount,
         multi: Default::default(),
@@ -2422,6 +2463,11 @@ impl WindowedApp {
             self.on_redraw_requested();
             self.sync_cursor();
         }
+        if self.run_touch_timers() {
+            self.remount_trigger = "touch_rest";
+            self.on_redraw_requested();
+            self.sync_cursor();
+        }
         let now = Instant::now();
         let animation_active = self.app.wants_animation_frame();
         let (animation_due, _) =
@@ -2453,6 +2499,7 @@ impl WindowedApp {
             interval_wake,
             self.animation_deadline,
             scroll_wake,
+            self.touch_deadline(),
             self.multi.geometry.deadline(),
         ]
         .into_iter()

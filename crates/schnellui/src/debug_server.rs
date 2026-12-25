@@ -115,6 +115,26 @@ pub(crate) struct DebugWheel {
     pub(crate) unit: DebugWheelUnit,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DebugTouchPhase {
+    Start,
+    Move,
+    End,
+    Cancel,
+}
+
+/// One event of one finger, told apart by `id`. The gesture depends on the time
+/// between the events, as it does with a real finger.
+#[derive(Debug, Deserialize)]
+pub(crate) struct DebugTouch {
+    pub(crate) phase: DebugTouchPhase,
+    #[serde(default)]
+    pub(crate) id: u64,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
 /// Resizes the surface to a logical size.
 #[derive(Debug, Deserialize)]
 pub(crate) struct DebugResize {
@@ -189,6 +209,7 @@ pub(crate) enum DebugCommand {
     PointerDrag(DebugDrag),
     PointerLeave,
     PointerWheel(DebugWheel),
+    Touch(DebugTouch),
     Resize(DebugResize),
     Ime(DebugIme),
     Key(DebugKey),
@@ -566,6 +587,7 @@ fn handle_connection(
                     "pointer_drag": "POST /v1/pointer/drag",
                     "pointer_leave": "POST /v1/pointer/leave",
                     "pointer_wheel": "POST /v1/pointer/wheel",
+                    "touch": "POST /v1/touch",
                     "resize": "POST /v1/resize",
                     "ime": "POST /v1/ime",
                     "key": "POST /v1/key",
@@ -718,6 +740,7 @@ fn route_request(request: HttpRequest) -> Result<Option<DebugCommand>, DebugRepl
         ("POST", "/v1/pointer/drag") => DebugCommand::PointerDrag(parse_json(&request.body)?),
         ("POST", "/v1/pointer/leave") => DebugCommand::PointerLeave,
         ("POST", "/v1/pointer/wheel") => DebugCommand::PointerWheel(parse_json(&request.body)?),
+        ("POST", "/v1/touch") => DebugCommand::Touch(parse_json(&request.body)?),
         ("POST", "/v1/resize") => DebugCommand::Resize(parse_json(&request.body)?),
         ("POST", "/v1/ime") => DebugCommand::Ime(parse_json(&request.body)?),
         ("POST", "/v1/key") => DebugCommand::Key(parse_json(&request.body)?),

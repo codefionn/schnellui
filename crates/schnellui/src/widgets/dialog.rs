@@ -1287,6 +1287,36 @@ pub fn foreground_dialog_at(
     foreground_dialog_for_widget(scene, hit)
 }
 
+/// The dialog chrome a press at `point` takes hold of: the window it moves or
+/// resizes, and which.
+fn dialog_chrome_at(
+    runtime: &crate::widgets::Runtime,
+    scene: &Scene,
+    point: Point,
+) -> Option<(WidgetId, DialogPointerMode)> {
+    // First resolve the foreground dialog at this exact pixel. Only that
+    // dialog's chrome can capture the pointer; a title bar covered by a peer's
+    // body is inert.
+    let hit = crate::widgets::hit_test(runtime, scene, point)?;
+    let layer = dialog_layer_for_widget(scene, hit)?;
+    let (panel, mode) = pointer_mode_for_layer(runtime, scene, layer, point)?;
+    // A button in the title bar, such as close, takes its own press.
+    let button = mode == DialogPointerMode::Move
+        && scene
+            .node(hit)
+            .is_some_and(|node| node.kind == WidgetKind::Button);
+    (!button).then_some((panel, mode))
+}
+
+/// Whether a press at `point` moves or resizes a dialog.
+pub(crate) fn over_dialog_chrome(
+    runtime: &crate::widgets::Runtime,
+    scene: &Scene,
+    point: Point,
+) -> bool {
+    dialog_chrome_at(runtime, scene, point).is_some()
+}
+
 /// Starts title-bar movement or bottom-right resizing for the top dialog under
 /// `point`. Returns `true` when the pointer is captured by dialog chrome.
 pub fn begin_dialog_pointer(
@@ -1294,26 +1324,9 @@ pub fn begin_dialog_pointer(
     scene: &Scene,
     point: Point,
 ) -> bool {
-    // First resolve the foreground dialog at this exact pixel. Only that
-    // dialog's chrome can capture the pointer; a title bar covered by a peer's
-    // body is inert.
-    let Some(hit) = crate::widgets::hit_test(runtime, scene, point) else {
+    let Some((panel, mode)) = dialog_chrome_at(runtime, scene, point) else {
         return false;
     };
-    let Some(layer) = dialog_layer_for_widget(scene, hit) else {
-        return false;
-    };
-    let Some((panel, mode)) = pointer_mode_for_layer(runtime, scene, layer, point) else {
-        return false;
-    };
-    // A button in the title bar, such as close, takes its own press.
-    if mode == DialogPointerMode::Move
-        && scene
-            .node(hit)
-            .is_some_and(|node| node.kind == WidgetKind::Button)
-    {
-        return false;
-    }
     let Some(rect) = scene.layout(panel).map(|layout| layout.rect) else {
         return false;
     };

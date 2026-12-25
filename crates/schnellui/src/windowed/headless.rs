@@ -13,7 +13,10 @@ use winit::event::{ElementState, MouseButton};
 use winit::keyboard::ModifiersState;
 
 use super::{HostClipboard, WindowedApp};
-use crate::debug_server::{DebugButton, DebugCommand, DebugDrag, DebugKey, DebugPoint, DebugPress};
+use crate::debug_server::{
+    DebugButton, DebugCommand, DebugDrag, DebugKey, DebugPoint, DebugPress, DebugTouch,
+    DebugTouchPhase,
+};
 use crate::scene::{Point, Rect, Size};
 use crate::widgets::Theme;
 use crate::{App, WindowUpdate};
@@ -93,6 +96,16 @@ impl HostKey {
             HostKey::Text(_) => "text",
         }
     }
+}
+
+/// What a finger does, as the window system reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
+    /// The window system took the finger away, for a gesture of its own.
+    Cancel,
 }
 
 /// Drives a mounted [`App`] through the windowed host's input handlers
@@ -183,6 +196,7 @@ impl HeadlessHost {
                 last_text_click: None,
                 drag_slider: None,
                 backdrop_press: None,
+                touch: Default::default(),
                 left_pointer_down: false,
                 remount: None,
                 multi: Default::default(),
@@ -217,6 +231,100 @@ impl HeadlessHost {
     /// The pointer position in logical pixels, or `None` once it left.
     pub fn pointer(&self) -> Option<Point> {
         self.host.cursor_inside.then(|| self.host.cursor_logical())
+    }
+
+    /// Whether the mouse is in the window. A touch takes the pointer away from
+    /// it, but its next press or wheel still happens where it rests.
+    fn mouse_inside(&self) -> bool {
+        self.pointer().is_some() || self.host.touch.mouse_waits()
+    }
+
+    /// One event of the finger `id` at a logical point. Moves and lifts of a
+    /// finger that is not down do nothing. How long a finger rests is virtual
+    /// time: [`HeadlessHost::advance`] lets it pass.
+    pub fn touch(&mut self, phase: TouchPhase, id: u64, p: Point) {
+        // A finger that lands beside the window is another window's until it
+        // lifts. If it was down here before, that touch is lost.
+        let (phase, p) = if phase == TouchPhase::Down && self.outside(p) {
+            (TouchPhase::Cancel, Point { x: 0.0, y: 0.0 })
+        } else {
+            (phase, p)
+        };
+        if self.route == PointerRoute::Debug {
+            self.debug(DebugCommand::Touch(DebugTouch {
+                phase: match phase {
+                    TouchPhase::Down => DebugTouchPhase::Start,
+                    TouchPhase::Move => DebugTouchPhase::Move,
+                    TouchPhase::Up => DebugTouchPhase::End,
+                    TouchPhase::Cancel => DebugTouchPhase::Cancel,
+                },
+                id,
+                x: p.x,
+                y: p.y,
+            }));
+            return;
+        }
+        self.pin_clock();
+        let scale = f64::from(self.host.app.scale());
+        let tail = self.host.on_touch(
+            match phase {
+                TouchPhase::Down => winit::event::TouchPhase::Started,
+                TouchPhase::Move => winit::event::TouchPhase::Moved,
+                TouchPhase::Up => winit::event::TouchPhase::Ended,
+                TouchPhase::Cancel => winit::event::TouchPhase::Cancelled,
+            },
+            (None, id),
+            PhysicalPosition::new(f64::from(p.x) * scale, f64::from(p.y) * scale),
+        );
+        // A scroll leaves the update it asked for to the next frame.
+        if self.batching && tail != super::event_handler::EventTail::Normal {
+            self.host.sync_ime();
+            return;
+        }
+        self.settle();
+    }
+
+    /// Puts a finger down at `p` and lifts it there.
+    pub fn tap(&mut self, p: Point) {
+        self.touch(TouchPhase::Down, 0, p);
+        self.touch(TouchPhase::Up, 0, p);
+    }
+
+    /// Rests a finger at `p` for long enough to be a long press, then lifts it.
+    pub fn long_press(&mut self, p: Point) {
+        self.touch(TouchPhase::Down, 0, p);
+        self.advance(Duration::from_millis(600));
+        self.touch(TouchPhase::Up, 0, p);
+    }
+
+    /// Moves a finger from `from` to `to` in `steps` equal steps, one every
+    /// `pace` of virtual time, and lifts it there. It flings what it scrolled
+    /// when it was fast enough.
+    pub fn swipe(&mut self, from: Point, to: Point, steps: u32, pace: Duration) {
+        self.touch(TouchPhase::Down, 0, from);
+        for step in 1..=steps.max(1) {
+            self.advance(pace);
+            let t = step as f32 / steps.max(1) as f32;
+            self.touch(
+                TouchPhase::Move,
+                0,
+                Point {
+                    x: from.x + (to.x - from.x) * t,
+                    y: from.y + (to.y - from.y) * t,
+                },
+            );
+        }
+        self.touch(TouchPhase::Up, 0, to);
+    }
+
+    /// The touch gesture under way, as the debug server's status names it, and
+    /// how many fingers are down.
+    pub fn touch_state(&self) -> (String, u64) {
+        let status = self.host.touch.debug_status();
+        (
+            status["gesture"].as_str().unwrap_or_default().to_owned(),
+            status["fingers"].as_u64().unwrap_or_default(),
+        )
     }
 
     /// Pins the app's clock to virtual time. A remount brings a new app
@@ -424,7 +532,7 @@ impl HeadlessHost {
         if std::mem::replace(&mut self.held[button as usize], true) {
             return;
         }
-        if self.away.contains(&true) || self.pointer().is_none() {
+        if self.away.contains(&true) || !self.mouse_inside() {
             self.away[button as usize] = true;
             return;
         }
@@ -649,7 +757,7 @@ impl HeadlessHost {
     /// edge.
     pub fn wheel(&mut self, delta_y: f32) {
         // A window only gets wheel events while the pointer is over it.
-        if self.pointer().is_none() {
+        if !self.mouse_inside() {
             return;
         }
         let scale = f64::from(self.host.app.scale());

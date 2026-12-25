@@ -155,6 +155,67 @@ impl WindowedApp {
         resize_direction(p, self.app.size())
     }
 
+    /// Whether `p` is on an empty part of the app's own title bar, which moves
+    /// the window.
+    fn on_move_area(&mut self, p: Point) -> bool {
+        if self.decorated || self.window.is_none() || !self.app.in_window_move_area(p) {
+            return false;
+        }
+        let hit = schnellui::widgets::hit_test(&self.app.widgets, self.app.scene(), p);
+        hit.is_none_or(|id| passive(self.app.scene(), id))
+    }
+
+    /// Whether a press at `p` belongs to the window system. A finger that
+    /// starts there drags the window at once.
+    pub(super) fn on_frame(&mut self, p: Point) -> bool {
+        self.resize_edge_at(p).is_some() || self.on_move_area(p)
+    }
+
+    /// Forgets the last press in the move area, so the next one moves the
+    /// window however soon it comes.
+    pub(super) fn forget_move_press(&mut self) {
+        self.frame.last_move_press = None;
+    }
+
+    /// Whether a press in the move area now is the second of a double click,
+    /// which maximizes or restores the window. Remembers it when it is not.
+    fn move_area_pressed_twice(&mut self) -> bool {
+        let now = self.app.clock_now();
+        let twice = self
+            .frame
+            .last_move_press
+            .take()
+            .is_some_and(|at| now.duration_since(at) <= MULTI_CLICK_INTERVAL);
+        if !twice {
+            self.frame.last_move_press = Some(now);
+        }
+        twice
+    }
+
+    /// A tap at `p`. On the frame it moves nothing: the window system would
+    /// take a press for the start of a move, and the finger is up already. A
+    /// double tap on the title bar maximizes. Returns `true` when the tap was
+    /// on the frame.
+    pub(super) fn tap_frame(&mut self, p: Point) -> bool {
+        if self.resize_edge_at(p).is_some() {
+            return true;
+        }
+        if !self.on_move_area(p) {
+            return false;
+        }
+        let dismissed = self.app.dismiss_context_menu();
+        let twice = self.move_area_pressed_twice();
+        if let Some(window) = &self.window {
+            if dismissed {
+                window.request_redraw();
+            }
+            if twice {
+                window.set_maximized(!window.is_maximized());
+            }
+        }
+        true
+    }
+
     /// Hands a primary press at `p` to the window system when it lands on the
     /// resize band or the app's move area. Returns `true` when it did, and the
     /// press then reaches no widget.
@@ -168,11 +229,7 @@ impl WindowedApp {
         if let Some(direction) = self.resize_edge_at(p) {
             return window.drag_resize_window(direction).is_ok();
         }
-        if !self.app.in_window_move_area(p) {
-            return false;
-        }
-        let hit = schnellui::widgets::hit_test(&self.app.widgets.clone(), self.app.scene(), p);
-        if hit.is_some_and(|id| !passive(self.app.scene(), id)) {
+        if !self.on_move_area(p) {
             return false;
         }
         // The press lands outside any open menu, which closes as it would on
@@ -180,17 +237,10 @@ impl WindowedApp {
         if self.app.dismiss_context_menu() {
             window.request_redraw();
         }
-        let now = self.app.clock_now();
-        if self
-            .frame
-            .last_move_press
-            .take()
-            .is_some_and(|at| now.duration_since(at) <= MULTI_CLICK_INTERVAL)
-        {
+        if self.move_area_pressed_twice() {
             window.set_maximized(!window.is_maximized());
             return true;
         }
-        self.frame.last_move_press = Some(now);
         window.drag_window().is_ok()
     }
 }

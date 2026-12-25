@@ -267,7 +267,7 @@ fn set_scroll_position(
     )
 }
 
-fn set_scroll_position_at(
+pub(super) fn set_scroll_position_at(
     runtime: &Runtime,
     scene: &mut Scene,
     id: WidgetId,
@@ -518,6 +518,7 @@ pub(crate) fn dispatch_scroll_at(
     let Some(metrics) = scroll_metrics(scene, id) else {
         return false;
     };
+    interrupt_fling(runtime, id);
     let new = (metrics.offset + delta_y).clamp(0.0, metrics.max_offset);
     set_scroll_position_at(runtime, scene, id, new, true, now)
 }
@@ -548,22 +549,30 @@ fn configured_scroll_at(
     None
 }
 
+/// The scrollbar whose track is under `point`: its viewport, metrics and thumb.
+fn scrollbar_at(
+    runtime: &Runtime,
+    scene: &Scene,
+    point: Point,
+) -> Option<(WidgetId, ScrollMetrics, Rect)> {
+    let id = configured_scroll_at(runtime, scene, point, |state| state.scrollbar)?;
+    let metrics = scroll_metrics(scene, id)?;
+    let (track, thumb) = scrollbar_rects(metrics)?;
+    track.contains(point).then_some((id, metrics, thumb))
+}
+
+/// Whether `point` is on a scrollbar thumb, which a press there captures.
+pub(crate) fn scrollbar_thumb_at(runtime: &Runtime, scene: &Scene, point: Point) -> bool {
+    scrollbar_at(runtime, scene, point).is_some_and(|(_, _, thumb)| thumb.contains(point))
+}
+
 /// Captures an optional native scrollbar thumb or pages its track. Returns `true`
 /// whenever the press belongs to scrollbar chrome, even if the viewport was already
 /// at the requested end, so content beneath the chrome never receives the click.
 pub fn begin_scrollbar_pointer(runtime: &Runtime, scene: &mut Scene, point: Point) -> bool {
-    let Some(id) = configured_scroll_at(runtime, scene, point, |state| state.scrollbar) else {
+    let Some((id, metrics, thumb)) = scrollbar_at(runtime, scene, point) else {
         return false;
     };
-    let Some(metrics) = scroll_metrics(scene, id) else {
-        return false;
-    };
-    let Some((track, thumb)) = scrollbar_rects(metrics) else {
-        return false;
-    };
-    if !track.contains(point) {
-        return false;
-    }
     if thumb.contains(point) {
         runtime.with(|rt| {
             rt.borrow_mut().scrollbar_pointer = Some(ScrollbarPointerCapture {

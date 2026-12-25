@@ -118,6 +118,10 @@ pub use frame::*;
 #[path = "lib/scroll.rs"]
 mod scroll;
 pub use scroll::*;
+#[path = "lib/touch_scroll.rs"]
+mod touch_scroll;
+pub use touch_scroll::touch_fling_active;
+pub(crate) use touch_scroll::*;
 #[path = "lib/interaction.rs"]
 mod interaction;
 pub use interaction::*;
@@ -1783,6 +1787,8 @@ struct WidgetRuntime {
     dialog_layer_ids: Vec<WidgetId>,
     /// Active native scrollbar thumb drag, if any.
     scrollbar_pointer: Option<ScrollbarPointerCapture>,
+    /// The viewport a finger pans or a fling moves, if any.
+    touch_scroll: Option<TouchScroll>,
     /// A widget to scroll into view once the pending layout has run.
     pending_reveal: Option<WidgetId>,
     /// Where Tab and Shift+Tab start while nothing is focused, after a
@@ -2032,6 +2038,9 @@ impl Runtime {
             if rt.edge_auto_scroll.is_some() {
                 bits |= FrameActivity::EDGE_AUTO_SCROLL;
             }
+            if rt.touch_scroll.is_some() {
+                bits |= FrameActivity::TOUCH_FLING;
+            }
             if !rt.spinner_ids.is_empty() {
                 bits |= FrameActivity::SPINNERS;
             }
@@ -2088,6 +2097,7 @@ impl FrameActivity {
     pub(crate) const TERMINAL_GRIDS: u32 = 1 << 13;
     pub(crate) const TEXT_AREAS: u32 = 1 << 14;
     pub(crate) const REACTIVE_COLORS: u32 = 1 << 15;
+    pub(crate) const TOUCH_FLING: u32 = 1 << 16;
 
     #[inline]
     pub(crate) fn has(self, flag: u32) -> bool {
@@ -2123,6 +2133,7 @@ pub fn reset(runtime: &Runtime) {
         rt.scrolls.clear();
         rt.scroll_ids.clear();
         rt.scrollbar_pointer = None;
+        rt.touch_scroll = None;
         rt.pending_reveal = None;
         rt.nav_start = None;
         rt.edge_auto_scroll = None;
@@ -2309,6 +2320,9 @@ pub fn purge_nodes(runtime: &Runtime, scene: &mut Scene, nodes: &[WidgetId]) {
             .is_some_and(|capture| removed(capture.id))
         {
             rt.scrollbar_pointer = None;
+        }
+        if rt.touch_scroll.is_some_and(|touch| removed(touch.id)) {
+            rt.touch_scroll = None;
         }
         if rt
             .edge_auto_scroll

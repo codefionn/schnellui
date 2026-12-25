@@ -850,6 +850,23 @@ clips the renderer applies.
   it through `pointer_hit_at` when all three still match. The entry is stored after
   the hover decoration is applied, so that paint-only change does not invalidate it.
 
+### Touch
+
+[`windowed/touch.rs`](../crates/schnellui/src/windowed/touch.rs) decides what a finger
+means and plays it through the mouse handlers, so widgets see one kind of pointer. A
+gesture starts `Pending` and becomes a pan, a drag or a long press once the finger
+moves 8 px or rests 500 ms; otherwise the lift is a click. While a finger owns the
+pointer, mouse motion only updates where the mouse is, because X11 also moves the
+mouse pointer along with the first finger. A mouse button or wheel takes the pointer
+back.
+
+A pan latches one viewport
+([`widgets/lib/touch_scroll.rs`](../crates/schnellui/src/widgets/lib/touch_scroll.rs))
+and moves it through the same path as the scrollbar, without allocating. The fling
+after it is a frame activity: its offset is computed from the time since the lift, so
+it ends at the same place at any frame rate. A remount carries both over to the
+counterpart viewport.
+
 ## The `Template` renderer seam, HTML and Android
 
 [`Template`](../crates/schnellui/src/template/mod.rs) is a statically typed component

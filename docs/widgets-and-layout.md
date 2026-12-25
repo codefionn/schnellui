@@ -31,6 +31,7 @@ Because the layers are orthogonal:
 - **`row` / `Row`** — Horizontal flex stack. Supports `wrap` for multi-line card grids and toolbars.
 - **`stack` / `Stack`** — Overlapping layers placed on top of one another.
 - **`scroll` / `Scroll`** — Clipping scrollable viewport. Supports `.scrollbar(true)`, `.edge_auto_scroll(true)`, `.follow_end(true)`, `.restoration_key(...)`, and debounced scroll callbacks.
+  On a touch screen a finger scrolls it (see [Touch](#touch)).
 - **`pad` / `Pad`** — Adds padding around a single child (`pad(all = 20.0)` or `Pad::xy(h, v)` / `Pad::trbl(...)`).
 - **`spacer` / `Spacer`** — Flexible empty space that pushes siblings apart.
 - **`flex` / `Flex`** — Node-transparent wrapper that applies flex child properties (`grow`, `shrink`, `basis`, `width`, `height`, `min_width`, `min_height`, `max_width`, `max_height`) to its single child, or acts as a weighted spacer when childless.
@@ -201,6 +202,27 @@ During IME composition the field shows the underlined preedit over the
 selection. Escape cancels it. Committing updates the value and creates
 one undo step per commit. Read-only text areas still allow selection and
 copying with the input method disabled.
+
+#### Touch
+
+Widgets take touch in a native window with no code of their own. The window host
+turns a finger's gesture into the pointer events a mouse would send:
+
+| Gesture | Effect |
+|---|---|
+| Tap | A left click where the finger went down. Two or three taps select a word or a line. |
+| Swipe up or down | Scrolls the innermost viewport that can move, and flings on after a quick lift. A touch stops the fling and clicks nothing. |
+| Swipe sideways on a slider, text or a drag source | A drag with the left button. Up or down scrolls the page, if there is one to scroll. |
+| Drag a splitter, a scrollbar thumb, a dialog's or the window's title bar | A drag in any direction. |
+| Long press (500 ms) | On text, selects the word and opens its menu at the lift. On anything with a context menu, opens it. On a drag source, picks it up. On a control with a tooltip, shows it until the lift. Elsewhere it stays a tap. |
+| Second finger | Rules out a tap. During a scroll, the finger that stays carries on. |
+
+No finger hovers, so hover styles and tooltips never stay behind. A touch the
+window system cancels clicks and drops nothing. A raw surface
+(`App::register_focused_input_handler`) gets a swipe as
+`RawPointerAction::Wheel(RawWheelDelta::Pixels { .. })`, a tap as a click and a long
+press as a right click, but no fling. Pinch and other multi-finger gestures are not
+recognised. The HTML and Android renderers use their platform's own touch handling.
 
 ### Navigation, Collections & Overlays
 - **`TabBar` / `Tab`** — Exclusive tab strips with drag-to-reorder (`TabBar::on_reorder`) and cross-pane dragging (`Tab::on_drag_start`, `Tab::on_drop`).

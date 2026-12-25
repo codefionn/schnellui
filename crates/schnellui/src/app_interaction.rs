@@ -1686,6 +1686,46 @@ impl App {
         schnellui::widgets::update_edge_auto_scroll(&self.widgets, &self.scene, point, held)
     }
 
+    /// Lets a finger at `point` take hold of the viewport a pan by `delta` moves,
+    /// inside `within` when given. `false` when nothing there scrolls.
+    pub(crate) fn hold_touch_scroll(
+        &mut self,
+        point: scene::Point,
+        delta: f32,
+        within: Option<scene::WidgetId>,
+    ) -> bool {
+        let target = schnellui::widgets::touch_scroll_target(
+            &self.widgets,
+            &self.scene,
+            point,
+            delta,
+            within,
+        );
+        if let Some(id) = target {
+            schnellui::widgets::hold_touch_scroll(&self.widgets, id);
+        }
+        target.is_some()
+    }
+
+    /// Moves the viewport the finger holds by `delta`. Returns whether it moved.
+    pub(crate) fn pan_touch_scroll(&mut self, delta: f32) -> bool {
+        schnellui::widgets::touch_scroll(&self.widgets).is_some_and(|touch| {
+            schnellui::widgets::dispatch_scroll(&self.widgets, &mut self.scene, touch.id, delta)
+        })
+    }
+
+    /// Stops a fling, as touching or clicking the moving content does. Returns
+    /// whether one was running.
+    pub(crate) fn stop_touch_scroll(&mut self) -> bool {
+        schnellui::widgets::stop_touch_scroll(&self.widgets)
+    }
+
+    /// Ends a content drag, or a press on a drag source, with neither a drop
+    /// nor a click.
+    pub(crate) fn abort_drag(&mut self) -> bool {
+        schnellui::widgets::abort_drag(&self.widgets, &mut self.scene)
+    }
+
     /// Applies or clears the theme's active/pressed interaction state without
     /// remounting widgets or changing GPU pipeline state.
     pub fn set_active_interaction(&mut self, target: Option<scene::WidgetId>) -> bool {

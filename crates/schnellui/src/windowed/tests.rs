@@ -475,6 +475,7 @@ fn windowed_host(
         last_text_click: None,
         drag_slider: None,
         backdrop_press: None,
+        touch: Default::default(),
         left_pointer_down: false,
         remount,
         multi: Default::default(),

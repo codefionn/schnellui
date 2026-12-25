@@ -9,7 +9,7 @@ use schnellui::testing::fuzz::{invariants, strip_interactions};
 use schnellui::App;
 
 use crate::components::{Component, Mount};
-use crate::ops::{apply, pinned, quiesce, Op};
+use crate::ops::{apply, finish_animations, pinned, presses, quiesce, Op};
 use crate::scrolling::{self, Watch};
 use crate::{HeadlessHost, PointerButton, PointerRoute, CLASSIC_THEMES, THEMES};
 
@@ -312,6 +312,7 @@ fn check(component: &Component, host: &mut HeadlessHost, when: &str) -> Result<(
     }
     invariants(host.app_mut()).map_err(|e| format!("{when}: {e}"))?;
     scrolling::settled(host).map_err(|e| format!("{when}: {e}"))?;
+    crate::touch::settled(host).map_err(|e| format!("{when}: {e}"))?;
     (component.check)(host.app()).map_err(|e| format!("{when}: {e}"))
 }
 
@@ -599,29 +600,23 @@ pub fn animation(component: &Component, mount: Mount, ops: &[Op]) -> Result<(), 
                 // drag, a deferred remount). Keep presses and theme changes
                 // apart here; `twin` covers presses during a fade, where
                 // both hosts rebuild on the same frames.
-                Op::Press(_)
-                | Op::Click { .. }
-                | Op::ClickAt { .. }
-                | Op::ModClick { .. }
-                | Op::ModClickAt { .. }
-                | Op::DragAny { .. }
-                | Op::DragFrom { .. }
-                | Op::Drag { .. }
-                    if moving.theme_fading() =>
-                {
-                    continue
-                }
+                ref op if presses(op) && moving.theme_fading() => continue,
                 Op::Aim { .. }
                 | Op::AimBar { .. }
                 | Op::DragBar { .. }
                 | Op::Click { .. }
                 | Op::ModClick { .. }
                 | Op::AimAny { .. }
-                | Op::DragAny { .. } => [&moving, &still]
+                | Op::DragAny { .. }
+                | Op::TouchOn { .. }
+                | Op::TouchTapOn { .. }
+                | Op::SwipeFrom { .. } => [&moving, &still]
                     .into_iter()
                     .find_map(|host| pinned(host.app(), op))
                     .unwrap_or_else(|| op.clone()),
-                Op::Theme(_) | Op::ThemeFade(..) if still.held() => continue,
+                Op::Theme(_) | Op::ThemeFade(..) if still.held() || still.touch_state().1 > 0 => {
+                    continue
+                }
                 ref other => other.clone(),
             };
             apply(&mut still, &op, mount.size, false);
@@ -659,6 +654,9 @@ pub fn animation(component: &Component, mount: Mount, ops: &[Op]) -> Result<(), 
         if moving.animating() {
             return Err("an animation is still running after ten seconds".into());
         }
+        // A fling runs on under reduced motion too: it is the finger's.
+        still.set_batching(false);
+        finish_animations(&mut still);
         quiesce(&mut moving);
         quiesce(&mut still);
         if let Some(d) = semantics_diff("animated", moving.app(), "still", still.app()) {
@@ -801,6 +799,10 @@ pub fn routes(component: &Component, mount: Mount, ops: &[Op]) -> Result<(), Str
             let (a, b) = (direct.pointer_state(), debug.pointer_state());
             if a != b {
                 return Err(format!("the handlers hold {a}, the debug commands {b}"));
+            }
+            let (a, b) = (direct.touch_state(), debug.touch_state());
+            if a != b {
+                return Err(format!("the handlers' touch is {a:?}, the debug one {b:?}"));
             }
             match diff(
                 "handlers",

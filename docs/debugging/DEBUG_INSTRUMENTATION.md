@@ -59,6 +59,8 @@ cargo run -p schnellui-debug -- drag 10 80 300 80 --steps 12
 cargo run -p schnellui-debug -- leave
 cargo run -p schnellui-debug -- wheel 120 80 0 -3          # 3 notches down at 120,80 (negative dy scrolls content up)
 cargo run -p schnellui-debug -- wheel 120 80 0 -48 --pixels # logical px, as a trackpad reports them
+cargo run -p schnellui-debug -- tap 120 80                  # a finger: also long-press X Y, swipe X1 Y1 X2 Y2
+cargo run -p schnellui-debug -- touch start 120 80 --id 1  # one finger event: start, move, end or cancel
 cargo run -p schnellui-debug -- resize 800 600              # headless-windowed only: logical size
 cargo run -p schnellui-debug -- ime preedit 'にほん' --cursor 0,9
 cargo run -p schnellui-debug -- ime commit '日本'
@@ -110,9 +112,11 @@ The endpoints are `GET /v1/status`, `GET /v1/tree`, `GET /v1/snapshot`,
 `GET /v1/screenshot`, `GET /v1/frame`, and
 `POST /v1/action`, `/v1/pointer/move`, `/v1/pointer/click`, `/v1/pointer/press`,
 `/v1/pointer/release`, `/v1/pointer/drag`, `/v1/pointer/leave`, `/v1/pointer/wheel`,
-`/v1/resize`, `/v1/ime`, `/v1/key`, `/v1/quit`.
+`/v1/touch`, `/v1/resize`, `/v1/ime`, `/v1/key`, `/v1/quit`.
 `wheel`, `resize` and `ime` run the window's own `CursorMoved` plus `MouseWheel`,
-`Resized` and `Ime` handlers. A wheel moves the pointer to its X Y first, so hover
+`Resized` and `Ime` handlers. `touch` runs the `Touch` handler with
+`{"phase": "start" | "move" | "end" | "cancel", "id": 0, "x": ..., "y": ...}`; the
+app's own clock times long presses and flings between the requests. A wheel moves the pointer to its X Y first, so hover
 updates; `{"unit": "pixels"}` deltas are logical px and reach the handler as physical
 px at the window's scale. `resize` takes a logical size (1 to 16384 physical px) and
 keeps dialogs, focus and hover, but a context menu closes, as it does on a real

@@ -44,6 +44,13 @@
 //!   under it, and (compared with the step before) a wheel or a resize leaves hover
 //!   on the control now under the pointer, a key that moves focus or edits a field
 //!   leaves it in view, and a theme switch keeps the offsets. See [`scrolling`].
+//! - Touch. Taps, long presses, scrolls, flicks, drags and loose events of up to
+//!   three fingers are ops in every property. After every step with the
+//!   fingers and buttons up, nothing is held. On top, a tap ends as a click of
+//!   the mouse does, a cancelled touch changes nothing, a scroll moves one
+//!   viewport by the finger's way, a fling ends at the same place at any frame
+//!   rate, and the mouse motion X11 sends along with a finger has no effect.
+//!   See [`touch`].
 //! - Input breadth. Besides pointer, key, wheel and resize ops, every
 //!   property mixes in shift and ctrl clicks, ctrl+shift chords, input
 //!   method composition (preedit and commit, including combining marks, emoji
@@ -83,6 +90,7 @@ pub mod families;
 pub mod ops;
 pub mod oracle;
 pub mod scrolling;
+pub mod touch;
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -90,7 +98,7 @@ use proptest::test_runner::Config;
 use schnellui::widgets::{ComponentInteractions, InteractionStates, InteractionStyle, Theme};
 
 pub use schnellui::testing::fuzz::{
-    ClipboardAction, HeadlessHost, HostKey, PointerButton, PointerRoute,
+    ClipboardAction, HeadlessHost, HostKey, PointerButton, PointerRoute, TouchPhase,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());

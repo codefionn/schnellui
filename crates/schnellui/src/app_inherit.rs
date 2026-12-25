@@ -250,6 +250,8 @@ impl App {
         stateful_nodes.extend(previous_drag);
         let previous_scrollbar = schnellui::widgets::scrollbar_pointer_target(&previous.widgets);
         stateful_nodes.extend(previous_scrollbar);
+        let previous_touch = schnellui::widgets::touch_scroll(&previous.widgets);
+        stateful_nodes.extend(previous_touch.map(|touch| touch.id));
         let previous_panels = schnellui::widgets::dialog_panels(&previous.widgets);
         let previous_windows =
             schnellui::widgets::dialogs_front_first(&previous.widgets, &previous.scene);
@@ -558,6 +560,12 @@ impl App {
                 target,
                 &previous.widgets,
             );
+        }
+        // So does a viewport under a panning finger, or one still flinging.
+        if let Some((touch, target)) =
+            previous_touch.and_then(|touch| Some((touch, counterparts.get(touch.id)?)))
+        {
+            schnellui::widgets::transfer_touch_scroll(&self.widgets, target, touch);
         }
         // A drag in progress keeps going from the source's counterpart, so
         // a rebuild under a held button neither drops it nor fires a click.

@@ -149,6 +149,36 @@ enum Command {
         #[arg(long)]
         pixels: bool,
     },
+    /// Send one event of one finger through the window's own touch handler.
+    Touch {
+        #[arg(value_enum)]
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        /// Which finger, when several are down.
+        #[arg(long, default_value_t = 0)]
+        id: u64,
+    },
+    /// Tap with a finger at X Y.
+    Tap { x: f32, y: f32 },
+    /// Rest a finger at X Y long enough for a long press, then lift it.
+    LongPress {
+        x: f32,
+        y: f32,
+        /// How long the finger rests (suffixes: ms, s).
+        #[arg(long, default_value = "600ms", value_parser = parse_duration)]
+        hold: Duration,
+    },
+    /// Move a finger from X1 Y1 to X2 Y2 and lift it there. A fast swipe flings.
+    Swipe {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        /// How long the finger takes (suffixes: ms, s).
+        #[arg(long, default_value = "200ms", value_parser = parse_duration)]
+        duration: Duration,
+    },
     /// Resize the headless-windowed surface to a logical WIDTH x HEIGHT, keeping
     /// open dialogs, focus and hover, as a window-manager resize does.
     Resize { width: f32, height: f32 },
@@ -227,6 +257,25 @@ fn parse_cursor_range(text: &str) -> Result<(usize, usize), String> {
 enum ShortcutPhase {
     Press,
     Release,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TouchPhase {
+    Start,
+    Move,
+    End,
+    Cancel,
+}
+
+impl TouchPhase {
+    fn name(self) -> &'static str {
+        match self {
+            TouchPhase::Start => "start",
+            TouchPhase::Move => "move",
+            TouchPhase::End => "end",
+            TouchPhase::Cancel => "cancel",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -477,6 +526,49 @@ fn run_connected(
             ),
             Output::Stdout,
         ),
+        Command::Touch { phase, x, y, id } => (
+            "POST",
+            "/v1/touch",
+            Some(touch_body(phase, id, x, y)),
+            Output::Stdout,
+        ),
+        // The app tells these gestures apart by the time between the events, so
+        // they are sent as they happen. The last event is sent below.
+        Command::Tap { x, y } => {
+            send_touch(endpoint, TouchPhase::Start, x, y)?;
+            touch_end(x, y)
+        }
+        Command::LongPress { x, y, hold } => {
+            send_touch(endpoint, TouchPhase::Start, x, y)?;
+            std::thread::sleep(hold);
+            touch_end(x, y)
+        }
+        Command::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration,
+        } => {
+            // One move per display frame, as a touch screen sends them.
+            const STEP: Duration = Duration::from_millis(16);
+            send_touch(endpoint, TouchPhase::Start, x1, y1)?;
+            let started = Instant::now();
+            loop {
+                std::thread::sleep(STEP.min(duration));
+                let t = if duration.is_zero() {
+                    1.0
+                } else {
+                    (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0)
+                };
+                let (x, y) = (x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+                send_touch(endpoint, TouchPhase::Move, x, y)?;
+                if t >= 1.0 {
+                    break;
+                }
+            }
+            touch_end(x2, y2)
+        }
         Command::Resize { width, height } => (
             "POST",
             "/v1/resize",
@@ -568,6 +660,25 @@ fn run_connected(
         }
     }
     Ok(())
+}
+
+fn touch_body(phase: TouchPhase, id: u64, x: f32, y: f32) -> String {
+    json!({ "phase": phase.name(), "id": id, "x": x, "y": y }).to_string()
+}
+
+fn send_touch(endpoint: &Endpoint, phase: TouchPhase, x: f32, y: f32) -> Result<(), String> {
+    let body = touch_body(phase, 0, x, y);
+    request(endpoint, "POST", "/v1/touch", Some(&body)).map(drop)
+}
+
+/// The request that lifts the finger a composite touch command put down.
+fn touch_end(x: f32, y: f32) -> (&'static str, &'static str, Option<String>, Output) {
+    (
+        "POST",
+        "/v1/touch",
+        Some(touch_body(TouchPhase::End, 0, x, y)),
+        Output::Stdout,
+    )
 }
 
 fn run_script(
@@ -1651,6 +1762,23 @@ mod tests {
         assert!(matches!(
             parse("wheel 10 20 0 -48 --pixels").command,
             Command::Wheel { pixels: true, .. }
+        ));
+        assert!(matches!(
+            parse("touch move 10 20 --id 3").command,
+            Command::Touch {
+                phase: TouchPhase::Move,
+                id: 3,
+                ..
+            }
+        ));
+        assert!(matches!(parse("tap 10 20").command, Command::Tap { .. }));
+        assert!(matches!(
+            parse("long-press 10 20 --hold 1s").command,
+            Command::LongPress { hold, .. } if hold == Duration::from_secs(1)
+        ));
+        assert!(matches!(
+            parse("swipe 10 200 10 20 --duration 80ms").command,
+            Command::Swipe { duration, .. } if duration == Duration::from_millis(80)
         ));
         assert!(matches!(
             parse("resize 800 600").command,
