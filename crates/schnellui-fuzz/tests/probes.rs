@@ -34,6 +34,34 @@ fn a_scoped_dialog_below_the_fold_of_a_scroll_view_is_placed() {
     assert_eq!(placement_faults(&app), None);
 }
 
+/// The checks lay the focus ring again after every step. That brought back the
+/// tooltip of a focused row with a cut label, over the menu the row had opened,
+/// and after the menu had closed, where nothing else did.
+#[test]
+fn a_focused_row_with_a_cut_label_hides_its_tooltip_only_while_its_menu_is_open() {
+    use schnellui_fuzz::ops::Op;
+    use schnellui_fuzz::{components, oracle, serial, HostKey, PointerButton, THEMES};
+    let _serial = serial();
+    let component = components::named("list_rows");
+    let mount = components::Mount {
+        theme: THEMES[0],
+        size: component.size,
+        scale: 1.0,
+        animate: false,
+    };
+    let ops = [
+        Op::Aim {
+            n: 106,
+            corner: false,
+        },
+        Op::Press(PointerButton::Left),
+        Op::Key(HostKey::Enter, false),
+        Op::Press(PointerButton::Right),
+        Op::Key(HostKey::Tab, false),
+    ];
+    assert_eq!(oracle::twin(&component, mount, &ops), Ok(()));
+}
+
 // --- the scroll oracles, on states where the right answer is known ---------------
 //
 // Each oracle must stay quiet on a healthy app and speak when the thing it

@@ -1678,6 +1678,7 @@ pub fn dismiss_context_menu(runtime: &crate::widgets::Runtime, scene: &mut Scene
     if scene.node(open.parent).is_some() {
         scene.mark_dirty(open.parent, DirtyFlags::A11Y);
     }
+    crate::widgets::show_ring_tooltip(runtime, scene, open.source);
     true
 }
 

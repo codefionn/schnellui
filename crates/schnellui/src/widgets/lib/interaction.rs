@@ -498,15 +498,28 @@ pub(crate) fn apply_focus_ring(runtime: &Runtime, scene: &mut Scene, id: WidgetI
     }
     if let Some(decoration) = apply_interaction_style(runtime, scene, id, style, FOCUS_RING_W) {
         runtime.with(|rt| rt.borrow_mut().ring = Some(decoration));
-        // A label cut short shows whole for the keys as for the pointer.
-        runtime.with(|rt| {
-            if let Some(tooltip) = rt.borrow_mut().hover_tooltips.get_mut(id) {
-                if tooltip.on_focus {
-                    show_tooltip(scene, id, tooltip, true);
-                }
-            }
-        });
+        show_ring_tooltip(runtime, scene, id);
     }
+}
+
+/// Shows the whole of a label cut short while `id` wears the focus ring, for the
+/// keys as for the pointer. Not over the control's own open menu, which calls
+/// this again when it closes.
+pub(crate) fn show_ring_tooltip(runtime: &Runtime, scene: &mut Scene, id: WidgetId) {
+    if crate::widgets::context_menu::context_menu_open_for(runtime, id) {
+        return;
+    }
+    runtime.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        if rt.ring.as_ref().map(|ring| ring.target) != Some(id) {
+            return;
+        }
+        if let Some(tooltip) = rt.hover_tooltips.get_mut(id) {
+            if tooltip.on_focus {
+                show_tooltip(scene, id, tooltip, true);
+            }
+        }
+    });
 }
 
 /// Removes the focus ring from `id` on blur (SOUL §6.3). Safe when no ring is
